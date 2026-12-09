@@ -549,7 +549,7 @@ jobs:
         run: |
           rm -rf "$RUNNER_TEMP/_perno_http"
           git clone https://github.com/IbarraSamuel/perno-http.git "$RUNNER_TEMP/_perno_http"
-          git -C "$RUNNER_TEMP/_perno_http" checkout 1662d55afd3fe45969815a234c012f9a28a9eb4d
+          git -C "$RUNNER_TEMP/_perno_http" checkout ad352f3ef4ac40c31d4e17fd26368065dc6c12ea
           bash "$RUNNER_TEMP/ci-run.sh" error "package/${{ matrix.os }}/perno-http" \
             pixi exec rattler-build build \
               --recipe "$RUNNER_TEMP/_perno_http/conda.recipe/recipe.yaml" \

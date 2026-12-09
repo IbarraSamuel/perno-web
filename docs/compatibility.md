@@ -1,6 +1,6 @@
 # Compatibility, Stability Tiers & Packaging Policy
 
-`perno-web` targets Unix platforms natively on exact Mojo nightly **`==1.3.0.dev2026120805`**, pinned [`perno`](https://github.com/IbarraSamuel/perno) (`ac7cc50178a51e2e0470addec370e7dcdba6c921`), pinned [`perno-tls`](https://github.com/IbarraSamuel/perno-tls) (`c1c1f154381430b67554dbcd243e71c448c65790`), and pinned [`perno-http`](https://github.com/IbarraSamuel/perno-http) (`1662d55afd3fe45969815a234c012f9a28a9eb4d`).
+`perno-web` targets Unix platforms natively on exact Mojo nightly **`==1.3.0.dev2026120805`**, pinned [`perno`](https://github.com/IbarraSamuel/perno) (`ac7cc50178a51e2e0470addec370e7dcdba6c921`), pinned [`perno-tls`](https://github.com/IbarraSamuel/perno-tls) (`c1c1f154381430b67554dbcd243e71c448c65790`), and pinned [`perno-http`](https://github.com/IbarraSamuel/perno-http) (`ad352f3ef4ac40c31d4e17fd26368065dc6c12ea`).
 
 > **Related Guides:** [README](../README.md) · [Getting Started](getting-started.md) · [Architecture](architecture.md) · [Security](security.md) · [Root Compatibility Policy](../COMPATIBILITY.md)
 

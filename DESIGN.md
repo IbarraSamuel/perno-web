@@ -2,7 +2,7 @@
 
 > **Repository**: `/Users/samuel/coding/mojo/perno-web` (`https://github.com/IbarraSamuel/perno-web`)  
 > **Mojo Baseline**: `==1.3.0.dev2026120805`  
-> **Pinned Stack**: [`perno`](https://github.com/IbarraSamuel/perno) (`ac7cc50178a51e2e0470addec370e7dcdba6c921`) · [`perno-tls`](https://github.com/IbarraSamuel/perno-tls) (`c1c1f154381430b67554dbcd243e71c448c65790`) · [`perno-http`](https://github.com/IbarraSamuel/perno-http) (`1662d55afd3fe45969815a234c012f9a28a9eb4d`)  
+> **Pinned Stack**: [`perno`](https://github.com/IbarraSamuel/perno) (`ac7cc50178a51e2e0470addec370e7dcdba6c921`) · [`perno-tls`](https://github.com/IbarraSamuel/perno-tls) (`c1c1f154381430b67554dbcd243e71c448c65790`) · [`perno-http`](https://github.com/IbarraSamuel/perno-http) (`ad352f3ef4ac40c31d4e17fd26368065dc6c12ea`)  
 > **License**: Apache-2.0
 
 ---
