@@ -1,0 +1,21 @@
+[package]
+name = "perno_web_bench_rust"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+actix-web = { version = "4", default-features = false, features = ["macros", "http2", "rustls-0_23"] }
+actix-ws = "0.3"
+axum = { version = "0.8", features = ["ws", "json", "http2"] }
+bytes = "1"
+futures-util = "0.3"
+http = "1"
+hyper = { version = "1", features = ["full"] }
+hyper-util = { version = "0.1", features = ["full"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tokio-rustls = "0.26"
+tower = "0.5"
