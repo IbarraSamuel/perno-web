@@ -1,6 +1,6 @@
 # Getting Started with Perno-Web
 
-**Perno-Web** (`perno_web`) is a high-performance, zero-allocation core web framework in pure Mojo built on [`perno`](https://github.com/IbarraSamuel/perno) (`ac7cc50178a51e2e0470addec370e7dcdba6c921`), [`perno-tls`](https://github.com/IbarraSamuel/perno-tls) (`c1c1f154381430b67554dbcd243e71c448c65790`), and [`perno-http`](https://github.com/IbarraSamuel/perno-http) (`ad352f3ef4ac40c31d4e17fd26368065dc6c12ea`).
+**Perno-Web** (`perno_web`) is a high-performance, zero-allocation core web framework in pure Mojo built on [`perno`](https://github.com/IbarraSamuel/perno) (`7b0374142c1a7d0bf10e8ba499be10255121609c`), [`perno-tls`](https://github.com/IbarraSamuel/perno-tls) (`13a161b5caffe2fdbd5b0392b475b45c5890d1da`), and [`perno-http`](https://github.com/IbarraSamuel/perno-http) (`e0cb86cd050f8d22a1efb2c41af2febdab191bf5`).
 
 > **Related Guides:** [README](../README.md) · [Architecture](architecture.md) · [Security](security.md) · [Compatibility](compatibility.md)
 

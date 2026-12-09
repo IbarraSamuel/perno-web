@@ -2,7 +2,7 @@
 
 This document specifies `perno-web`'s supported platforms, exact Mojo nightly `.mojoc` pinning rules, three-tier API stability contract, v0.1 vs. v0.2 scope boundaries, security defaults, and downstream packaging workflows.
 
-`perno-web` (`perno_web`, Apache-2.0) is the high-performance, pure-Mojo web framework layer built on [`perno`](https://github.com/IbarraSamuel/perno) (`ac7cc50178a51e2e0470addec370e7dcdba6c921`), [`perno-tls`](https://github.com/IbarraSamuel/perno-tls) (`c1c1f154381430b67554dbcd243e71c448c65790`), and [`perno-http`](https://github.com/IbarraSamuel/perno-http) (`ad352f3ef4ac40c31d4e17fd26368065dc6c12ea`), targeting exact Mojo nightly **`==1.3.0.dev2026120805`**.
+`perno-web` (`perno_web`, Apache-2.0) is the high-performance, pure-Mojo web framework layer built on [`perno`](https://github.com/IbarraSamuel/perno) (`7b0374142c1a7d0bf10e8ba499be10255121609c`), [`perno-tls`](https://github.com/IbarraSamuel/perno-tls) (`13a161b5caffe2fdbd5b0392b475b45c5890d1da`), and [`perno-http`](https://github.com/IbarraSamuel/perno-http) (`e0cb86cd050f8d22a1efb2c41af2febdab191bf5`), targeting exact Mojo nightly **`==1.3.0.dev2026120805`**.
 
 > **Related Guides:** [README](README.md) · [Getting Started](docs/getting-started.md) · [Architecture](docs/architecture.md) · [Security](docs/security.md) · [Design](DESIGN.md)
 
@@ -65,17 +65,17 @@ This document specifies `perno-web`'s supported platforms, exact Mojo nightly `.
 
 ```bash
 git clone https://github.com/IbarraSamuel/perno.git /tmp/_perno
-git -C /tmp/_perno checkout ac7cc50178a51e2e0470addec370e7dcdba6c921
+git -C /tmp/_perno checkout 7b0374142c1a7d0bf10e8ba499be10255121609c
 pixi exec rattler-build build --recipe /tmp/_perno/conda.recipe/recipe.yaml \
   -c https://conda.modular.com/max-nightly -c conda-forge --output-dir dist-conda
 
 git clone https://github.com/IbarraSamuel/perno-tls.git /tmp/_perno_tls
-git -C /tmp/_perno_tls checkout c1c1f154381430b67554dbcd243e71c448c65790
+git -C /tmp/_perno_tls checkout 13a161b5caffe2fdbd5b0392b475b45c5890d1da
 pixi exec rattler-build build --recipe /tmp/_perno_tls/conda.recipe/recipe.yaml \
   -c ./dist-conda -c https://conda.modular.com/max-nightly -c conda-forge --output-dir dist-conda
 
 git clone https://github.com/IbarraSamuel/perno-http.git /tmp/_perno_http
-git -C /tmp/_perno_http checkout ad352f3ef4ac40c31d4e17fd26368065dc6c12ea
+git -C /tmp/_perno_http checkout e0cb86cd050f8d22a1efb2c41af2febdab191bf5
 pixi exec rattler-build build --recipe /tmp/_perno_http/conda.recipe/recipe.yaml \
   -c ./dist-conda -c https://conda.modular.com/max-nightly -c conda-forge --output-dir dist-conda
 
