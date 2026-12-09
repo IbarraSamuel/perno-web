@@ -7,6 +7,7 @@ from std.collections import Array, List, Span
 from std.memory import (
     Allocation,
     ArcPointer,
+    ImmPointer,
     Layout,
     MutOpaquePointer,
     MutPointer,
@@ -16,12 +17,13 @@ from std.memory import (
     forget_deinit,
 )
 from std.reflection import reflect
+from std.sys import size_of
 
 from perno.bytes import Bytes, BytesMut
 from perno.core.stop import StopToken
 from perno.core.traits import Send, Sync
 from perno.io.traits import Io
-from perno.service import Service
+from perno.service import Layer, Service
 from perno_http.body import Body
 from perno_http.connection_info import ArcConnectionInfo
 from perno_http.error import HttpError
@@ -48,8 +50,11 @@ from perno_web.extract import (
     ShardState,
     ShardStreamTracker,
     State,
+    StateRef,
     Text,
     WebIo,
+    _ShardStateSlot,
+    _TypeStateSlot,
     _type_fnv1a_64,
 )
 from perno_web.json import Json
@@ -537,12 +542,34 @@ def _parse_route_pattern(
     return (segs^, pnames^)
 
 
+@fieldwise_init
+struct _StaticChildEntry(
+    Copyable, Defaultable, Movable, Send, TrivialRegisterPassable
+):
+    """Compact 8-byte static child dispatch entry sorted by `(first_byte, seg_len)`.
+    """
+
+    var first_byte: UInt8
+    var seg_len: UInt16
+    var child_id: Int32
+
+    @inline(.always)
+    def __init__(out self):
+        self.first_byte = 0
+        self.seg_len = 0
+        self.child_id = -1
+
+    @inline(.always)
+    def key(self) -> UInt32:
+        return (UInt32(self.first_byte) << UInt32(16)) | UInt32(self.seg_len)
+
+
 struct _RadixNode(Copyable, Defaultable, Deinitable, Movable, Send):
     var kind: UInt8  # 0=root/static, 1=param, 2=wildcard
     var segment: String
     var param_name: StaticString
     var param_pinned: Bytes
-    var static_children: List[Int]
+    var static_children: List[_StaticChildEntry]
     var param_child: Int
     var wildcard_child: Int
     var method_mask: UInt16
@@ -555,7 +582,7 @@ struct _RadixNode(Copyable, Defaultable, Deinitable, Movable, Send):
         self.segment = String()
         self.param_name = ""
         self.param_pinned = Bytes()
-        self.static_children = List[Int]()
+        self.static_children = List[_StaticChildEntry]()
         self.param_child = -1
         self.wildcard_child = -1
         self.method_mask = 0
@@ -574,7 +601,7 @@ struct _RadixNode(Copyable, Defaultable, Deinitable, Movable, Send):
         self.segment = segment^
         self.param_name = param_name
         self.param_pinned = param_pinned^
-        self.static_children = List[Int]()
+        self.static_children = List[_StaticChildEntry]()
         self.param_child = -1
         self.wildcard_child = -1
         self.method_mask = 0
@@ -650,16 +677,33 @@ struct RadixTree(Copyable, Defaultable, Deinitable, Movable, Send):
         for s_idx in range(len(segs)):
             ref seg = segs[s_idx]
             if seg.kind == 0:
+                var sb = seg.text.as_bytes()
+                var b0 = sb[0] if len(sb) > 0 else UInt8(0)
+                var slen_u16 = UInt16(len(sb)) if len(sb) <= 65535 else UInt16(
+                    65535
+                )
                 var found = -1
                 for c in range(len(self._nodes[cur].static_children)):
-                    var cid = self._nodes[cur].static_children[c]
-                    if self._nodes[cid].segment == seg.text:
-                        found = cid
+                    var ent = self._nodes[cur].static_children[c]
+                    if (
+                        ent.first_byte == b0
+                        and ent.seg_len == slen_u16
+                        and self._nodes[Int(ent.child_id)].segment == seg.text
+                    ):
+                        found = Int(ent.child_id)
                         break
                 if found < 0:
                     var new_id = len(self._nodes)
                     self._nodes.append(_RadixNode(0, seg.text, "", Bytes()))
-                    self._nodes[cur].static_children.append(new_id)
+                    var new_ent = _StaticChildEntry(b0, slen_u16, Int32(new_id))
+                    var new_key = new_ent.key()
+                    ref sc_mut = self._nodes[cur].static_children
+                    sc_mut.append(new_ent)
+                    var ins = len(sc_mut) - 1
+                    while ins > 0 and sc_mut[ins - 1].key() > new_key:
+                        sc_mut[ins] = sc_mut[ins - 1]
+                        ins -= 1
+                    sc_mut[ins] = new_ent
                     cur = new_id
                 else:
                     cur = found
@@ -757,14 +801,40 @@ struct RadixTree(Copyable, Defaultable, Deinitable, Movable, Send):
         var seg_sp = path_sp.unsafe_subspan(offset=pos, length=seg_len)
         var next_pos = seg_end + 1 if seg_end < n else n
 
-        # 1. Exact static child (highest priority)
+        # 1. Exact static child (highest priority; sorted `(first_byte, seg_len)` filter)
         ref sc = self._nodes[node_idx].static_children
-        for i in range(len(sc)):
-            var cid = sc[i]
-            if self._nodes[cid].segment.as_bytes() == seg_sp:
-                var res = self._match_node(cid, path_sp, next_pos, out_params)
-                if res >= 0:
-                    return res
+        var sc_len = len(sc)
+        if sc_len > 0:
+            var b0 = seg_sp[0]
+            var slen_u16 = UInt16(seg_len) if seg_len <= 65535 else UInt16(
+                65535
+            )
+            var target_key = (UInt32(b0) << UInt32(16)) | UInt32(slen_u16)
+            var start_idx = 0
+            if sc_len > 8:
+                var lo = 0
+                var hi = sc_len
+                while lo < hi:
+                    var mid = (lo + hi) >> 1
+                    if sc[mid].key() < target_key:
+                        lo = mid + 1
+                    else:
+                        hi = mid
+                start_idx = lo
+            for i in range(start_idx, sc_len):
+                var ent = sc[i]
+                var ek = ent.key()
+                if ek < target_key:
+                    continue
+                if ek > target_key:
+                    break
+                var cid = Int(ent.child_id)
+                if self._nodes[cid].segment.as_bytes() == seg_sp:
+                    var res = self._match_node(
+                        cid, path_sp, next_pos, out_params
+                    )
+                    if res >= 0:
+                        return res
 
         # 2. Parameter child `{name}`
         var pid = self._nodes[node_idx].param_child
@@ -869,23 +939,27 @@ struct _HandlerEntry(Copyable, Deinitable, Movable, Send):
     var invoke_fn: _HandlerInvokeFn
     var drop_fn: _HandlerDropFn
     var refcount_box: ArcPointer[Int]
+    var layer_spec_idx: Int
 
     def __init__(
         out self,
         ctx: MutOpaquePointer[MutUntrackedOrigin],
         invoke_fn: _HandlerInvokeFn,
         drop_fn: _HandlerDropFn,
+        layer_spec_idx: Int = -1,
     ):
         self.ctx = ctx
         self.invoke_fn = invoke_fn
         self.drop_fn = drop_fn
         self.refcount_box = ArcPointer(1)
+        self.layer_spec_idx = layer_spec_idx
 
     def __init__(out self, *, copy: Self):
         self.ctx = copy.ctx
         self.invoke_fn = copy.invoke_fn
         self.drop_fn = copy.drop_fn
         self.refcount_box = copy.refcount_box
+        self.layer_spec_idx = copy.layer_spec_idx
 
 
 struct _BoxedHandler[F: Movable & Deinitable](Deinitable, Movable):
@@ -942,6 +1016,8 @@ def _dispatch_return[
 ](var val: R, mut parts: RequestParts) -> Response:
     comptime if R == Response:
         return rebind_var[Response](val^)
+    elif R == StatusCode:
+        return Response(status=rebind_var[StatusCode](val^), body=Body.empty())
     elif R == StaticString:
         return Response.text(rebind_var[StaticString](val^))
     elif R == String:
@@ -1192,9 +1268,28 @@ def _error_to_response(var err: Error) -> Response:
     return Rejection.internal("handler failed").into_response()
 
 
+@inline(.always)
+def _map_handler_error[E: Movable & Deinitable](var err: E) -> Response:
+    """Typed handler error mapping preserving `IntoResponse`, `Rejection`, `WebError`, and `HttpError`.
+    """
+    comptime if conforms_to(E, IntoResponse):
+        return rebind_var[downcast[E, IntoResponse]](err^).into_response()
+    elif E == HttpError:
+        return Rejection.from_http_error(
+            rebind_var[HttpError](err^)
+        ).into_response()
+    elif E == Error:
+        return _error_to_response(rebind_var[Error](err^))
+    else:
+        _ = err^
+        return Rejection.internal("handler failed").into_response()
+
+
 def _invoke_req[
+    E: Movable & Deinitable,
+    //,
     R: Movable & Deinitable,
-    F: def(var Request) raises -> R,
+    F: def(var Request) raises E -> R,
 ](
     ctx: MutOpaquePointer[MutUntrackedOrigin],
     mut io: WebIo,
@@ -1213,12 +1308,14 @@ def _invoke_req[
         var res = f_ptr[](req^)
         return _dispatch_return(res^, tmp_parts)
     except err:
-        return _error_to_response(err^)
+        return _map_handler_error(err^)
 
 
 def _invoke_ctx[
+    E: Movable & Deinitable,
+    //,
     R: Movable & Deinitable,
-    F: def(mut WebContext[WebIo]) raises -> R,
+    F: def(mut WebContext[WebIo]) raises E -> R,
 ](
     ctx: MutOpaquePointer[MutUntrackedOrigin],
     mut io: WebIo,
@@ -1237,12 +1334,14 @@ def _invoke_ctx[
         var res = f_ptr[](wctx)
         return _dispatch_return(res^, wctx.parts)
     except err:
-        return _error_to_response(err^)
+        return _map_handler_error(err^)
 
 
 def _invoke_0[
+    E: Movable & Deinitable,
+    //,
     R: Movable & Deinitable,
-    F: def() raises -> R,
+    F: def() raises E -> R,
 ](
     ctx: MutOpaquePointer[MutUntrackedOrigin],
     mut io: WebIo,
@@ -1258,13 +1357,15 @@ def _invoke_0[
         var res = f_ptr[]()
         return _dispatch_return(res^, parts)
     except err:
-        return _error_to_response(err^)
+        return _map_handler_error(err^)
 
 
 def _invoke_1[
+    E: Movable & Deinitable,
+    //,
     E1: FromRequest,
     R: Movable & Deinitable,
-    F: def(var E1) raises -> R,
+    F: def(var E1) raises E -> R,
 ](
     ctx: MutOpaquePointer[MutUntrackedOrigin],
     mut io: WebIo,
@@ -1283,14 +1384,16 @@ def _invoke_1[
         var res = f_ptr[](e1^)
         return _dispatch_return(res^, parts)
     except err:
-        return _error_to_response(err^)
+        return _map_handler_error(err^)
 
 
 def _invoke_2[
+    E: Movable & Deinitable,
+    //,
     E1: FromRequestParts,
     E2: FromRequest,
     R: Movable & Deinitable,
-    F: def(var E1, var E2) raises -> R,
+    F: def(var E1, var E2) raises E -> R,
 ](
     ctx: MutOpaquePointer[MutUntrackedOrigin],
     mut io: WebIo,
@@ -1316,15 +1419,17 @@ def _invoke_2[
         var res = f_ptr[](e1^, e2^)
         return _dispatch_return(res^, parts)
     except err:
-        return _error_to_response(err^)
+        return _map_handler_error(err^)
 
 
 def _invoke_3[
+    E: Movable & Deinitable,
+    //,
     E1: FromRequestParts,
     E2: FromRequestParts,
     E3: FromRequest,
     R: Movable & Deinitable,
-    F: def(var E1, var E2, var E3) raises -> R,
+    F: def(var E1, var E2, var E3) raises E -> R,
 ](
     ctx: MutOpaquePointer[MutUntrackedOrigin],
     mut io: WebIo,
@@ -1358,16 +1463,18 @@ def _invoke_3[
         var res = f_ptr[](e1^, e2^, e3^)
         return _dispatch_return(res^, parts)
     except err:
-        return _error_to_response(err^)
+        return _map_handler_error(err^)
 
 
 def _invoke_4[
+    E: Movable & Deinitable,
+    //,
     E1: FromRequestParts,
     E2: FromRequestParts,
     E3: FromRequestParts,
     E4: FromRequest,
     R: Movable & Deinitable,
-    F: def(var E1, var E2, var E3, var E4) raises -> R,
+    F: def(var E1, var E2, var E3, var E4) raises E -> R,
 ](
     ctx: MutOpaquePointer[MutUntrackedOrigin],
     mut io: WebIo,
@@ -1410,7 +1517,349 @@ def _invoke_4[
         var res = f_ptr[](e1^, e2^, e3^, e4^)
         return _dispatch_return(res^, parts)
     except err:
-        return _error_to_response(err^)
+        return _map_handler_error(err^)
+
+
+# ===-----------------------------------------------------------------------===#
+# Per-Route / Sub-Router Middleware (`Router.layer`) & Content-Length Helper
+# ===-----------------------------------------------------------------------===#
+
+
+def _format_cl_bytes(val: Int, mut scratch: ResponseScratchPool) -> Bytes:
+    if val <= 0:
+        return Bytes.from_static("0")
+    var tmp = Array[UInt8, 24](fill=UInt8(0))
+    var pos = 24
+    var mag = UInt64(val)
+    while mag > 0:
+        pos -= 1
+        tmp[pos] = UInt8(ord("0")) + UInt8(mag % UInt64(10))
+        mag //= UInt64(10)
+    var n = 24 - pos
+    var slab = scratch.acquire_slab(32)
+    slab[].extend(Span(tmp).unsafe_subspan(offset=pos, length=n))
+    return slab[].split_to(n).freeze()
+
+
+struct _RouteDispatchCtx(Deinitable, Movable):
+    """Fiber-stack dispatch metadata threaded through `WebIo._dispatch_ctx` for `Router.layer`.
+    """
+
+    var rt_ptr: MutPointer[_ShardRuntime, MutUntrackedOrigin]
+    var path_params: PathParams
+    var limits: WebLimitsConfig
+    var body_limit: Int
+    var body_limit_explicit: Bool
+    var shard_id: Int
+    var app_states: Optional[
+        ImmPointer[List[_TypeStateSlot], ImmUntrackedOrigin]
+    ]
+    var shard_states: Optional[
+        ImmPointer[List[_ShardStateSlot], ImmUntrackedOrigin]
+    ]
+    var scratch: Optional[MutPointer[ResponseScratchPool, MutUntrackedOrigin]]
+    var stream_tracker: Optional[
+        MutPointer[ShardStreamTracker, MutUntrackedOrigin]
+    ]
+
+    def __init__(
+        out self,
+        rt_ptr: MutPointer[_ShardRuntime, MutUntrackedOrigin],
+        var path_params: PathParams,
+        limits: WebLimitsConfig,
+        body_limit: Int,
+        body_limit_explicit: Bool,
+        shard_id: Int,
+        app_states: Optional[
+            ImmPointer[List[_TypeStateSlot], ImmUntrackedOrigin]
+        ],
+        shard_states: Optional[
+            ImmPointer[List[_ShardStateSlot], ImmUntrackedOrigin]
+        ],
+        scratch: Optional[MutPointer[ResponseScratchPool, MutUntrackedOrigin]],
+        stream_tracker: Optional[
+            MutPointer[ShardStreamTracker, MutUntrackedOrigin]
+        ],
+    ):
+        self.rt_ptr = rt_ptr
+        self.path_params = path_params^
+        self.limits = limits
+        self.body_limit = body_limit
+        self.body_limit_explicit = body_limit_explicit
+        self.shard_id = shard_id
+        self.app_states = app_states
+        self.shard_states = shard_states
+        self.scratch = scratch
+        self.stream_tracker = stream_tracker
+
+
+struct _RouteLeafService(
+    BodyLimitAware, Copyable, Deinitable, Movable, Service
+):
+    """Zero-alloc leaf `Service` bridging `Router.layer` middleware to a `_HandlerEntry`.
+    """
+
+    comptime Request = Request
+    comptime Response = Response
+    comptime Error = HttpError
+
+    var _entry: _HandlerEntry
+
+    @inline(.always)
+    def __init__(out self, entry: _HandlerEntry):
+        self._entry = entry.copy()
+
+    @inline(.always)
+    def __init__(out self, *, copy: Self):
+        self._entry = copy._entry.copy()
+
+    def _dispatch[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        var req: Request,
+        tok: StopToken,
+        layer_body_limit: Int,
+        layer_limit_set: Bool,
+    ) raises HttpError -> Response:
+        var wio = WebIo.from_io(io)
+        if case .some(raw_dctx) = wio._dispatch_ctx:
+            var dctx = raw_dctx.unsafe_bitcast[_RouteDispatchCtx]()
+            var eff_limit = dctx[].body_limit
+            var explicit = dctx[].body_limit_explicit
+            if layer_limit_set:
+                if not explicit or layer_body_limit < eff_limit:
+                    eff_limit = layer_body_limit
+                explicit = True
+            var parts, body = RequestParts.from_request(
+                req^,
+                dctx[].path_params.copy(),
+                eff_limit,
+                explicit,
+                dctx[].shard_id,
+                tok,
+                dctx[].limits,
+            )
+            parts._app_states = dctx[].app_states
+            parts._shard_states = dctx[].shard_states
+            parts._scratch = dctx[].scratch
+            parts._stream_tracker = dctx[].stream_tracker
+            return _dispatch_entry(
+                self._entry, dctx[].rt_ptr, wio, parts^, body^, tok
+            )
+        var parts, body = RequestParts.from_request(
+            req^,
+            PathParams(),
+            layer_body_limit if layer_limit_set else 4 * 1024 * 1024,
+            layer_limit_set,
+            0,
+            tok,
+        )
+        return self._entry.invoke_fn(self._entry.ctx, wio, parts^, body^, tok)
+
+    def call[
+        I: Io
+    ](
+        mut self, mut io: I, var req: Request, tok: StopToken
+    ) raises HttpError -> Response:
+        return self._dispatch(io, req^, tok, 0, False)
+
+    def call_with_body_limit[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        var req: Request,
+        tok: StopToken,
+        body_limit: Int,
+    ) raises HttpError -> Response:
+        return self._dispatch(io, req^, tok, body_limit, True)
+
+
+comptime _LayeredCallFn = def(
+    MutOpaquePointer[MutUntrackedOrigin],
+    mut WebIo,
+    var Request,
+    StopToken,
+    Int,
+    Bool,
+) thin raises HttpError -> Response
+
+comptime _LayeredInitFn = def(
+    MutOpaquePointer[MutUntrackedOrigin],
+    _HandlerEntry,
+) thin -> Tuple[
+    MutOpaquePointer[MutUntrackedOrigin],
+    _LayeredCallFn,
+    _HandlerDropFn,
+]
+
+
+struct _LayerSpec(Copyable, Deinitable, Movable, Send):
+    var layer_ctx: MutOpaquePointer[MutUntrackedOrigin]
+    var inner_entry: _HandlerEntry
+    var init_fn: _LayeredInitFn
+
+    def __init__(
+        out self,
+        layer_ctx: MutOpaquePointer[MutUntrackedOrigin],
+        inner_entry: _HandlerEntry,
+        init_fn: _LayeredInitFn,
+    ):
+        self.layer_ctx = layer_ctx
+        self.inner_entry = inner_entry.copy()
+        self.init_fn = init_fn
+
+    def __init__(out self, *, copy: Self):
+        self.layer_ctx = copy.layer_ctx
+        self.inner_entry = copy.inner_entry.copy()
+        self.init_fn = copy.init_fn
+
+
+struct _ShardLayeredSlot(Deinitable, Movable):
+    var svc_ptr: MutOpaquePointer[MutUntrackedOrigin]
+    var call_fn: _LayeredCallFn
+    var drop_fn: _HandlerDropFn
+
+    def __init__(
+        out self,
+        svc_ptr: MutOpaquePointer[MutUntrackedOrigin],
+        call_fn: _LayeredCallFn,
+        drop_fn: _HandlerDropFn,
+    ):
+        self.svc_ptr = svc_ptr
+        self.call_fn = call_fn
+        self.drop_fn = drop_fn
+
+    def __init__(out self, *, deinit move: Self):
+        self.svc_ptr = move.svc_ptr
+        self.call_fn = move.call_fn
+        self.drop_fn = move.drop_fn
+
+    def __deinit__(deinit self):
+        self.drop_fn(self.svc_ptr)
+
+
+def _call_layered_svc[
+    S: Service & Deinitable
+](
+    raw_svc: MutOpaquePointer[MutUntrackedOrigin],
+    mut wio: WebIo,
+    var req: Request,
+    tok: StopToken,
+    body_limit: Int,
+    body_limit_explicit: Bool,
+) raises HttpError -> Response:
+    comptime assert (
+        S.Request == Request
+    ), "Router.layer Service.Request must be Request"
+    comptime assert (
+        S.Response == Response
+    ), "Router.layer Service.Response must be Response"
+    comptime assert (
+        S.Error == HttpError
+    ), "Router.layer Service.Error must be HttpError"
+    var svc_ptr = raw_svc.unsafe_bitcast[S]()
+    comptime if conforms_to(S, BodyLimitAware):
+        if body_limit_explicit:
+            return svc_ptr.unsafe_bitcast[
+                downcast[S, BodyLimitAware]
+            ]()[].call_with_body_limit(wio, req^, tok, body_limit)
+    try:
+        var res = svc_ptr[].call(wio, rebind_var[S.Request](req^), tok)
+        return rebind_var[Response](res^)
+    except err:
+        raise rebind_var[HttpError](err^)
+
+
+def _init_layered_shard_svc[
+    L: Layer & Copyable & Deinitable & Send
+](
+    layer_ctx: MutOpaquePointer[MutUntrackedOrigin],
+    inner_entry: _HandlerEntry,
+) -> Tuple[
+    MutOpaquePointer[MutUntrackedOrigin],
+    _LayeredCallFn,
+    _HandlerDropFn,
+]:
+    comptime WrappedT = L.Wrapped[_RouteLeafService]
+    comptime assert conforms_to(
+        WrappedT, Service & Deinitable
+    ), "Router.layer wrapped service must conform to Service & Deinitable"
+    comptime SvcT = downcast[WrappedT, Service & Deinitable]
+    var l_copy = layer_ctx.unsafe_bitcast[L]()[].copy()
+    var wrapped = l_copy^.layer(_RouteLeafService(inner_entry))
+    var svc_val = rebind_var[SvcT](wrapped^)
+    var a = alloc(Layout[SvcT].single())
+    var p = a^.unsafe_leak()
+    p.unsafe_write(svc_val^)
+    return (
+        p.unsafe_bitcast[NoneType](),
+        _call_layered_svc[SvcT],
+        _drop_boxed_fn[SvcT],
+    )
+
+
+def _noop_layered_invoke(
+    ctx: MutOpaquePointer[MutUntrackedOrigin],
+    mut io: WebIo,
+    var parts: RequestParts,
+    var body: Body,
+    tok: StopToken,
+) -> Response:
+    _ = ctx
+    _ = io
+    _ = parts^
+    body^.abort()
+    _ = tok
+    return Rejection.internal("uninitialized route layer").into_response()
+
+
+def _noop_drop(ctx: MutOpaquePointer[MutUntrackedOrigin]):
+    _ = ctx
+
+
+def _dispatch_entry(
+    entry: _HandlerEntry,
+    rt_ptr: MutPointer[_ShardRuntime, MutUntrackedOrigin],
+    mut wio: WebIo,
+    var parts: RequestParts,
+    var body: Body,
+    tok: StopToken,
+) -> Response:
+    if entry.layer_spec_idx < 0:
+        return entry.invoke_fn(entry.ctx, wio, parts^, body^, tok)
+    var dctx = _RouteDispatchCtx(
+        rt_ptr,
+        parts.path_params.copy(),
+        parts.limits,
+        parts.body_limit,
+        parts.body_limit_explicit,
+        parts.shard_id,
+        parts._app_states,
+        parts._shard_states,
+        parts._scratch,
+        parts._stream_tracker,
+    )
+    var blim = parts.body_limit
+    var bexp = parts.body_limit_explicit
+    var req = parts^.into_request(body^)
+    var prev_ctx = wio._dispatch_ctx
+    wio._dispatch_ctx = Optional(
+        Pointer(to=dctx)
+        .unsafe_bitcast[NoneType]()
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    ref slot = rt_ptr[].layered_svcs[entry.layer_spec_idx]
+    var resp: Response
+    try:
+        resp = slot.call_fn(slot.svc_ptr, wio, req^, tok, blim, bexp)
+    except err:
+        resp = Rejection.from_http_error(err).into_response()
+    wio._dispatch_ctx = prev_ctx
+    _ = dctx^
+    return resp^
 
 
 # ===-----------------------------------------------------------------------===#
@@ -1423,52 +1872,62 @@ struct _RouterInner(Defaultable, Deinitable, Movable, Send):
     var records: List[RouteRecord]
     var handlers: List[_HandlerEntry]
     var owned_boxes: List[_OwnedHandlerBox]
+    var layer_specs: List[_LayerSpec]
     var fallback_handler: Optional[_HandlerEntry]
     var limits: WebLimitsConfig
     var limits_explicit: Bool
-    var app_state_ptr: MutOpaquePointer[MutUntrackedOrigin]
-    var app_state_hash: UInt64
-    var app_state_name: StaticString
-    var app_state_drop: Optional[
-        def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None
-    ]
+    var app_states: List[_TypeStateSlot]
 
     def __init__(out self):
         self.tree = RadixTree()
         self.records = List[RouteRecord]()
         self.handlers = List[_HandlerEntry]()
         self.owned_boxes = List[_OwnedHandlerBox]()
+        self.layer_specs = List[_LayerSpec]()
         self.fallback_handler = None
         self.limits = WebLimitsConfig()
         self.limits_explicit = False
-        self.app_state_ptr = MutOpaquePointer[
-            MutUntrackedOrigin
-        ].unsafe_dangling()
-        self.app_state_hash = 0
-        self.app_state_name = ""
-        self.app_state_drop = None
+        self.app_states = List[_TypeStateSlot]()
 
-    def __deinit__(deinit self):
-        if case .some(df) = self.app_state_drop:
-            df(self.app_state_ptr)
+    def insert_app_state[
+        S: Copyable & Deinitable & Send
+    ](mut self, var state: S):
+        var a = alloc(Layout[S].single())
+        var p = a^.unsafe_leak()
+        p.unsafe_write(state^)
+        comptime name: StaticString = reflect[S].name()
+        comptime h: UInt64 = _type_fnv1a_64(name)
+        var slot = _TypeStateSlot(
+            p.unsafe_bitcast[NoneType](), h, name, _drop_boxed_any[S]
+        )
+        for i in range(len(self.app_states)):
+            if (
+                self.app_states[i].type_hash == h
+                and self.app_states[i].type_name == name
+            ):
+                self.app_states[i] = slot^
+                return
+        self.app_states.append(slot^)
 
 
 struct _ShardRuntime(Defaultable, Deinitable, Movable):
+    var shared: Optional[ArcPointer[_RouterInner]]
     var scratch: ResponseScratchPool
     var stream_tracker: Optional[
         MutPointer[ShardStreamTracker, MutUntrackedOrigin]
     ]
-    var shard_state_ptr: MutOpaquePointer[MutUntrackedOrigin]
-    var shard_state_hash: UInt64
-    var shard_state_name: StaticString
-    var shard_state_drop: Optional[
-        def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None
-    ]
+    var shard_states: List[_ShardStateSlot]
+    var layered_svcs: List[_ShardLayeredSlot]
 
     def __init__(out self):
         self = Self(0)
 
-    def __init__(out self, shard_id: Int):
+    def __init__(
+        out self,
+        shard_id: Int,
+        var shared: Optional[ArcPointer[_RouterInner]] = None,
+    ):
+        self.shared = shared^
         self.scratch = ResponseScratchPool(
             slab_size=ResponseScratchPool.DEFAULT_SLAB_SIZE,
             ring_size=ResponseScratchPool.DEFAULT_RING_SIZE,
@@ -1482,22 +1941,26 @@ struct _ShardRuntime(Defaultable, Deinitable, Movable):
 
         tp.unsafe_write(init_with=_mk_tracker)
         self.stream_tracker = Optional(tp)
-        self.shard_state_ptr = MutOpaquePointer[
-            MutUntrackedOrigin
-        ].unsafe_dangling()
-        self.shard_state_hash = 0
-        self.shard_state_name = ""
-        self.shard_state_drop = None
+        self.shard_states = List[_ShardStateSlot]()
+        self.layered_svcs = List[_ShardLayeredSlot]()
+        if case .some(ref sh) = self.shared:
+            ref specs = sh[].layer_specs
+            for i in range(len(specs)):
+                var s_ptr, c_fn, d_fn = specs[i].init_fn(
+                    specs[i].layer_ctx, specs[i].inner_entry
+                )
+                self.layered_svcs.append(_ShardLayeredSlot(s_ptr, c_fn, d_fn))
 
     def __init__(out self, *, deinit move: Self):
+        self.shared = move.shared^
         self.scratch = move.scratch^
         self.stream_tracker = move.stream_tracker
-        self.shard_state_ptr = move.shard_state_ptr
-        self.shard_state_hash = move.shard_state_hash
-        self.shard_state_name = move.shard_state_name
-        self.shard_state_drop = move.shard_state_drop
+        self.shard_states = move.shard_states^
+        self.layered_svcs = move.layered_svcs^
 
     def __deinit__(deinit self):
+        # Drop layered services before dropping shared router boxes / tracker.
+        self.layered_svcs.clear()
         if case .some(tp) = self.stream_tracker:
             tp.unsafe_deinit_pointee()
             dealloc(
@@ -1506,19 +1969,27 @@ struct _ShardRuntime(Defaultable, Deinitable, Movable):
                     layout=Layout[ShardStreamTracker].single(),
                 )
             )
-        if case .some(df) = self.shard_state_drop:
-            df(self.shard_state_ptr)
+        self.shard_states.clear()
+
+    def insert_shard_state(mut self, var slot: _ShardStateSlot):
+        for i in range(len(self.shard_states)):
+            if (
+                self.shard_states[i].type_hash == slot.type_hash
+                and self.shard_states[i].type_name == slot.type_name
+            ):
+                self.shard_states[i] = slot^
+                return
+        self.shard_states.append(slot^)
 
 
 struct RouterService(BodyLimitAware, Copyable, Deinitable, Movable, Service):
-    """Compact (`<= 256` B), `Copyable` per-shard HTTP `Service` executing `RadixTree` routing.
+    """Compact (`<= 256` B, 24 B actual), `Copyable` per-shard HTTP `Service` with zero atomic RMWs on `copy()`.
     """
 
     comptime Request = Request
     comptime Response = Response
     comptime Error = HttpError
 
-    var _shared: ArcPointer[_RouterInner]
     var _shard: LocalRc[_ShardRuntime]
     var _shard_id: Int
     var _body_limit: Int
@@ -1526,18 +1997,19 @@ struct RouterService(BodyLimitAware, Copyable, Deinitable, Movable, Service):
     @doc_hidden
     def __init__(
         out self,
-        var shared: ArcPointer[_RouterInner],
         var shard: LocalRc[_ShardRuntime],
         shard_id: Int,
         body_limit: Int,
     ):
-        self._shared = shared^
+        comptime assert (
+            size_of[Self]() <= 256
+        ), "RouterService must stay <= 256 bytes for H2 SlabAllocator"
         self._shard = shard^
         self._shard_id = shard_id
         self._body_limit = body_limit
 
+    @inline(.always)
     def __init__(out self, *, copy: Self):
-        self._shared = copy._shared
         self._shard = copy._shard.copy()
         self._shard_id = copy._shard_id
         self._body_limit = copy._body_limit
@@ -1548,9 +2020,7 @@ struct RouterService(BodyLimitAware, Copyable, Deinitable, Movable, Service):
     ](
         mut self, mut io: I, var req: Request, tok: StopToken
     ) raises HttpError -> Response:
-        return self._call_impl(
-            io, req^, tok, self._body_limit, self._shared[].limits_explicit
-        )
+        return self._call_impl(io, req^, tok, self._body_limit, False)
 
     def call_with_body_limit[
         I: Io
@@ -1576,11 +2046,11 @@ struct RouterService(BodyLimitAware, Copyable, Deinitable, Movable, Service):
         eff_limit: Int,
         body_limit_explicit: Bool,
     ) raises HttpError -> Response:
+        var rt_ptr = self._shard.as_mut_ptr()
+        ref shared = rt_ptr[].shared.unsafe_value()[]
         var path_bytes = req.uri.path()
         var params = PathParams()
-        var m = self._shared[].tree.match_path(
-            path_bytes.as_span(), req.method, params
-        )
+        var m = shared.tree.match_path(path_bytes.as_span(), req.method, params)
         _ = path_bytes^
 
         if m.kind == RouteMatch.KIND_METHOD_NOT_ALLOWED:
@@ -1589,8 +2059,27 @@ struct RouterService(BodyLimitAware, Copyable, Deinitable, Movable, Service):
                 m^.take_allow_header()
             ).into_response()
 
+        var app_states_ptr: Optional[
+            ImmPointer[List[_TypeStateSlot], ImmUntrackedOrigin]
+        ] = None
+        if len(shared.app_states) > 0:
+            app_states_ptr = Optional(
+                Pointer(to=shared.app_states)
+                .unsafe_mut_cast[False]()
+                .unsafe_origin_cast[ImmUntrackedOrigin]()
+            )
+        var shard_states_ptr: Optional[
+            ImmPointer[List[_ShardStateSlot], ImmUntrackedOrigin]
+        ] = None
+        if len(rt_ptr[].shard_states) > 0:
+            shard_states_ptr = Optional(
+                Pointer(to=rt_ptr[].shard_states)
+                .unsafe_mut_cast[False]()
+                .unsafe_origin_cast[ImmUntrackedOrigin]()
+            )
+
         if m.kind == RouteMatch.KIND_NOT_FOUND:
-            if case .some(ref fb) = self._shared[].fallback_handler:
+            if case .some(ref fb) = shared.fallback_handler:
                 var parts, body = RequestParts.from_request(
                     req^,
                     params^,
@@ -1598,14 +2087,10 @@ struct RouterService(BodyLimitAware, Copyable, Deinitable, Movable, Service):
                     body_limit_explicit,
                     self._shard_id,
                     tok,
+                    shared.limits,
                 )
-                var rt_ptr = self._shard.as_mut_ptr()
-                parts._app_state = self._shared[].app_state_ptr
-                parts._app_state_hash = self._shared[].app_state_hash
-                parts._app_state_name = self._shared[].app_state_name
-                parts._shard_state = rt_ptr[].shard_state_ptr
-                parts._shard_state_hash = rt_ptr[].shard_state_hash
-                parts._shard_state_name = rt_ptr[].shard_state_name
+                parts._app_states = app_states_ptr
+                parts._shard_states = shard_states_ptr
                 parts._scratch = Optional(
                     Pointer(to=rt_ptr[].scratch).unsafe_origin_cast[
                         MutUntrackedOrigin
@@ -1613,11 +2098,11 @@ struct RouterService(BodyLimitAware, Copyable, Deinitable, Movable, Service):
                 )
                 parts._stream_tracker = rt_ptr[].stream_tracker
                 var wio = WebIo.from_io(io)
-                return fb.invoke_fn(fb.ctx, wio, parts^, body^, tok)
+                return _dispatch_entry(fb, rt_ptr, wio, parts^, body^, tok)
             req.take_body().abort()
             return Rejection.not_found().into_response()
 
-        ref entry = self._shared[].handlers[m.handler_idx]
+        ref entry = shared.handlers[m.handler_idx]
         var parts, body = RequestParts.from_request(
             req^,
             params^,
@@ -1625,14 +2110,10 @@ struct RouterService(BodyLimitAware, Copyable, Deinitable, Movable, Service):
             body_limit_explicit,
             self._shard_id,
             tok,
+            shared.limits,
         )
-        var rt_ptr = self._shard.as_mut_ptr()
-        parts._app_state = self._shared[].app_state_ptr
-        parts._app_state_hash = self._shared[].app_state_hash
-        parts._app_state_name = self._shared[].app_state_name
-        parts._shard_state = rt_ptr[].shard_state_ptr
-        parts._shard_state_hash = rt_ptr[].shard_state_hash
-        parts._shard_state_name = rt_ptr[].shard_state_name
+        parts._app_states = app_states_ptr
+        parts._shard_states = shard_states_ptr
         parts._scratch = Optional(
             Pointer(to=rt_ptr[].scratch).unsafe_origin_cast[
                 MutUntrackedOrigin
@@ -1640,9 +2121,18 @@ struct RouterService(BodyLimitAware, Copyable, Deinitable, Movable, Service):
         )
         parts._stream_tracker = rt_ptr[].stream_tracker
         var wio = WebIo.from_io(io)
-        var resp = entry.invoke_fn(entry.ctx, wio, parts^, body^, tok)
+        var resp = _dispatch_entry(entry, rt_ptr, wio, parts^, body^, tok)
         if m.effective_head:
-            resp.body = Body.empty()
+            if not resp.status.must_omit_body() and not resp.headers.contains(
+                HeaderId.CONTENT_LENGTH
+            ):
+                if case .some(klen) = resp.body.known_len():
+                    resp.headers.append_validated(
+                        HeaderId.CONTENT_LENGTH,
+                        Bytes(),
+                        _format_cl_bytes(klen, rt_ptr[].scratch),
+                    )
+            resp.take_body().abort()
         return resp^
 
 
@@ -1717,10 +2207,50 @@ struct Router(Defaultable, Deinitable, Movable):
         """Returns the registered route table for inspection or v0.2 OpenAPI."""
         return self._inner.records
 
+    def with_limits(mut self, limits: WebLimitsConfig):
+        """Configures `WebLimitsConfig` on this router (preserved across `nest`/`merge`).
+        """
+        self._inner.limits = limits
+        self._inner.limits_explicit = True
+
+    def with_state[S: Copyable & Deinitable & Send](mut self, var state: S):
+        """Registers shared `Send` state of type `S` on this router (multi-state safe).
+        """
+        self._inner.insert_app_state(state^)
+
+    def layer[
+        L: Layer & Copyable & Deinitable & Send
+    ](mut self, var layer_val: L):
+        """Wraps all currently registered routes (and fallback, if set) on this router with `layer_val`.
+
+        Zero-alloc on request hot paths (`alloc_spy == 0`), fiber-safe, and multi-shard TSan-safe.
+        """
+        var lctx, ldf = _box_fn(layer_val^)
+        self._inner.owned_boxes.append(_OwnedHandlerBox(lctx, ldf))
+        for i in range(len(self._inner.handlers)):
+            var old_entry = self._inner.handlers[i].copy()
+            var spec_idx = len(self._inner.layer_specs)
+            self._inner.layer_specs.append(
+                _LayerSpec(lctx, old_entry, _init_layered_shard_svc[L])
+            )
+            self._inner.handlers[i] = _HandlerEntry(
+                lctx, _noop_layered_invoke, _noop_drop, spec_idx
+            )
+        if case .some(ref old_fb) = self._inner.fallback_handler:
+            var spec_idx = len(self._inner.layer_specs)
+            self._inner.layer_specs.append(
+                _LayerSpec(lctx, old_fb.copy(), _init_layered_shard_svc[L])
+            )
+            self._inner.fallback_handler = Optional(
+                _HandlerEntry(lctx, _noop_layered_invoke, _noop_drop, spec_idx)
+            )
+
     # --- Raw `Request` escape hatch ---
     def route_request[
+        E: Movable & Deinitable,
+        //,
         R: Movable & Deinitable,
-        F: def(var Request) raises -> R,
+        F: def(var Request) raises E -> R,
     ](
         mut self,
         method_mask: MethodFilter,
@@ -1736,8 +2266,10 @@ struct Router(Defaultable, Deinitable, Movable):
 
     # --- `WebContext[WebIo]` handler ---
     def route_ctx[
+        E: Movable & Deinitable,
+        //,
         R: Movable & Deinitable,
-        F: def(mut WebContext[WebIo]) raises -> R,
+        F: def(mut WebContext[WebIo]) raises E -> R,
     ](
         mut self,
         method_mask: MethodFilter,
@@ -1753,8 +2285,10 @@ struct Router(Defaultable, Deinitable, Movable):
 
     # --- 0..4 Typed Extractor Handlers ---
     def route[
+        E: Movable & Deinitable,
+        //,
         R: Movable & Deinitable,
-        F: def() raises -> R,
+        F: def() raises E -> R,
     ](
         mut self,
         method_mask: MethodFilter,
@@ -1769,9 +2303,11 @@ struct Router(Defaultable, Deinitable, Movable):
         self._register(method_mask.bits, pattern, ctx, _invoke_0[R, F], df, m)
 
     def route[
+        E: Movable & Deinitable,
+        //,
         E1: FromRequest,
         R: Movable & Deinitable,
-        F: def(var E1) raises -> R,
+        F: def(var E1) raises E -> R,
     ](
         mut self,
         method_mask: MethodFilter,
@@ -1790,10 +2326,12 @@ struct Router(Defaultable, Deinitable, Movable):
         )
 
     def route[
+        E: Movable & Deinitable,
+        //,
         E1: FromRequestParts,
         E2: FromRequest,
         R: Movable & Deinitable,
-        F: def(var E1, var E2) raises -> R,
+        F: def(var E1, var E2) raises E -> R,
     ](
         mut self,
         method_mask: MethodFilter,
@@ -1812,11 +2350,13 @@ struct Router(Defaultable, Deinitable, Movable):
         )
 
     def route[
+        E: Movable & Deinitable,
+        //,
         E1: FromRequestParts,
         E2: FromRequestParts,
         E3: FromRequest,
         R: Movable & Deinitable,
-        F: def(var E1, var E2, var E3) raises -> R,
+        F: def(var E1, var E2, var E3) raises E -> R,
     ](
         mut self,
         method_mask: MethodFilter,
@@ -1835,12 +2375,14 @@ struct Router(Defaultable, Deinitable, Movable):
         )
 
     def route[
+        E: Movable & Deinitable,
+        //,
         E1: FromRequestParts,
         E2: FromRequestParts,
         E3: FromRequestParts,
         E4: FromRequest,
         R: Movable & Deinitable,
-        F: def(var E1, var E2, var E3, var E4) raises -> R,
+        F: def(var E1, var E2, var E3, var E4) raises E -> R,
     ](
         mut self,
         method_mask: MethodFilter,
@@ -1865,8 +2407,10 @@ struct Router(Defaultable, Deinitable, Movable):
 
     # --- HTTP Method Shorthands (GET/POST/PUT/DELETE/PATCH/OPTIONS/HEAD/ANY) ---
     def get[
+        E: Movable & Deinitable,
+        //,
         R: Movable & Deinitable,
-        F: def() raises -> R,
+        F: def() raises E -> R,
     ](
         mut self,
         pattern: StaticString,
@@ -1876,9 +2420,11 @@ struct Router(Defaultable, Deinitable, Movable):
         self.route(MethodFilter.GET, pattern, handler^, meta)
 
     def get[
+        E: Movable & Deinitable,
+        //,
         E1: FromRequest,
         R: Movable & Deinitable,
-        F: def(var E1) raises -> R,
+        F: def(var E1) raises E -> R,
     ](
         mut self,
         pattern: StaticString,
@@ -1888,10 +2434,12 @@ struct Router(Defaultable, Deinitable, Movable):
         self.route[E1, R, F](MethodFilter.GET, pattern, handler^, meta)
 
     def get[
+        E: Movable & Deinitable,
+        //,
         E1: FromRequestParts,
         E2: FromRequest,
         R: Movable & Deinitable,
-        F: def(var E1, var E2) raises -> R,
+        F: def(var E1, var E2) raises E -> R,
     ](
         mut self,
         pattern: StaticString,
@@ -1901,11 +2449,13 @@ struct Router(Defaultable, Deinitable, Movable):
         self.route[E1, E2, R, F](MethodFilter.GET, pattern, handler^, meta)
 
     def get[
+        E: Movable & Deinitable,
+        //,
         E1: FromRequestParts,
         E2: FromRequestParts,
         E3: FromRequest,
         R: Movable & Deinitable,
-        F: def(var E1, var E2, var E3) raises -> R,
+        F: def(var E1, var E2, var E3) raises E -> R,
     ](
         mut self,
         pattern: StaticString,
@@ -1915,12 +2465,14 @@ struct Router(Defaultable, Deinitable, Movable):
         self.route[E1, E2, E3, R, F](MethodFilter.GET, pattern, handler^, meta)
 
     def get[
+        E: Movable & Deinitable,
+        //,
         E1: FromRequestParts,
         E2: FromRequestParts,
         E3: FromRequestParts,
         E4: FromRequest,
         R: Movable & Deinitable,
-        F: def(var E1, var E2, var E3, var E4) raises -> R,
+        F: def(var E1, var E2, var E3, var E4) raises E -> R,
     ](
         mut self,
         pattern: StaticString,
@@ -1932,8 +2484,10 @@ struct Router(Defaultable, Deinitable, Movable):
         )
 
     def get_ctx[
+        E: Movable & Deinitable,
+        //,
         R: Movable & Deinitable,
-        F: def(mut WebContext[WebIo]) raises -> R,
+        F: def(mut WebContext[WebIo]) raises E -> R,
     ](
         mut self,
         pattern: StaticString,
@@ -1943,8 +2497,10 @@ struct Router(Defaultable, Deinitable, Movable):
         self.route_ctx[R, F](MethodFilter.GET, pattern, handler^, meta)
 
     def get_req[
+        E: Movable & Deinitable,
+        //,
         R: Movable & Deinitable,
-        F: def(var Request) raises -> R,
+        F: def(var Request) raises E -> R,
     ](
         mut self,
         pattern: StaticString,
@@ -1954,8 +2510,10 @@ struct Router(Defaultable, Deinitable, Movable):
         self.route_request[R, F](MethodFilter.GET, pattern, handler^, meta)
 
     def post[
+        E: Movable & Deinitable,
+        //,
         R: Movable & Deinitable,
-        F: def() raises -> R,
+        F: def() raises E -> R,
     ](
         mut self,
         pattern: StaticString,
@@ -1965,9 +2523,11 @@ struct Router(Defaultable, Deinitable, Movable):
         self.route(MethodFilter.POST, pattern, handler^, meta)
 
     def post[
+        E: Movable & Deinitable,
+        //,
         E1: FromRequest,
         R: Movable & Deinitable,
-        F: def(var E1) raises -> R,
+        F: def(var E1) raises E -> R,
     ](
         mut self,
         pattern: StaticString,
@@ -1977,10 +2537,12 @@ struct Router(Defaultable, Deinitable, Movable):
         self.route[E1, R, F](MethodFilter.POST, pattern, handler^, meta)
 
     def post[
+        E: Movable & Deinitable,
+        //,
         E1: FromRequestParts,
         E2: FromRequest,
         R: Movable & Deinitable,
-        F: def(var E1, var E2) raises -> R,
+        F: def(var E1, var E2) raises E -> R,
     ](
         mut self,
         pattern: StaticString,
@@ -1990,11 +2552,13 @@ struct Router(Defaultable, Deinitable, Movable):
         self.route[E1, E2, R, F](MethodFilter.POST, pattern, handler^, meta)
 
     def post[
+        E: Movable & Deinitable,
+        //,
         E1: FromRequestParts,
         E2: FromRequestParts,
         E3: FromRequest,
         R: Movable & Deinitable,
-        F: def(var E1, var E2, var E3) raises -> R,
+        F: def(var E1, var E2, var E3) raises E -> R,
     ](
         mut self,
         pattern: StaticString,
@@ -2004,12 +2568,14 @@ struct Router(Defaultable, Deinitable, Movable):
         self.route[E1, E2, E3, R, F](MethodFilter.POST, pattern, handler^, meta)
 
     def post[
+        E: Movable & Deinitable,
+        //,
         E1: FromRequestParts,
         E2: FromRequestParts,
         E3: FromRequestParts,
         E4: FromRequest,
         R: Movable & Deinitable,
-        F: def(var E1, var E2, var E3, var E4) raises -> R,
+        F: def(var E1, var E2, var E3, var E4) raises E -> R,
     ](
         mut self,
         pattern: StaticString,
@@ -2021,8 +2587,10 @@ struct Router(Defaultable, Deinitable, Movable):
         )
 
     def post_ctx[
+        E: Movable & Deinitable,
+        //,
         R: Movable & Deinitable,
-        F: def(mut WebContext[WebIo]) raises -> R,
+        F: def(mut WebContext[WebIo]) raises E -> R,
     ](
         mut self,
         pattern: StaticString,
@@ -2032,8 +2600,10 @@ struct Router(Defaultable, Deinitable, Movable):
         self.route_ctx[R, F](MethodFilter.POST, pattern, handler^, meta)
 
     def put[
+        E: Movable & Deinitable,
+        //,
         R: Movable & Deinitable,
-        F: def() raises -> R,
+        F: def() raises E -> R,
     ](
         mut self,
         pattern: StaticString,
@@ -2043,9 +2613,11 @@ struct Router(Defaultable, Deinitable, Movable):
         self.route(MethodFilter.PUT, pattern, handler^, meta)
 
     def put[
+        E: Movable & Deinitable,
+        //,
         E1: FromRequest,
         R: Movable & Deinitable,
-        F: def(var E1) raises -> R,
+        F: def(var E1) raises E -> R,
     ](
         mut self,
         pattern: StaticString,
@@ -2055,10 +2627,12 @@ struct Router(Defaultable, Deinitable, Movable):
         self.route[E1, R, F](MethodFilter.PUT, pattern, handler^, meta)
 
     def put[
+        E: Movable & Deinitable,
+        //,
         E1: FromRequestParts,
         E2: FromRequest,
         R: Movable & Deinitable,
-        F: def(var E1, var E2) raises -> R,
+        F: def(var E1, var E2) raises E -> R,
     ](
         mut self,
         pattern: StaticString,
@@ -2068,11 +2642,13 @@ struct Router(Defaultable, Deinitable, Movable):
         self.route[E1, E2, R, F](MethodFilter.PUT, pattern, handler^, meta)
 
     def put[
+        E: Movable & Deinitable,
+        //,
         E1: FromRequestParts,
         E2: FromRequestParts,
         E3: FromRequest,
         R: Movable & Deinitable,
-        F: def(var E1, var E2, var E3) raises -> R,
+        F: def(var E1, var E2, var E3) raises E -> R,
     ](
         mut self,
         pattern: StaticString,
@@ -2081,9 +2657,30 @@ struct Router(Defaultable, Deinitable, Movable):
     ) raises WebError:
         self.route[E1, E2, E3, R, F](MethodFilter.PUT, pattern, handler^, meta)
 
-    def put_ctx[
+    def put[
+        E: Movable & Deinitable,
+        //,
+        E1: FromRequestParts,
+        E2: FromRequestParts,
+        E3: FromRequestParts,
+        E4: FromRequest,
         R: Movable & Deinitable,
-        F: def(mut WebContext[WebIo]) raises -> R,
+        F: def(var E1, var E2, var E3, var E4) raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.route[E1, E2, E3, E4, R, F](
+            MethodFilter.PUT, pattern, handler^, meta
+        )
+
+    def put_ctx[
+        E: Movable & Deinitable,
+        //,
+        R: Movable & Deinitable,
+        F: def(mut WebContext[WebIo]) raises E -> R,
     ](
         mut self,
         pattern: StaticString,
@@ -2093,8 +2690,10 @@ struct Router(Defaultable, Deinitable, Movable):
         self.route_ctx[R, F](MethodFilter.PUT, pattern, handler^, meta)
 
     def delete[
+        E: Movable & Deinitable,
+        //,
         R: Movable & Deinitable,
-        F: def() raises -> R,
+        F: def() raises E -> R,
     ](
         mut self,
         pattern: StaticString,
@@ -2104,9 +2703,11 @@ struct Router(Defaultable, Deinitable, Movable):
         self.route(MethodFilter.DELETE, pattern, handler^, meta)
 
     def delete[
+        E: Movable & Deinitable,
+        //,
         E1: FromRequest,
         R: Movable & Deinitable,
-        F: def(var E1) raises -> R,
+        F: def(var E1) raises E -> R,
     ](
         mut self,
         pattern: StaticString,
@@ -2116,10 +2717,12 @@ struct Router(Defaultable, Deinitable, Movable):
         self.route[E1, R, F](MethodFilter.DELETE, pattern, handler^, meta)
 
     def delete[
+        E: Movable & Deinitable,
+        //,
         E1: FromRequestParts,
         E2: FromRequest,
         R: Movable & Deinitable,
-        F: def(var E1, var E2) raises -> R,
+        F: def(var E1, var E2) raises E -> R,
     ](
         mut self,
         pattern: StaticString,
@@ -2128,9 +2731,48 @@ struct Router(Defaultable, Deinitable, Movable):
     ) raises WebError:
         self.route[E1, E2, R, F](MethodFilter.DELETE, pattern, handler^, meta)
 
-    def delete_ctx[
+    def delete[
+        E: Movable & Deinitable,
+        //,
+        E1: FromRequestParts,
+        E2: FromRequestParts,
+        E3: FromRequest,
         R: Movable & Deinitable,
-        F: def(mut WebContext[WebIo]) raises -> R,
+        F: def(var E1, var E2, var E3) raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.route[E1, E2, E3, R, F](
+            MethodFilter.DELETE, pattern, handler^, meta
+        )
+
+    def delete[
+        E: Movable & Deinitable,
+        //,
+        E1: FromRequestParts,
+        E2: FromRequestParts,
+        E3: FromRequestParts,
+        E4: FromRequest,
+        R: Movable & Deinitable,
+        F: def(var E1, var E2, var E3, var E4) raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.route[E1, E2, E3, E4, R, F](
+            MethodFilter.DELETE, pattern, handler^, meta
+        )
+
+    def delete_ctx[
+        E: Movable & Deinitable,
+        //,
+        R: Movable & Deinitable,
+        F: def(mut WebContext[WebIo]) raises E -> R,
     ](
         mut self,
         pattern: StaticString,
@@ -2140,8 +2782,10 @@ struct Router(Defaultable, Deinitable, Movable):
         self.route_ctx[R, F](MethodFilter.DELETE, pattern, handler^, meta)
 
     def patch[
+        E: Movable & Deinitable,
+        //,
         R: Movable & Deinitable,
-        F: def() raises -> R,
+        F: def() raises E -> R,
     ](
         mut self,
         pattern: StaticString,
@@ -2151,9 +2795,11 @@ struct Router(Defaultable, Deinitable, Movable):
         self.route(MethodFilter.PATCH, pattern, handler^, meta)
 
     def patch[
+        E: Movable & Deinitable,
+        //,
         E1: FromRequest,
         R: Movable & Deinitable,
-        F: def(var E1) raises -> R,
+        F: def(var E1) raises E -> R,
     ](
         mut self,
         pattern: StaticString,
@@ -2163,10 +2809,12 @@ struct Router(Defaultable, Deinitable, Movable):
         self.route[E1, R, F](MethodFilter.PATCH, pattern, handler^, meta)
 
     def patch[
+        E: Movable & Deinitable,
+        //,
         E1: FromRequestParts,
         E2: FromRequest,
         R: Movable & Deinitable,
-        F: def(var E1, var E2) raises -> R,
+        F: def(var E1, var E2) raises E -> R,
     ](
         mut self,
         pattern: StaticString,
@@ -2175,9 +2823,61 @@ struct Router(Defaultable, Deinitable, Movable):
     ) raises WebError:
         self.route[E1, E2, R, F](MethodFilter.PATCH, pattern, handler^, meta)
 
-    def options[
+    def patch[
+        E: Movable & Deinitable,
+        //,
+        E1: FromRequestParts,
+        E2: FromRequestParts,
+        E3: FromRequest,
         R: Movable & Deinitable,
-        F: def() raises -> R,
+        F: def(var E1, var E2, var E3) raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.route[E1, E2, E3, R, F](
+            MethodFilter.PATCH, pattern, handler^, meta
+        )
+
+    def patch[
+        E: Movable & Deinitable,
+        //,
+        E1: FromRequestParts,
+        E2: FromRequestParts,
+        E3: FromRequestParts,
+        E4: FromRequest,
+        R: Movable & Deinitable,
+        F: def(var E1, var E2, var E3, var E4) raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.route[E1, E2, E3, E4, R, F](
+            MethodFilter.PATCH, pattern, handler^, meta
+        )
+
+    def patch_ctx[
+        E: Movable & Deinitable,
+        //,
+        R: Movable & Deinitable,
+        F: def(mut WebContext[WebIo]) raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.route_ctx[R, F](MethodFilter.PATCH, pattern, handler^, meta)
+
+    def options[
+        E: Movable & Deinitable,
+        //,
+        R: Movable & Deinitable,
+        F: def() raises E -> R,
     ](
         mut self,
         pattern: StaticString,
@@ -2186,9 +2886,90 @@ struct Router(Defaultable, Deinitable, Movable):
     ) raises WebError:
         self.route(MethodFilter.OPTIONS, pattern, handler^, meta)
 
-    def head[
+    def options[
+        E: Movable & Deinitable,
+        //,
+        E1: FromRequest,
         R: Movable & Deinitable,
-        F: def() raises -> R,
+        F: def(var E1) raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.route[E1, R, F](MethodFilter.OPTIONS, pattern, handler^, meta)
+
+    def options[
+        E: Movable & Deinitable,
+        //,
+        E1: FromRequestParts,
+        E2: FromRequest,
+        R: Movable & Deinitable,
+        F: def(var E1, var E2) raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.route[E1, E2, R, F](MethodFilter.OPTIONS, pattern, handler^, meta)
+
+    def options[
+        E: Movable & Deinitable,
+        //,
+        E1: FromRequestParts,
+        E2: FromRequestParts,
+        E3: FromRequest,
+        R: Movable & Deinitable,
+        F: def(var E1, var E2, var E3) raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.route[E1, E2, E3, R, F](
+            MethodFilter.OPTIONS, pattern, handler^, meta
+        )
+
+    def options[
+        E: Movable & Deinitable,
+        //,
+        E1: FromRequestParts,
+        E2: FromRequestParts,
+        E3: FromRequestParts,
+        E4: FromRequest,
+        R: Movable & Deinitable,
+        F: def(var E1, var E2, var E3, var E4) raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.route[E1, E2, E3, E4, R, F](
+            MethodFilter.OPTIONS, pattern, handler^, meta
+        )
+
+    def options_ctx[
+        E: Movable & Deinitable,
+        //,
+        R: Movable & Deinitable,
+        F: def(mut WebContext[WebIo]) raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.route_ctx[R, F](MethodFilter.OPTIONS, pattern, handler^, meta)
+
+    def head[
+        E: Movable & Deinitable,
+        //,
+        R: Movable & Deinitable,
+        F: def() raises E -> R,
     ](
         mut self,
         pattern: StaticString,
@@ -2197,9 +2978,88 @@ struct Router(Defaultable, Deinitable, Movable):
     ) raises WebError:
         self.route(MethodFilter.HEAD, pattern, handler^, meta)
 
-    def any[
+    def head[
+        E: Movable & Deinitable,
+        //,
+        E1: FromRequest,
         R: Movable & Deinitable,
-        F: def(mut WebContext[WebIo]) raises -> R,
+        F: def(var E1) raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.route[E1, R, F](MethodFilter.HEAD, pattern, handler^, meta)
+
+    def head[
+        E: Movable & Deinitable,
+        //,
+        E1: FromRequestParts,
+        E2: FromRequest,
+        R: Movable & Deinitable,
+        F: def(var E1, var E2) raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.route[E1, E2, R, F](MethodFilter.HEAD, pattern, handler^, meta)
+
+    def head[
+        E: Movable & Deinitable,
+        //,
+        E1: FromRequestParts,
+        E2: FromRequestParts,
+        E3: FromRequest,
+        R: Movable & Deinitable,
+        F: def(var E1, var E2, var E3) raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.route[E1, E2, E3, R, F](MethodFilter.HEAD, pattern, handler^, meta)
+
+    def head[
+        E: Movable & Deinitable,
+        //,
+        E1: FromRequestParts,
+        E2: FromRequestParts,
+        E3: FromRequestParts,
+        E4: FromRequest,
+        R: Movable & Deinitable,
+        F: def(var E1, var E2, var E3, var E4) raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.route[E1, E2, E3, E4, R, F](
+            MethodFilter.HEAD, pattern, handler^, meta
+        )
+
+    def head_ctx[
+        E: Movable & Deinitable,
+        //,
+        R: Movable & Deinitable,
+        F: def(mut WebContext[WebIo]) raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.route_ctx[R, F](MethodFilter.HEAD, pattern, handler^, meta)
+
+    def any[
+        E: Movable & Deinitable,
+        //,
+        R: Movable & Deinitable,
+        F: def(mut WebContext[WebIo]) raises E -> R,
     ](
         mut self,
         pattern: StaticString,
@@ -2208,9 +3068,24 @@ struct Router(Defaultable, Deinitable, Movable):
     ) raises WebError:
         self.route_ctx[R, F](MethodFilter.ANY, pattern, handler^, meta)
 
-    def fallback[
+    def any[
+        E: Movable & Deinitable,
+        //,
         R: Movable & Deinitable,
-        F: def(mut WebContext[WebIo]) raises -> R,
+        F: def() raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.route(MethodFilter.ANY, pattern, handler^, meta)
+
+    def fallback[
+        E: Movable & Deinitable,
+        //,
+        R: Movable & Deinitable,
+        F: def(mut WebContext[WebIo]) raises E -> R,
     ](mut self, var handler: F):
         var ctx, df = _box_fn(handler^)
         self._inner.owned_boxes.append(_OwnedHandlerBox(ctx, df))
@@ -2219,7 +3094,8 @@ struct Router(Defaultable, Deinitable, Movable):
         )
 
     def nest(mut self, prefix: StringSpan, var sub: Router) raises WebError:
-        """Mounts all routes of `sub` under `prefix` (e.g. `"/api/v1"`)."""
+        """Atomically mounts all routes of `sub` under `prefix` (preserving fallback, limits, state, and layers).
+        """
         var pstr = String(prefix)
         var pb = pstr.as_bytes()
         if len(pb) == 0 or pb[0] != UInt8(ord("/")):
@@ -2231,13 +3107,11 @@ struct Router(Defaultable, Deinitable, Movable):
                 WebErrorCode.INVALID_ROUTE,
                 "nest prefix cannot end with '/'",
             )
-        # Transfer handler ownership first
-        var base_h = len(self._inner.handlers)
-        for i in range(len(sub._inner.handlers)):
-            self._inner.handlers.append(sub._inner.handlers[i].copy())
-        while len(sub._inner.owned_boxes) > 0:
-            self._inner.owned_boxes.append(sub._inner.owned_boxes.pop())
 
+        # Stage all route insertions on a shadow RadixTree first so conflicts leave `self` untouched.
+        var base_h = len(self._inner.handlers)
+        var tmp_tree = self._inner.tree.copy()
+        var staged_records = List[RouteRecord](capacity=len(sub._inner.records))
         for i in range(len(sub._inner.records)):
             ref rec = sub._inner.records[i]
             var full_pat: String
@@ -2248,9 +3122,9 @@ struct Router(Defaultable, Deinitable, Movable):
             else:
                 full_pat = pstr + rec.pattern
             var segs, pnames = _parse_route_pattern(full_pat, is_static=False)
-            self._inner.tree.insert(rec.method_mask, segs, base_h + rec.id)
-            var new_id = len(self._inner.records)
-            self._inner.records.append(
+            tmp_tree.insert(rec.method_mask, segs, base_h + rec.id)
+            var new_id = len(self._inner.records) + i
+            staged_records.append(
                 RouteRecord(
                     new_id,
                     rec.method_mask,
@@ -2260,8 +3134,54 @@ struct Router(Defaultable, Deinitable, Movable):
                 )
             )
 
+        # All validations passed — commit atomically.
+        self._inner.tree = tmp_tree^
+        var base_layer = len(self._inner.layer_specs)
+        for i in range(len(sub._inner.layer_specs)):
+            var sp = sub._inner.layer_specs[i].copy()
+            if sp.inner_entry.layer_spec_idx >= 0:
+                sp.inner_entry.layer_spec_idx += base_layer
+            self._inner.layer_specs.append(sp^)
+
+        for i in range(len(sub._inner.handlers)):
+            var ent = sub._inner.handlers[i].copy()
+            if ent.layer_spec_idx >= 0:
+                ent.layer_spec_idx += base_layer
+            self._inner.handlers.append(ent^)
+
+        while len(sub._inner.owned_boxes) > 0:
+            self._inner.owned_boxes.append(sub._inner.owned_boxes.pop())
+
+        for i in range(len(staged_records)):
+            self._inner.records.append(staged_records[i].copy())
+
+        if not self._inner.fallback_handler:
+            if case .some(ref sub_fb) = sub._inner.fallback_handler:
+                var fb = sub_fb.copy()
+                if fb.layer_spec_idx >= 0:
+                    fb.layer_spec_idx += base_layer
+                self._inner.fallback_handler = Optional(fb^)
+
+        if not self._inner.limits_explicit and sub._inner.limits_explicit:
+            self._inner.limits = sub._inner.limits
+            self._inner.limits_explicit = True
+
+        while len(sub._inner.app_states) > 0:
+            var st = sub._inner.app_states.pop()
+            var exists = False
+            for j in range(len(self._inner.app_states)):
+                if (
+                    self._inner.app_states[j].type_hash == st.type_hash
+                    and self._inner.app_states[j].type_name == st.type_name
+                ):
+                    exists = True
+                    break
+            if not exists:
+                self._inner.app_states.append(st^)
+
     def merge(mut self, var other: Router) raises WebError:
-        """Merges all routes from `other` into `self`."""
+        """Atomically merges all routes, fallback, limits, state, and layers from `other` into `self`.
+        """
         self.nest("/", other^)
 
     def into_inner(deinit self) -> _RouterInner:
@@ -2270,12 +3190,12 @@ struct Router(Defaultable, Deinitable, Movable):
     def into_service(deinit self, shard_id: Int = 0) -> RouterService:
         var lim = self._inner.limits.max_body_bytes
         var shared = ArcPointer(self._inner^)
-        var shard = LocalRc(_ShardRuntime(shard_id))
-        return RouterService(shared^, shard^, shard_id, lim)
+        var shard = LocalRc(_ShardRuntime(shard_id, Optional(shared^)))
+        return RouterService(shard^, shard_id, lim)
 
 
 # ===-----------------------------------------------------------------------===#
-# App & AppMakeService (Shared Send AppState + Per-Shard !Send ShardState)
+# App & AppMakeService (Multi-State Send AppState + Sound !Send ShardState)
 # ===-----------------------------------------------------------------------===#
 
 
@@ -2300,56 +3220,113 @@ def _drop_boxed_any[
 comptime _OpaqueDropFn = def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None
 
 
+struct _ShardFactoryEntry(Copyable, Deinitable, Movable, Send, Sync):
+    var type_hash: UInt64
+    var type_name: StaticString
+    var ctx: MutOpaquePointer[MutUntrackedOrigin]
+    var init_fn: _ShardStateInitFn
+    var box_holder: ArcPointer[_OwnedHandlerBox]
+
+    def __init__(
+        out self,
+        type_hash: UInt64,
+        type_name: StaticString,
+        ctx: MutOpaquePointer[MutUntrackedOrigin],
+        init_fn: _ShardStateInitFn,
+        var box_holder: ArcPointer[_OwnedHandlerBox],
+    ):
+        self.type_hash = type_hash
+        self.type_name = type_name
+        self.ctx = ctx
+        self.init_fn = init_fn
+        self.box_holder = box_holder^
+
+    def __init__(out self, *, copy: Self):
+        self.type_hash = copy.type_hash
+        self.type_name = copy.type_name
+        self.ctx = copy.ctx
+        self.init_fn = copy.init_fn
+        self.box_holder = copy.box_holder
+
+
 struct AppMakeService(Copyable, Deinitable, MakeService, Movable, Send, Sync):
-    """`MakeService & Sync` factory initializing per-shard `ResponseScratchPool` and `!Send` `ShardState`.
+    """`MakeService & Sync` factory initializing per-shard `ResponseScratchPool`, layers, and `!Send` `ShardState`.
     """
 
     comptime Svc = RouterService
 
     var _shared: ArcPointer[_RouterInner]
-    var _shard_factory_ctx: MutOpaquePointer[MutUntrackedOrigin]
-    var _shard_factory_fn: Optional[_ShardStateInitFn]
-    var _shard_factory_box_holder: Optional[ArcPointer[_OwnedHandlerBox]]
+    var _shard_factories: List[_ShardFactoryEntry]
 
     @doc_hidden
     def __init__(
         out self,
         var shared: ArcPointer[_RouterInner],
-        shard_factory_ctx: MutOpaquePointer[MutUntrackedOrigin],
-        shard_factory_fn: Optional[_ShardStateInitFn],
-        var shard_factory_box_holder: Optional[ArcPointer[_OwnedHandlerBox]],
+        var shard_factories: List[_ShardFactoryEntry],
     ):
         self._shared = shared^
-        self._shard_factory_ctx = shard_factory_ctx
-        self._shard_factory_fn = shard_factory_fn
-        self._shard_factory_box_holder = shard_factory_box_holder^
+        self._shard_factories = shard_factories^
 
     def __init__(out self, *, copy: Self):
         self._shared = copy._shared
-        self._shard_factory_ctx = copy._shard_factory_ctx
-        self._shard_factory_fn = copy._shard_factory_fn
-        self._shard_factory_box_holder = copy._shard_factory_box_holder
+        self._shard_factories = copy._shard_factories.copy()
 
     def make_service(mut self, shard_idx: Int) raises -> RouterService:
-        var rt = _ShardRuntime(shard_idx)
-        if case .some(fn_ptr) = self._shard_factory_fn:
-            var res = fn_ptr(self._shard_factory_ctx, shard_idx)
-            rt.shard_state_ptr = res[0]
-            rt.shard_state_hash = res[1]
-            rt.shard_state_name = res[2]
-            rt.shard_state_drop = Optional(res[3])
+        var lim = self._shared[].limits.max_body_bytes
+        var rt = _ShardRuntime(shard_idx, Optional(self._shared))
+        for i in range(len(self._shard_factories)):
+            ref ent = self._shard_factories[i]
+            var res = ent.init_fn(ent.ctx, shard_idx)
+            rt.insert_shard_state(
+                _ShardStateSlot(res[0], res[1], res[2], res[3])
+            )
         var shard_rc = LocalRc(rt^)
-        return RouterService(
-            self._shared,
-            shard_rc^,
-            shard_idx,
-            self._shared[].limits.max_body_bytes,
-        )
+        return RouterService(shard_rc^, shard_idx, lim)
+
+
+def _init_shard_state_thin_nr[
+    S: Movable & Deinitable,
+](
+    factory_ctx: MutOpaquePointer[MutUntrackedOrigin], shard_idx: Int
+) raises -> Tuple[
+    MutOpaquePointer[MutUntrackedOrigin],
+    UInt64,
+    StaticString,
+    def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None,
+]:
+    var f_ptr = factory_ctx.unsafe_bitcast[def(Int) thin -> S]()
+    var st = f_ptr[](shard_idx)
+    var a = alloc(Layout[S].single())
+    var sp = a^.unsafe_leak()
+    sp.unsafe_write(st^)
+    comptime name: StaticString = reflect[S].name()
+    comptime h: UInt64 = _type_fnv1a_64(name)
+    return (sp.unsafe_bitcast[NoneType](), h, name, _drop_boxed_any[S])
+
+
+def _init_shard_state_thin_raises[
+    S: Movable & Deinitable,
+](
+    factory_ctx: MutOpaquePointer[MutUntrackedOrigin], shard_idx: Int
+) raises -> Tuple[
+    MutOpaquePointer[MutUntrackedOrigin],
+    UInt64,
+    StaticString,
+    def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None,
+]:
+    var f_ptr = factory_ctx.unsafe_bitcast[def(Int) thin raises -> S]()
+    var st = f_ptr[](shard_idx)
+    var a = alloc(Layout[S].single())
+    var sp = a^.unsafe_leak()
+    sp.unsafe_write(st^)
+    comptime name: StaticString = reflect[S].name()
+    comptime h: UInt64 = _type_fnv1a_64(name)
+    return (sp.unsafe_bitcast[NoneType](), h, name, _drop_boxed_any[S])
 
 
 def _init_shard_state_thunk[
     S: Movable & Deinitable,
-    F: def(Int) raises -> S,
+    F: (def(Int) raises -> S) & Send & Sync,
 ](
     factory_ctx: MutOpaquePointer[MutUntrackedOrigin], shard_idx: Int
 ) raises -> Tuple[
@@ -2365,78 +3342,339 @@ def _init_shard_state_thunk[
     sp.unsafe_write(st^)
     comptime name: StaticString = reflect[S].name()
     comptime h: UInt64 = _type_fnv1a_64(name)
-    return (
-        sp.unsafe_bitcast[NoneType](),
-        h,
-        name,
-        _drop_boxed_any[S],
-    )
+    return (sp.unsafe_bitcast[NoneType](), h, name, _drop_boxed_any[S])
+
+
+struct _SeededShardFactory[
+    S: Movable & Deinitable,
+    C: Copyable & Deinitable & Send & Sync,
+](Deinitable, Movable, Send, Sync):
+    var seed: Self.C
+    var factory: def(Self.C, Int) thin raises -> Self.S
+
+    def __init__(
+        out self,
+        var seed: Self.C,
+        factory: def(Self.C, Int) thin raises -> Self.S,
+    ):
+        self.seed = seed^
+        self.factory = factory
+
+
+def _init_shard_state_seeded[
+    S: Movable & Deinitable,
+    C: Copyable & Deinitable & Send & Sync,
+](
+    factory_ctx: MutOpaquePointer[MutUntrackedOrigin], shard_idx: Int
+) raises -> Tuple[
+    MutOpaquePointer[MutUntrackedOrigin],
+    UInt64,
+    StaticString,
+    def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None,
+]:
+    var box_ptr = factory_ctx.unsafe_bitcast[_SeededShardFactory[S, C]]()
+    var st = box_ptr[].factory(box_ptr[].seed.copy(), shard_idx)
+    var a = alloc(Layout[S].single())
+    var sp = a^.unsafe_leak()
+    sp.unsafe_write(st^)
+    comptime name: StaticString = reflect[S].name()
+    comptime h: UInt64 = _type_fnv1a_64(name)
+    return (sp.unsafe_bitcast[NoneType](), h, name, _drop_boxed_any[S])
+
+
+struct _SeededShardFactoryNoRaise[
+    S: Movable & Deinitable,
+    C: Copyable & Deinitable & Send & Sync,
+](Deinitable, Movable, Send, Sync):
+    var seed: Self.C
+    var factory: def(Self.C, Int) thin -> Self.S
+
+    def __init__(
+        out self,
+        var seed: Self.C,
+        factory: def(Self.C, Int) thin -> Self.S,
+    ):
+        self.seed = seed^
+        self.factory = factory
+
+
+def _init_shard_state_seeded_noraise[
+    S: Movable & Deinitable,
+    C: Copyable & Deinitable & Send & Sync,
+](
+    factory_ctx: MutOpaquePointer[MutUntrackedOrigin], shard_idx: Int
+) raises -> Tuple[
+    MutOpaquePointer[MutUntrackedOrigin],
+    UInt64,
+    StaticString,
+    def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None,
+]:
+    var box_ptr = factory_ctx.unsafe_bitcast[_SeededShardFactoryNoRaise[S, C]]()
+    var st = box_ptr[].factory(box_ptr[].seed.copy(), shard_idx)
+    var a = alloc(Layout[S].single())
+    var sp = a^.unsafe_leak()
+    sp.unsafe_write(st^)
+    comptime name: StaticString = reflect[S].name()
+    comptime h: UInt64 = _type_fnv1a_64(name)
+    return (sp.unsafe_bitcast[NoneType](), h, name, _drop_boxed_any[S])
 
 
 struct App(Defaultable, Deinitable, Movable):
-    """Top-level `perno-web` application builder owning `Router`, `AppState`, and `ShardState` factory.
+    """Top-level `perno-web` application builder owning `Router`, multi-state `AppState`, and `ShardState` factories.
     """
 
     var router: Router
-    var _shard_factory_ctx: MutOpaquePointer[MutUntrackedOrigin]
-    var _shard_factory_fn: Optional[_ShardStateInitFn]
-    var _shard_factory_box: Optional[ArcPointer[_OwnedHandlerBox]]
+    var _shard_factories: List[_ShardFactoryEntry]
 
     def __init__(out self):
         self.router = Router()
-        self._shard_factory_ctx = MutOpaquePointer[
-            MutUntrackedOrigin
-        ].unsafe_dangling()
-        self._shard_factory_fn = None
-        self._shard_factory_box = None
+        self._shard_factories = List[_ShardFactoryEntry]()
 
     def __init__(out self, var router: Router):
         self.router = router^
-        self._shard_factory_ctx = MutOpaquePointer[
-            MutUntrackedOrigin
-        ].unsafe_dangling()
-        self._shard_factory_fn = None
-        self._shard_factory_box = None
+        self._shard_factories = List[_ShardFactoryEntry]()
 
     def with_limits(mut self, limits: WebLimitsConfig):
-        self.router._inner.limits = limits
-        self.router._inner.limits_explicit = True
+        self.router.with_limits(limits)
 
     def with_state[S: Copyable & Deinitable & Send](mut self, var state: S):
-        if case .some(old_drop) = self.router._inner.app_state_drop:
-            old_drop(self.router._inner.app_state_ptr)
-        var a = alloc(Layout[S].single())
-        var p = a^.unsafe_leak()
-        p.unsafe_write(state^)
+        """Registers shared `Send` application state (supports multiple distinct types `S`).
+        """
+        self.router.with_state(state^)
+
+    def _upsert_shard_factory(mut self, var entry: _ShardFactoryEntry):
+        for i in range(len(self._shard_factories)):
+            if (
+                self._shard_factories[i].type_hash == entry.type_hash
+                and self._shard_factories[i].type_name == entry.type_name
+            ):
+                self._shard_factories[i] = entry^
+                return
+        self._shard_factories.append(entry^)
+
+    def with_shard_state[
+        S: Movable & Deinitable,
+    ](mut self, factory: def(Int) thin -> S):
+        """Registers a zero-capture (`thin`, `Send & Sync`) per-shard `!Send` state factory.
+        """
+        var ctx, df = _box_fn(factory)
         comptime name: StaticString = reflect[S].name()
         comptime h: UInt64 = _type_fnv1a_64(name)
-        self.router._inner.app_state_ptr = p.unsafe_bitcast[NoneType]()
-        self.router._inner.app_state_hash = h
-        self.router._inner.app_state_name = name
-        self.router._inner.app_state_drop = Optional[_OpaqueDropFn](
-            _drop_boxed_any[S]
+        self._upsert_shard_factory(
+            _ShardFactoryEntry(
+                h,
+                name,
+                ctx,
+                _init_shard_state_thin_nr[S],
+                ArcPointer(_OwnedHandlerBox(ctx, df)),
+            )
         )
 
     def with_shard_state[
         S: Movable & Deinitable,
-        F: def(Int) raises -> S,
+    ](mut self, factory: def(Int) thin raises -> S):
+        """Registers a raising zero-capture (`thin`, `Send & Sync`) per-shard `!Send` state factory.
+        """
+        var ctx, df = _box_fn(factory)
+        comptime name: StaticString = reflect[S].name()
+        comptime h: UInt64 = _type_fnv1a_64(name)
+        self._upsert_shard_factory(
+            _ShardFactoryEntry(
+                h,
+                name,
+                ctx,
+                _init_shard_state_thin_raises[S],
+                ArcPointer(_OwnedHandlerBox(ctx, df)),
+            )
+        )
+
+    def with_shard_state[
+        S: Movable & Deinitable,
+        F: (def(Int) raises -> S) & Send & Sync,
     ](mut self, var factory: F):
+        """Registers a `Send & Sync` per-shard `!Send` state factory."""
         var ctx, df = _box_fn(factory^)
-        self._shard_factory_ctx = ctx
-        self._shard_factory_fn = Optional[_ShardStateInitFn](
-            _init_shard_state_thunk[S, F]
+        comptime name: StaticString = reflect[S].name()
+        comptime h: UInt64 = _type_fnv1a_64(name)
+        self._upsert_shard_factory(
+            _ShardFactoryEntry(
+                h,
+                name,
+                ctx,
+                _init_shard_state_thunk[S, F],
+                ArcPointer(_OwnedHandlerBox(ctx, df)),
+            )
         )
-        self._shard_factory_box = Optional(
-            ArcPointer(_OwnedHandlerBox(ctx, df))
+
+    def with_shard_state_with[
+        S: Movable & Deinitable,
+        C: Copyable & Deinitable & Send & Sync,
+    ](mut self, var seed: C, factory: def(C, Int) thin -> S):
+        """Registers a non-raising per-shard `!Send` state factory initialized from a `Send & Sync` seed.
+        """
+        var seeded = _SeededShardFactoryNoRaise[S, C](seed^, factory)
+        var ctx, df = _box_fn(seeded^)
+        comptime name: StaticString = reflect[S].name()
+        comptime h: UInt64 = _type_fnv1a_64(name)
+        self._upsert_shard_factory(
+            _ShardFactoryEntry(
+                h,
+                name,
+                ctx,
+                _init_shard_state_seeded_noraise[S, C],
+                ArcPointer(_OwnedHandlerBox(ctx, df)),
+            )
         )
+
+    def with_shard_state_with[
+        S: Movable & Deinitable,
+        C: Copyable & Deinitable & Send & Sync,
+    ](mut self, var seed: C, factory: def(C, Int) thin raises -> S):
+        """Registers a per-shard `!Send` state factory initialized from a `Send & Sync` seed.
+        """
+        var seeded = _SeededShardFactory[S, C](seed^, factory)
+        var ctx, df = _box_fn(seeded^)
+        comptime name: StaticString = reflect[S].name()
+        comptime h: UInt64 = _type_fnv1a_64(name)
+        self._upsert_shard_factory(
+            _ShardFactoryEntry(
+                h,
+                name,
+                ctx,
+                _init_shard_state_seeded[S, C],
+                ArcPointer(_OwnedHandlerBox(ctx, df)),
+            )
+        )
+
+    def layer[
+        L: Layer & Copyable & Deinitable & Send
+    ](mut self, var layer_val: L):
+        """Applies middleware `layer_val` to all routes currently registered on this `App`.
+        """
+        self.router.layer(layer_val^)
 
     def route_records(ref self) -> ref[self] List[RouteRecord]:
         return self.router.route_records()
 
-    # Delegated route helpers on `App`
-    def get[
+    # --- Delegated generic route helpers on `App` ---
+    def route_request[
+        E: Movable & Deinitable,
+        //,
         R: Movable & Deinitable,
-        F: def() raises -> R,
+        F: def(var Request) raises E -> R,
+    ](
+        mut self,
+        method_mask: MethodFilter,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.router.route_request[R, F](method_mask, pattern, handler^, meta)
+
+    def route_ctx[
+        E: Movable & Deinitable,
+        //,
+        R: Movable & Deinitable,
+        F: def(mut WebContext[WebIo]) raises E -> R,
+    ](
+        mut self,
+        method_mask: MethodFilter,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.router.route_ctx[R, F](method_mask, pattern, handler^, meta)
+
+    def route[
+        E: Movable & Deinitable,
+        //,
+        R: Movable & Deinitable,
+        F: def() raises E -> R,
+    ](
+        mut self,
+        method_mask: MethodFilter,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.router.route(method_mask, pattern, handler^, meta)
+
+    def route[
+        E: Movable & Deinitable,
+        //,
+        E1: FromRequest,
+        R: Movable & Deinitable,
+        F: def(var E1) raises E -> R,
+    ](
+        mut self,
+        method_mask: MethodFilter,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.router.route[E1, R, F](method_mask, pattern, handler^, meta)
+
+    def route[
+        E: Movable & Deinitable,
+        //,
+        E1: FromRequestParts,
+        E2: FromRequest,
+        R: Movable & Deinitable,
+        F: def(var E1, var E2) raises E -> R,
+    ](
+        mut self,
+        method_mask: MethodFilter,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.router.route[E1, E2, R, F](method_mask, pattern, handler^, meta)
+
+    def route[
+        E: Movable & Deinitable,
+        //,
+        E1: FromRequestParts,
+        E2: FromRequestParts,
+        E3: FromRequest,
+        R: Movable & Deinitable,
+        F: def(var E1, var E2, var E3) raises E -> R,
+    ](
+        mut self,
+        method_mask: MethodFilter,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.router.route[E1, E2, E3, R, F](
+            method_mask, pattern, handler^, meta
+        )
+
+    def route[
+        E: Movable & Deinitable,
+        //,
+        E1: FromRequestParts,
+        E2: FromRequestParts,
+        E3: FromRequestParts,
+        E4: FromRequest,
+        R: Movable & Deinitable,
+        F: def(var E1, var E2, var E3, var E4) raises E -> R,
+    ](
+        mut self,
+        method_mask: MethodFilter,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.router.route[E1, E2, E3, E4, R, F](
+            method_mask, pattern, handler^, meta
+        )
+
+    # --- Delegated HTTP method shorthands on `App` (full parity with `Router`) ---
+    def get[
+        E: Movable & Deinitable,
+        //,
+        R: Movable & Deinitable,
+        F: def() raises E -> R,
     ](
         mut self,
         pattern: StaticString,
@@ -2446,9 +3684,11 @@ struct App(Defaultable, Deinitable, Movable):
         self.router.get(pattern, handler^, meta)
 
     def get[
+        E: Movable & Deinitable,
+        //,
         E1: FromRequest,
         R: Movable & Deinitable,
-        F: def(var E1) raises -> R,
+        F: def(var E1) raises E -> R,
     ](
         mut self,
         pattern: StaticString,
@@ -2458,10 +3698,12 @@ struct App(Defaultable, Deinitable, Movable):
         self.router.get[E1, R, F](pattern, handler^, meta)
 
     def get[
+        E: Movable & Deinitable,
+        //,
         E1: FromRequestParts,
         E2: FromRequest,
         R: Movable & Deinitable,
-        F: def(var E1, var E2) raises -> R,
+        F: def(var E1, var E2) raises E -> R,
     ](
         mut self,
         pattern: StaticString,
@@ -2471,11 +3713,13 @@ struct App(Defaultable, Deinitable, Movable):
         self.router.get[E1, E2, R, F](pattern, handler^, meta)
 
     def get[
+        E: Movable & Deinitable,
+        //,
         E1: FromRequestParts,
         E2: FromRequestParts,
         E3: FromRequest,
         R: Movable & Deinitable,
-        F: def(var E1, var E2, var E3) raises -> R,
+        F: def(var E1, var E2, var E3) raises E -> R,
     ](
         mut self,
         pattern: StaticString,
@@ -2485,12 +3729,14 @@ struct App(Defaultable, Deinitable, Movable):
         self.router.get[E1, E2, E3, R, F](pattern, handler^, meta)
 
     def get[
+        E: Movable & Deinitable,
+        //,
         E1: FromRequestParts,
         E2: FromRequestParts,
         E3: FromRequestParts,
         E4: FromRequest,
         R: Movable & Deinitable,
-        F: def(var E1, var E2, var E3, var E4) raises -> R,
+        F: def(var E1, var E2, var E3, var E4) raises E -> R,
     ](
         mut self,
         pattern: StaticString,
@@ -2500,8 +3746,10 @@ struct App(Defaultable, Deinitable, Movable):
         self.router.get[E1, E2, E3, E4, R, F](pattern, handler^, meta)
 
     def get_ctx[
+        E: Movable & Deinitable,
+        //,
         R: Movable & Deinitable,
-        F: def(mut WebContext[WebIo]) raises -> R,
+        F: def(mut WebContext[WebIo]) raises E -> R,
     ](
         mut self,
         pattern: StaticString,
@@ -2510,9 +3758,24 @@ struct App(Defaultable, Deinitable, Movable):
     ) raises WebError:
         self.router.get_ctx[R, F](pattern, handler^, meta)
 
-    def post[
+    def get_req[
+        E: Movable & Deinitable,
+        //,
         R: Movable & Deinitable,
-        F: def() raises -> R,
+        F: def(var Request) raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.router.get_req[R, F](pattern, handler^, meta)
+
+    def post[
+        E: Movable & Deinitable,
+        //,
+        R: Movable & Deinitable,
+        F: def() raises E -> R,
     ](
         mut self,
         pattern: StaticString,
@@ -2522,9 +3785,11 @@ struct App(Defaultable, Deinitable, Movable):
         self.router.post(pattern, handler^, meta)
 
     def post[
+        E: Movable & Deinitable,
+        //,
         E1: FromRequest,
         R: Movable & Deinitable,
-        F: def(var E1) raises -> R,
+        F: def(var E1) raises E -> R,
     ](
         mut self,
         pattern: StaticString,
@@ -2534,10 +3799,12 @@ struct App(Defaultable, Deinitable, Movable):
         self.router.post[E1, R, F](pattern, handler^, meta)
 
     def post[
+        E: Movable & Deinitable,
+        //,
         E1: FromRequestParts,
         E2: FromRequest,
         R: Movable & Deinitable,
-        F: def(var E1, var E2) raises -> R,
+        F: def(var E1, var E2) raises E -> R,
     ](
         mut self,
         pattern: StaticString,
@@ -2547,11 +3814,13 @@ struct App(Defaultable, Deinitable, Movable):
         self.router.post[E1, E2, R, F](pattern, handler^, meta)
 
     def post[
+        E: Movable & Deinitable,
+        //,
         E1: FromRequestParts,
         E2: FromRequestParts,
         E3: FromRequest,
         R: Movable & Deinitable,
-        F: def(var E1, var E2, var E3) raises -> R,
+        F: def(var E1, var E2, var E3) raises E -> R,
     ](
         mut self,
         pattern: StaticString,
@@ -2561,12 +3830,14 @@ struct App(Defaultable, Deinitable, Movable):
         self.router.post[E1, E2, E3, R, F](pattern, handler^, meta)
 
     def post[
+        E: Movable & Deinitable,
+        //,
         E1: FromRequestParts,
         E2: FromRequestParts,
         E3: FromRequestParts,
         E4: FromRequest,
         R: Movable & Deinitable,
-        F: def(var E1, var E2, var E3, var E4) raises -> R,
+        F: def(var E1, var E2, var E3, var E4) raises E -> R,
     ](
         mut self,
         pattern: StaticString,
@@ -2576,8 +3847,10 @@ struct App(Defaultable, Deinitable, Movable):
         self.router.post[E1, E2, E3, E4, R, F](pattern, handler^, meta)
 
     def post_ctx[
+        E: Movable & Deinitable,
+        //,
         R: Movable & Deinitable,
-        F: def(mut WebContext[WebIo]) raises -> R,
+        F: def(mut WebContext[WebIo]) raises E -> R,
     ](
         mut self,
         pattern: StaticString,
@@ -2587,8 +3860,10 @@ struct App(Defaultable, Deinitable, Movable):
         self.router.post_ctx[R, F](pattern, handler^, meta)
 
     def put[
+        E: Movable & Deinitable,
+        //,
         R: Movable & Deinitable,
-        F: def() raises -> R,
+        F: def() raises E -> R,
     ](
         mut self,
         pattern: StaticString,
@@ -2598,9 +3873,11 @@ struct App(Defaultable, Deinitable, Movable):
         self.router.put(pattern, handler^, meta)
 
     def put[
+        E: Movable & Deinitable,
+        //,
         E1: FromRequest,
         R: Movable & Deinitable,
-        F: def(var E1) raises -> R,
+        F: def(var E1) raises E -> R,
     ](
         mut self,
         pattern: StaticString,
@@ -2609,9 +3886,72 @@ struct App(Defaultable, Deinitable, Movable):
     ) raises WebError:
         self.router.put[E1, R, F](pattern, handler^, meta)
 
-    def delete[
+    def put[
+        E: Movable & Deinitable,
+        //,
+        E1: FromRequestParts,
+        E2: FromRequest,
         R: Movable & Deinitable,
-        F: def() raises -> R,
+        F: def(var E1, var E2) raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.router.put[E1, E2, R, F](pattern, handler^, meta)
+
+    def put[
+        E: Movable & Deinitable,
+        //,
+        E1: FromRequestParts,
+        E2: FromRequestParts,
+        E3: FromRequest,
+        R: Movable & Deinitable,
+        F: def(var E1, var E2, var E3) raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.router.put[E1, E2, E3, R, F](pattern, handler^, meta)
+
+    def put[
+        E: Movable & Deinitable,
+        //,
+        E1: FromRequestParts,
+        E2: FromRequestParts,
+        E3: FromRequestParts,
+        E4: FromRequest,
+        R: Movable & Deinitable,
+        F: def(var E1, var E2, var E3, var E4) raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.router.put[E1, E2, E3, E4, R, F](pattern, handler^, meta)
+
+    def put_ctx[
+        E: Movable & Deinitable,
+        //,
+        R: Movable & Deinitable,
+        F: def(mut WebContext[WebIo]) raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.router.put_ctx[R, F](pattern, handler^, meta)
+
+    def delete[
+        E: Movable & Deinitable,
+        //,
+        R: Movable & Deinitable,
+        F: def() raises E -> R,
     ](
         mut self,
         pattern: StaticString,
@@ -2621,9 +3961,11 @@ struct App(Defaultable, Deinitable, Movable):
         self.router.delete(pattern, handler^, meta)
 
     def delete[
+        E: Movable & Deinitable,
+        //,
         E1: FromRequest,
         R: Movable & Deinitable,
-        F: def(var E1) raises -> R,
+        F: def(var E1) raises E -> R,
     ](
         mut self,
         pattern: StaticString,
@@ -2632,6 +3974,357 @@ struct App(Defaultable, Deinitable, Movable):
     ) raises WebError:
         self.router.delete[E1, R, F](pattern, handler^, meta)
 
+    def delete[
+        E: Movable & Deinitable,
+        //,
+        E1: FromRequestParts,
+        E2: FromRequest,
+        R: Movable & Deinitable,
+        F: def(var E1, var E2) raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.router.delete[E1, E2, R, F](pattern, handler^, meta)
+
+    def delete[
+        E: Movable & Deinitable,
+        //,
+        E1: FromRequestParts,
+        E2: FromRequestParts,
+        E3: FromRequest,
+        R: Movable & Deinitable,
+        F: def(var E1, var E2, var E3) raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.router.delete[E1, E2, E3, R, F](pattern, handler^, meta)
+
+    def delete[
+        E: Movable & Deinitable,
+        //,
+        E1: FromRequestParts,
+        E2: FromRequestParts,
+        E3: FromRequestParts,
+        E4: FromRequest,
+        R: Movable & Deinitable,
+        F: def(var E1, var E2, var E3, var E4) raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.router.delete[E1, E2, E3, E4, R, F](pattern, handler^, meta)
+
+    def delete_ctx[
+        E: Movable & Deinitable,
+        //,
+        R: Movable & Deinitable,
+        F: def(mut WebContext[WebIo]) raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.router.delete_ctx[R, F](pattern, handler^, meta)
+
+    def patch[
+        E: Movable & Deinitable,
+        //,
+        R: Movable & Deinitable,
+        F: def() raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.router.patch(pattern, handler^, meta)
+
+    def patch[
+        E: Movable & Deinitable,
+        //,
+        E1: FromRequest,
+        R: Movable & Deinitable,
+        F: def(var E1) raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.router.patch[E1, R, F](pattern, handler^, meta)
+
+    def patch[
+        E: Movable & Deinitable,
+        //,
+        E1: FromRequestParts,
+        E2: FromRequest,
+        R: Movable & Deinitable,
+        F: def(var E1, var E2) raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.router.patch[E1, E2, R, F](pattern, handler^, meta)
+
+    def patch[
+        E: Movable & Deinitable,
+        //,
+        E1: FromRequestParts,
+        E2: FromRequestParts,
+        E3: FromRequest,
+        R: Movable & Deinitable,
+        F: def(var E1, var E2, var E3) raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.router.patch[E1, E2, E3, R, F](pattern, handler^, meta)
+
+    def patch[
+        E: Movable & Deinitable,
+        //,
+        E1: FromRequestParts,
+        E2: FromRequestParts,
+        E3: FromRequestParts,
+        E4: FromRequest,
+        R: Movable & Deinitable,
+        F: def(var E1, var E2, var E3, var E4) raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.router.patch[E1, E2, E3, E4, R, F](pattern, handler^, meta)
+
+    def patch_ctx[
+        E: Movable & Deinitable,
+        //,
+        R: Movable & Deinitable,
+        F: def(mut WebContext[WebIo]) raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.router.patch_ctx[R, F](pattern, handler^, meta)
+
+    def options[
+        E: Movable & Deinitable,
+        //,
+        R: Movable & Deinitable,
+        F: def() raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.router.options(pattern, handler^, meta)
+
+    def options[
+        E: Movable & Deinitable,
+        //,
+        E1: FromRequest,
+        R: Movable & Deinitable,
+        F: def(var E1) raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.router.options[E1, R, F](pattern, handler^, meta)
+
+    def options[
+        E: Movable & Deinitable,
+        //,
+        E1: FromRequestParts,
+        E2: FromRequest,
+        R: Movable & Deinitable,
+        F: def(var E1, var E2) raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.router.options[E1, E2, R, F](pattern, handler^, meta)
+
+    def options[
+        E: Movable & Deinitable,
+        //,
+        E1: FromRequestParts,
+        E2: FromRequestParts,
+        E3: FromRequest,
+        R: Movable & Deinitable,
+        F: def(var E1, var E2, var E3) raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.router.options[E1, E2, E3, R, F](pattern, handler^, meta)
+
+    def options[
+        E: Movable & Deinitable,
+        //,
+        E1: FromRequestParts,
+        E2: FromRequestParts,
+        E3: FromRequestParts,
+        E4: FromRequest,
+        R: Movable & Deinitable,
+        F: def(var E1, var E2, var E3, var E4) raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.router.options[E1, E2, E3, E4, R, F](pattern, handler^, meta)
+
+    def options_ctx[
+        E: Movable & Deinitable,
+        //,
+        R: Movable & Deinitable,
+        F: def(mut WebContext[WebIo]) raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.router.options_ctx[R, F](pattern, handler^, meta)
+
+    def head[
+        E: Movable & Deinitable,
+        //,
+        R: Movable & Deinitable,
+        F: def() raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.router.head(pattern, handler^, meta)
+
+    def head[
+        E: Movable & Deinitable,
+        //,
+        E1: FromRequest,
+        R: Movable & Deinitable,
+        F: def(var E1) raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.router.head[E1, R, F](pattern, handler^, meta)
+
+    def head[
+        E: Movable & Deinitable,
+        //,
+        E1: FromRequestParts,
+        E2: FromRequest,
+        R: Movable & Deinitable,
+        F: def(var E1, var E2) raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.router.head[E1, E2, R, F](pattern, handler^, meta)
+
+    def head[
+        E: Movable & Deinitable,
+        //,
+        E1: FromRequestParts,
+        E2: FromRequestParts,
+        E3: FromRequest,
+        R: Movable & Deinitable,
+        F: def(var E1, var E2, var E3) raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.router.head[E1, E2, E3, R, F](pattern, handler^, meta)
+
+    def head[
+        E: Movable & Deinitable,
+        //,
+        E1: FromRequestParts,
+        E2: FromRequestParts,
+        E3: FromRequestParts,
+        E4: FromRequest,
+        R: Movable & Deinitable,
+        F: def(var E1, var E2, var E3, var E4) raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.router.head[E1, E2, E3, E4, R, F](pattern, handler^, meta)
+
+    def head_ctx[
+        E: Movable & Deinitable,
+        //,
+        R: Movable & Deinitable,
+        F: def(mut WebContext[WebIo]) raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.router.head_ctx[R, F](pattern, handler^, meta)
+
+    def any[
+        E: Movable & Deinitable,
+        //,
+        R: Movable & Deinitable,
+        F: def(mut WebContext[WebIo]) raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.router.any[R, F](pattern, handler^, meta)
+
+    def any[
+        E: Movable & Deinitable,
+        //,
+        R: Movable & Deinitable,
+        F: def() raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.router.any(pattern, handler^, meta)
+
     def nest(mut self, prefix: StringSpan, var sub: Router) raises WebError:
         self.router.nest(prefix, sub^)
 
@@ -2639,19 +4332,16 @@ struct App(Defaultable, Deinitable, Movable):
         self.router.merge(other^)
 
     def fallback[
+        E: Movable & Deinitable,
+        //,
         R: Movable & Deinitable,
-        F: def(mut WebContext[WebIo]) raises -> R,
+        F: def(mut WebContext[WebIo]) raises E -> R,
     ](mut self, var handler: F):
         self.router.fallback[R, F](handler^)
 
     def into_make_service(deinit self) -> AppMakeService:
         var shared = ArcPointer(self.router^.into_inner())
-        return AppMakeService(
-            shared^,
-            self._shard_factory_ctx,
-            self._shard_factory_fn,
-            self._shard_factory_box^,
-        )
+        return AppMakeService(shared^, self._shard_factories^)
 
     def into_service(deinit self, shard_id: Int = 0) raises -> RouterService:
         var mk = self^.into_make_service()

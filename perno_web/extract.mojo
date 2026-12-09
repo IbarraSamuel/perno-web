@@ -1,5 +1,6 @@
 """Request extractors (`FromRequestParts`, `FromRequest`), `RequestParts`, `PathParams`, `WebIo`, and `ShardStreamTracker`."""
 
+from std.builtin.globals import global_constant
 from std.builtin.rebind import downcast, rebind_var
 from std.collections import Array, List, Span
 from std.ffi import c_int
@@ -46,6 +47,7 @@ from perno_http.upgrade import UpgradedIo
 from perno_http.uri import Uri
 from perno_http.version import Version
 from perno_web.error import IntoResponse, Rejection, WebError, WebErrorCode
+from perno_web.response import WebLimitsConfig
 from perno_web.scratch import ResponseScratchPool
 
 
@@ -70,10 +72,22 @@ def _type_fnv1a_64(s: StaticString) -> UInt64:
 
 def validate_utf8(data: Span[UInt8, _]) -> Bool:
     """Validates strict RFC 3629 UTF-8 (rejects overlongs, surrogates, >U+10FFFF).
+
+    Uses a portable 16-byte SIMD ASCII fast-skip loop before scalar RFC 3629
+    multibyte validation (zero private compiler intrinsics).
     """
     var n = len(data)
+    var ptr = data.unsafe_ptr()
     var i = 0
     while i < n:
+        while i + 16 <= n:
+            var chunk = ptr.unsafe_offset(i).unsafe_load[width=16]()
+            if (chunk & SIMD[DType.uint8, 16](0x80)).eq(0).reduce_and():
+                i += 16
+            else:
+                break
+        if i >= n:
+            break
         var b0 = data[i]
         if b0 < 0x80:
             i += 1
@@ -318,13 +332,13 @@ def _wio_shard_slab_ptr[
 
 
 struct _WebSpawnRawBox(Deinitable, Movable):
-    var ops: _WebIoOps
+    var ops: ImmPointer[_WebIoOps, ImmStaticOrigin]
     var entry: IoSpawnEntryFn
     var user_arg: MutOpaquePointer[MutUntrackedOrigin]
 
     def __init__(
         out self,
-        ops: _WebIoOps,
+        ops: ImmPointer[_WebIoOps, ImmStaticOrigin],
         entry: IoSpawnEntryFn,
         user_arg: MutOpaquePointer[MutUntrackedOrigin],
     ):
@@ -372,11 +386,14 @@ def _wio_spawn_raw[
     arg: MutOpaquePointer[MutUntrackedOrigin],
     done_node: MutPointer[WaitNode, MutUntrackedOrigin],
 ) raises IoError:
+    var ops_ptr = (
+        ops_opaque.unsafe_bitcast[_WebIoOps]()
+        .unsafe_mut_cast[False]()
+        .unsafe_origin_cast[ImmStaticOrigin]()
+    )
     var box_alloc = alloc(Layout[_WebSpawnRawBox].single())
     var box_ptr = box_alloc^.unsafe_leak()
-    box_ptr.unsafe_write(
-        _WebSpawnRawBox(ops_opaque.unsafe_bitcast[_WebIoOps]()[], entry, arg)
-    )
+    box_ptr.unsafe_write(_WebSpawnRawBox(ops_ptr, entry, arg))
     var raw_box = box_ptr.unsafe_bitcast[NoneType]()
     try:
         p.unsafe_bitcast[I]()[].io_spawn_raw(
@@ -403,11 +420,14 @@ def _wio_spawn_raw_stack[
     done_node: MutPointer[WaitNode, MutUntrackedOrigin],
     stack_bytes: Int,
 ) raises IoError:
+    var ops_ptr = (
+        ops_opaque.unsafe_bitcast[_WebIoOps]()
+        .unsafe_mut_cast[False]()
+        .unsafe_origin_cast[ImmStaticOrigin]()
+    )
     var box_alloc = alloc(Layout[_WebSpawnRawBox].single())
     var box_ptr = box_alloc^.unsafe_leak()
-    box_ptr.unsafe_write(
-        _WebSpawnRawBox(ops_opaque.unsafe_bitcast[_WebIoOps]()[], entry, arg)
-    )
+    box_ptr.unsafe_write(_WebSpawnRawBox(ops_ptr, entry, arg))
     var raw_box = box_ptr.unsafe_bitcast[NoneType]()
     try:
         p.unsafe_bitcast[I]()[].io_spawn_raw_with_stack(
@@ -627,7 +647,7 @@ def _wio_recycle_buf[
 
 
 struct _WebSpawnTaskBox(Deinitable, Movable):
-    var ops: _WebIoOps
+    var ops: ImmPointer[_WebIoOps, ImmStaticOrigin]
     var fn_ptr: def(
         mut WebIo, MutOpaquePointer[MutUntrackedOrigin]
     ) thin -> None
@@ -635,7 +655,7 @@ struct _WebSpawnTaskBox(Deinitable, Movable):
 
     def __init__(
         out self,
-        ops: _WebIoOps,
+        ops: ImmPointer[_WebIoOps, ImmStaticOrigin],
         fn_ptr: def(
             mut WebIo, MutOpaquePointer[MutUntrackedOrigin]
         ) thin -> None,
@@ -674,13 +694,14 @@ def _wio_spawn_web_task[
     done_node: MutPointer[WaitNode, MutUntrackedOrigin],
     stack_bytes: Int,
 ) raises IoError:
+    var ops_ptr = (
+        ops_opaque.unsafe_bitcast[_WebIoOps]()
+        .unsafe_mut_cast[False]()
+        .unsafe_origin_cast[ImmStaticOrigin]()
+    )
     var box_alloc = alloc(Layout[_WebSpawnTaskBox].single())
     var box_ptr = box_alloc^.unsafe_leak()
-    box_ptr.unsafe_write(
-        _WebSpawnTaskBox(
-            ops_opaque.unsafe_bitcast[_WebIoOps]()[], fn_ptr, user_arg
-        )
-    )
+    box_ptr.unsafe_write(_WebSpawnTaskBox(ops_ptr, fn_ptr, user_arg))
     var raw_box = box_ptr.unsafe_bitcast[NoneType]()
     try:
         if stack_bytes <= 0:
@@ -823,55 +844,61 @@ struct _WebWaitReceiver[V: Movable, E: Movable & Deinitable](Receiver):
 
 
 struct WebIo(BufferRecycler, Copyable, Io, Movable):
-    """Zero-alloc concrete `Io` wrapper passed to stored route handlers and M3 streams.
+    """Compact (24 B) zero-alloc `Io` wrapper passed to stored route handlers and M3 streams.
     """
 
     var _io_ptr: MutOpaquePointer[MutUntrackedOrigin]
-    var _ops: _WebIoOps
+    var _ops: ImmPointer[_WebIoOps, ImmStaticOrigin]
+    var _dispatch_ctx: Optional[MutOpaquePointer[MutUntrackedOrigin]]
 
     @doc_hidden
     @inline(.always)
     def __init__(
         out self,
         io_ptr: MutOpaquePointer[MutUntrackedOrigin],
-        ops: _WebIoOps,
+        ops: ImmPointer[_WebIoOps, ImmStaticOrigin],
+        dispatch_ctx: Optional[MutOpaquePointer[MutUntrackedOrigin]] = None,
     ):
         self._io_ptr = io_ptr
         self._ops = ops
+        self._dispatch_ctx = dispatch_ctx
 
     @staticmethod
     @inline(.always)
     def from_io[I: Io](mut io: I) -> Self:
         comptime if I == WebIo:
             return rebind[WebIo](io).copy()
+        comptime static_ops = _make_web_io_ops[I]()
         return Self(
             Pointer(to=io)
             .unsafe_bitcast[NoneType]()
             .unsafe_origin_cast[MutUntrackedOrigin](),
-            _make_web_io_ops[I](),
+            Pointer(to=global_constant[static_ops]()),
         )
 
     @inline(.always)
     def worker[origin: MutOrigin](ref[origin] self) -> ref[origin] WorkerHandle:
-        return self._ops.worker_fn(self._io_ptr).unsafe_origin_cast[origin]()[]
+        return (
+            self._ops[].worker_fn(self._io_ptr).unsafe_origin_cast[origin]()[]
+        )
 
     @inline(.always)
     def supports_concurrency(self) -> Bool:
-        return self._ops.supports_concurrency_fn(self._io_ptr)
+        return self._ops[].supports_concurrency_fn(self._io_ptr)
 
     @inline(.always)
     def io_is_simulated(self) -> Bool:
-        return self._ops.is_simulated_fn(self._io_ptr)
+        return self._ops[].is_simulated_fn(self._io_ptr)
 
     @inline(.always)
     def io_now_ns(mut self) -> UInt64:
-        return self._ops.now_ns_fn(self._io_ptr)
+        return self._ops[].now_ns_fn(self._io_ptr)
 
     @inline(.always)
     def io_shard_slab_ptr(
         mut self,
     ) -> Optional[MutPointer[SlabAllocator[], MutUntrackedOrigin]]:
-        return self._ops.shard_slab_ptr_fn(self._io_ptr)
+        return self._ops[].shard_slab_ptr_fn(self._io_ptr)
 
     def async_op[S: Sender](mut self, var sender: S) raises IoError -> S.Value:
         var state = _WebWaitState[S.Value, S.Error]()
@@ -912,11 +939,11 @@ struct WebIo(BufferRecycler, Copyable, Io, Movable):
         done_node: MutPointer[WaitNode, MutUntrackedOrigin],
     ) raises IoError:
         var ops_ptr = (
-            Pointer(to=self._ops)
+            self._ops.unsafe_mut_cast[True]()
             .unsafe_bitcast[NoneType]()
             .unsafe_origin_cast[MutUntrackedOrigin]()
         )
-        self._ops.spawn_raw_fn(self._io_ptr, ops_ptr, entry, arg, done_node)
+        self._ops[].spawn_raw_fn(self._io_ptr, ops_ptr, entry, arg, done_node)
 
     def io_spawn_raw_with_stack(
         mut self,
@@ -926,11 +953,11 @@ struct WebIo(BufferRecycler, Copyable, Io, Movable):
         usable_stack_bytes: Int,
     ) raises IoError:
         var ops_ptr = (
-            Pointer(to=self._ops)
+            self._ops.unsafe_mut_cast[True]()
             .unsafe_bitcast[NoneType]()
             .unsafe_origin_cast[MutUntrackedOrigin]()
         )
-        self._ops.spawn_raw_stack_fn(
+        self._ops[].spawn_raw_stack_fn(
             self._io_ptr, ops_ptr, entry, arg, done_node, usable_stack_bytes
         )
 
@@ -946,11 +973,11 @@ struct WebIo(BufferRecycler, Copyable, Io, Movable):
         """Spawns a fiber task receiving a valid child `WebIo` bound to the spawned fiber's `Io`.
         """
         var ops_ptr = (
-            Pointer(to=self._ops)
+            self._ops.unsafe_mut_cast[True]()
             .unsafe_bitcast[NoneType]()
             .unsafe_origin_cast[MutUntrackedOrigin]()
         )
-        self._ops.spawn_web_task_fn(
+        self._ops[].spawn_web_task_fn(
             self._io_ptr,
             ops_ptr,
             fn_ptr,
@@ -962,10 +989,10 @@ struct WebIo(BufferRecycler, Copyable, Io, Movable):
     def io_await_wait_node(
         mut self, node: MutPointer[WaitNode, MutUntrackedOrigin]
     ) raises IoError:
-        self._ops.await_wait_node_fn(self._io_ptr, node)
+        self._ops[].await_wait_node_fn(self._io_ptr, node)
 
     def io_yield(mut self) raises IoError:
-        self._ops.yield_fn(self._io_ptr)
+        self._ops[].yield_fn(self._io_ptr)
 
     def io_accept(mut self, listen_fd: Int32) raises IoError -> Int32:
         _ = listen_fd
@@ -988,7 +1015,7 @@ struct WebIo(BufferRecycler, Copyable, Io, Movable):
         buf: MutPointer[UInt8, MutUntrackedOrigin],
         length: Int,
     ) raises IoError -> Int:
-        return self._ops.recv_fn(self._io_ptr, fd, buf, length)
+        return self._ops[].recv_fn(self._io_ptr, fd, buf, length)
 
     def io_recv_buffered(
         mut self, fd: Int32, bgid: UInt16
@@ -1003,7 +1030,7 @@ struct WebIo(BufferRecycler, Copyable, Io, Movable):
         buf: ImmPointer[UInt8, _],
         length: Int,
     ) raises IoError -> Int:
-        return self._ops.send_fn(
+        return self._ops[].send_fn(
             self._io_ptr,
             fd,
             buf.unsafe_origin_cast[ImmUntrackedOrigin](),
@@ -1017,7 +1044,7 @@ struct WebIo(BufferRecycler, Copyable, Io, Movable):
         length: Int,
         timeout_ns: UInt64,
     ) raises IoError -> Int:
-        return self._ops.recv_timeout_fn(
+        return self._ops[].recv_timeout_fn(
             self._io_ptr, fd, buf, length, timeout_ns
         )
 
@@ -1028,7 +1055,7 @@ struct WebIo(BufferRecycler, Copyable, Io, Movable):
         length: Int,
         timeout_ns: UInt64,
     ) raises IoError -> Int:
-        return self._ops.send_timeout_fn(
+        return self._ops[].send_timeout_fn(
             self._io_ptr,
             fd,
             buf.unsafe_origin_cast[ImmUntrackedOrigin](),
@@ -1043,7 +1070,7 @@ struct WebIo(BufferRecycler, Copyable, Io, Movable):
         length: Int,
         stop_token: StopToken,
     ) raises IoError -> Int:
-        return self._ops.recv_stoppable_fn(
+        return self._ops[].recv_stoppable_fn(
             self._io_ptr, fd, buf, length, stop_token
         )
 
@@ -1054,7 +1081,7 @@ struct WebIo(BufferRecycler, Copyable, Io, Movable):
         length: Int,
         stop_token: StopToken,
     ) raises IoError -> Int:
-        return self._ops.send_stoppable_fn(
+        return self._ops[].send_stoppable_fn(
             self._io_ptr,
             fd,
             buf.unsafe_origin_cast[ImmUntrackedOrigin](),
@@ -1068,7 +1095,7 @@ struct WebIo(BufferRecycler, Copyable, Io, Movable):
         iov: ImmPointer[iovec, ImmUntrackedOrigin],
         iovcnt: Int,
     ) raises IoError -> Int:
-        return self._ops.writev_fn(self._io_ptr, fd, iov, iovcnt)
+        return self._ops[].writev_fn(self._io_ptr, fd, iov, iovcnt)
 
     def io_readv(
         mut self,
@@ -1076,23 +1103,23 @@ struct WebIo(BufferRecycler, Copyable, Io, Movable):
         iov: MutPointer[iovec, MutUntrackedOrigin],
         iovcnt: Int,
     ) raises IoError -> Int:
-        return self._ops.readv_fn(self._io_ptr, fd, iov, iovcnt)
+        return self._ops[].readv_fn(self._io_ptr, fd, iov, iovcnt)
 
     def io_recycle_buf(mut self, bgid: UInt16, bid: UInt16, flags: UInt32):
-        self._ops.recycle_buf_fn(self._io_ptr, bgid, bid, flags)
+        self._ops[].recycle_buf_fn(self._io_ptr, bgid, bid, flags)
 
     def recycle_buf(mut self, bgid: UInt16, bid: UInt16, flags: UInt32):
-        self._ops.recycle_buf_fn(self._io_ptr, bgid, bid, flags)
+        self._ops[].recycle_buf_fn(self._io_ptr, bgid, bid, flags)
 
     def io_file_open(
         mut self, path: String, flags: c_int, mode: c_int = 0o644
     ) raises IoError -> Int32:
-        return self._ops.file_open_fn(self._io_ptr, path, flags, mode)
+        return self._ops[].file_open_fn(self._io_ptr, path, flags, mode)
 
     def io_openat(
         mut self, path: String, flags: c_int, mode: c_int = 0o644
     ) raises IoError -> Int32:
-        return self._ops.openat_fn(self._io_ptr, path, flags, mode)
+        return self._ops[].openat_fn(self._io_ptr, path, flags, mode)
 
     def io_file_read(
         mut self,
@@ -1101,7 +1128,7 @@ struct WebIo(BufferRecycler, Copyable, Io, Movable):
         length: Int,
         offset: Int64,
     ) raises IoError -> Int:
-        return self._ops.file_read_fn(self._io_ptr, fd, buf, length, offset)
+        return self._ops[].file_read_fn(self._io_ptr, fd, buf, length, offset)
 
     def io_file_write(
         mut self,
@@ -1110,7 +1137,7 @@ struct WebIo(BufferRecycler, Copyable, Io, Movable):
         length: Int,
         offset: Int64,
     ) raises IoError -> Int:
-        return self._ops.file_write_fn(
+        return self._ops[].file_write_fn(
             self._io_ptr,
             fd,
             buf.unsafe_origin_cast[ImmUntrackedOrigin](),
@@ -1119,21 +1146,21 @@ struct WebIo(BufferRecycler, Copyable, Io, Movable):
         )
 
     def io_fsync(mut self, fd: Int32, full_sync: Bool) raises IoError:
-        self._ops.fsync_fn(self._io_ptr, fd, full_sync)
+        self._ops[].fsync_fn(self._io_ptr, fd, full_sync)
 
     def io_close(mut self, fd: Int32) raises IoError:
-        self._ops.close_fn(self._io_ptr, fd)
+        self._ops[].close_fn(self._io_ptr, fd)
 
     def io_statx(
         mut self, path: String, follow_symlinks: Bool = True
     ) raises IoError -> ProactorFileStat:
-        return self._ops.statx_fn(self._io_ptr, path, follow_symlinks)
+        return self._ops[].statx_fn(self._io_ptr, path, follow_symlinks)
 
     def io_read_dir(mut self, path: String) raises IoError -> List[String]:
-        return self._ops.read_dir_fn(self._io_ptr, path)
+        return self._ops[].read_dir_fn(self._io_ptr, path)
 
     def io_sleep_ns(mut self, delay_ns: UInt64) raises IoError:
-        self._ops.sleep_ns_fn(self._io_ptr, delay_ns)
+        self._ops[].sleep_ns_fn(self._io_ptr, delay_ns)
 
 
 # ===-----------------------------------------------------------------------===#
@@ -1424,6 +1451,103 @@ struct PathParams(Copyable, Defaultable, Deinitable, Movable, Send, Sized):
 
 
 # ===-----------------------------------------------------------------------===#
+# Type-Keyed State Slots (Multi-State AppState & ShardState)
+# ===-----------------------------------------------------------------------===#
+
+
+struct _TypeStateSlot(Deinitable, Movable, Send):
+    var ptr: MutOpaquePointer[MutUntrackedOrigin]
+    var type_hash: UInt64
+    var type_name: StaticString
+    var drop_fn: def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None
+
+    def __init__(
+        out self,
+        ptr: MutOpaquePointer[MutUntrackedOrigin],
+        type_hash: UInt64,
+        type_name: StaticString,
+        drop_fn: def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None,
+    ):
+        self.ptr = ptr
+        self.type_hash = type_hash
+        self.type_name = type_name
+        self.drop_fn = drop_fn
+
+    def __init__(out self, *, deinit move: Self):
+        self.ptr = move.ptr
+        self.type_hash = move.type_hash
+        self.type_name = move.type_name
+        self.drop_fn = move.drop_fn
+
+    def __deinit__(deinit self):
+        self.drop_fn(self.ptr)
+
+
+struct _ShardStateSlot(Deinitable, Movable):
+    """Per-shard `!Send` type-keyed state slot."""
+
+    var ptr: MutOpaquePointer[MutUntrackedOrigin]
+    var type_hash: UInt64
+    var type_name: StaticString
+    var drop_fn: def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None
+
+    def __init__(
+        out self,
+        ptr: MutOpaquePointer[MutUntrackedOrigin],
+        type_hash: UInt64,
+        type_name: StaticString,
+        drop_fn: def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None,
+    ):
+        self.ptr = ptr
+        self.type_hash = type_hash
+        self.type_name = type_name
+        self.drop_fn = drop_fn
+
+    def __init__(out self, *, deinit move: Self):
+        self.ptr = move.ptr
+        self.type_hash = move.type_hash
+        self.type_name = move.type_name
+        self.drop_fn = move.drop_fn
+
+    def __deinit__(deinit self):
+        self.drop_fn(self.ptr)
+
+
+@inline(.always)
+def _lookup_app_state_ptr(
+    slots_opt: Optional[ImmPointer[List[_TypeStateSlot], ImmUntrackedOrigin]],
+    expected_hash: UInt64,
+    expected_name: StaticString,
+) -> Optional[MutOpaquePointer[MutUntrackedOrigin]]:
+    if case .some(slots_ptr) = slots_opt:
+        ref slots = slots_ptr[]
+        for i in range(len(slots)):
+            if (
+                slots[i].type_hash == expected_hash
+                and slots[i].type_name == expected_name
+            ):
+                return Optional(slots[i].ptr)
+    return None
+
+
+@inline(.always)
+def _lookup_shard_state_ptr(
+    slots_opt: Optional[ImmPointer[List[_ShardStateSlot], ImmUntrackedOrigin]],
+    expected_hash: UInt64,
+    expected_name: StaticString,
+) -> Optional[MutOpaquePointer[MutUntrackedOrigin]]:
+    if case .some(slots_ptr) = slots_opt:
+        ref slots = slots_ptr[]
+        for i in range(len(slots)):
+            if (
+                slots[i].type_hash == expected_hash
+                and slots[i].type_name == expected_name
+            ):
+                return Optional(slots[i].ptr)
+    return None
+
+
+# ===-----------------------------------------------------------------------===#
 # RequestParts
 # ===-----------------------------------------------------------------------===#
 
@@ -1439,16 +1563,17 @@ struct RequestParts(Deinitable, Movable):
     var extensions: Extensions
     var connection_info: Optional[ArcConnectionInfo]
     var path_params: PathParams
+    var limits: WebLimitsConfig
     var body_limit: Int
     var body_limit_explicit: Bool
     var shard_id: Int
     var stop_token: StopToken
-    var _app_state: MutOpaquePointer[MutUntrackedOrigin]
-    var _app_state_hash: UInt64
-    var _app_state_name: StaticString
-    var _shard_state: MutOpaquePointer[MutUntrackedOrigin]
-    var _shard_state_hash: UInt64
-    var _shard_state_name: StaticString
+    var _app_states: Optional[
+        ImmPointer[List[_TypeStateSlot], ImmUntrackedOrigin]
+    ]
+    var _shard_states: Optional[
+        ImmPointer[List[_ShardStateSlot], ImmUntrackedOrigin]
+    ]
     var _scratch: Optional[MutPointer[ResponseScratchPool, MutUntrackedOrigin]]
     var _stream_tracker: Optional[
         MutPointer[ShardStreamTracker, MutUntrackedOrigin]
@@ -1463,6 +1588,7 @@ struct RequestParts(Deinitable, Movable):
         var extensions: Extensions = Extensions(),
         var connection_info: Optional[ArcConnectionInfo] = None,
         var path_params: PathParams = PathParams(),
+        limits: WebLimitsConfig = WebLimitsConfig(),
         body_limit: Int = 4 * 1024 * 1024,
         body_limit_explicit: Bool = False,
         shard_id: Int = 0,
@@ -1475,18 +1601,13 @@ struct RequestParts(Deinitable, Movable):
         self.extensions = extensions^
         self.connection_info = connection_info^
         self.path_params = path_params^
+        self.limits = limits
         self.body_limit = body_limit
         self.body_limit_explicit = body_limit_explicit
         self.shard_id = shard_id
         self.stop_token = stop_token.copy()
-        self._app_state = MutOpaquePointer[MutUntrackedOrigin].unsafe_dangling()
-        self._app_state_hash = 0
-        self._app_state_name = ""
-        self._shard_state = MutOpaquePointer[
-            MutUntrackedOrigin
-        ].unsafe_dangling()
-        self._shard_state_hash = 0
-        self._shard_state_name = ""
+        self._app_states = None
+        self._shard_states = None
         self._scratch = None
         self._stream_tracker = None
 
@@ -1498,6 +1619,7 @@ struct RequestParts(Deinitable, Movable):
         body_limit_explicit: Bool = False,
         shard_id: Int = 0,
         stop_token: StopToken = StopToken(),
+        limits: WebLimitsConfig = WebLimitsConfig(),
     ) -> Tuple[RequestParts, Body]:
         """Moves `Request` fields into `(RequestParts, Body)` with zero copies.
         """
@@ -1517,12 +1639,37 @@ struct RequestParts(Deinitable, Movable):
             extensions=e^,
             connection_info=ci^,
             path_params=path_params^,
+            limits=limits,
             body_limit=body_limit,
             body_limit_explicit=body_limit_explicit,
             shard_id=shard_id,
             stop_token=stop_token,
         )
         return (parts^, b^)
+
+    @inline(.always)
+    def effective_json_limit(self) -> Int:
+        var limit = self.limits.json_max_bytes
+        if self.body_limit_explicit and self.body_limit < limit:
+            return self.body_limit
+        if (
+            self.body_limit < limit
+            and self.limits.json_max_bytes == 2 * 1024 * 1024
+        ):
+            return self.body_limit
+        return limit
+
+    @inline(.always)
+    def effective_form_limit(self) -> Int:
+        var limit = self.limits.form_max_bytes
+        if self.body_limit_explicit and self.body_limit < limit:
+            return self.body_limit
+        if (
+            self.body_limit < limit
+            and self.limits.form_max_bytes == 2 * 1024 * 1024
+        ):
+            return self.body_limit
+        return limit
 
     @inline(.always)
     def effective_multipart_limit(self, default_max: Int) -> Int:
@@ -1757,6 +1904,16 @@ def _parse_scalar_field[
         if v < Int64(Int32.min) or v > Int64(Int32.max):
             raise Rejection.bad_request("int32 overflow", err_code)
         Pointer(to=dst).unsafe_bitcast[Int32]()[] = Int32(v)
+    elif T == Int16:
+        var v = _parse_i64_span(raw, err_code)
+        if v < Int64(Int16.min) or v > Int64(Int16.max):
+            raise Rejection.bad_request("int16 overflow", err_code)
+        Pointer(to=dst).unsafe_bitcast[Int16]()[] = Int16(v)
+    elif T == Int8:
+        var v = _parse_i64_span(raw, err_code)
+        if v < Int64(Int8.min) or v > Int64(Int8.max):
+            raise Rejection.bad_request("int8 overflow", err_code)
+        Pointer(to=dst).unsafe_bitcast[Int8]()[] = Int8(v)
     elif T == UInt:
         var v = _parse_u64_span(raw, err_code)
         Pointer(to=dst).unsafe_bitcast[UInt]()[] = UInt(v)
@@ -1769,9 +1926,23 @@ def _parse_scalar_field[
         if v > UInt64(UInt32.max):
             raise Rejection.bad_request("uint32 overflow", err_code)
         Pointer(to=dst).unsafe_bitcast[UInt32]()[] = UInt32(v)
+    elif T == UInt16:
+        var v = _parse_u64_span(raw, err_code)
+        if v > UInt64(UInt16.max):
+            raise Rejection.bad_request("uint16 overflow", err_code)
+        Pointer(to=dst).unsafe_bitcast[UInt16]()[] = UInt16(v)
+    elif T == UInt8:
+        var v = _parse_u64_span(raw, err_code)
+        if v > UInt64(UInt8.max):
+            raise Rejection.bad_request("uint8 overflow", err_code)
+        Pointer(to=dst).unsafe_bitcast[UInt8]()[] = UInt8(v)
     elif T == Float64:
         Pointer(to=dst).unsafe_bitcast[Float64]()[] = _parse_f64_span(
             raw, err_code
+        )
+    elif T == Float32:
+        Pointer(to=dst).unsafe_bitcast[Float32]()[] = Float32(
+            _parse_f64_span(raw, err_code)
         )
     elif T == Bool:
         Pointer(to=dst).unsafe_bitcast[Bool]()[] = _parse_bool_span(
@@ -1796,10 +1967,15 @@ def _is_scalar_field_type[T: AnyType]() -> Bool:
         T == Int
         or T == Int64
         or T == Int32
+        or T == Int16
+        or T == Int8
         or T == UInt
         or T == UInt64
         or T == UInt32
+        or T == UInt16
+        or T == UInt8
         or T == Float64
+        or T == Float32
         or T == Bool
         or T == String
         or T == Bytes
@@ -1967,54 +2143,56 @@ struct QueryParams(
         return None
 
 
+def _try_assign_optional_scalar[
+    OptT: Defaultable & Deinitable & Movable
+](
+    raw: Span[UInt8, _],
+    plus_as_space: Bool,
+    err_code: WebErrorCode,
+    mut dst: OptT,
+) raises Rejection -> Bool:
+    """Attempts to parse `raw` into any `Optional[Scalar]`; returns `False` if unsupported.
+    """
+    comptime if reflect[OptT].base_name() == "Optional" and conforms_to(
+        OptT, IterableOwned
+    ):
+        comptime Elem = downcast[OptT, IterableOwned].IteratorOwnedType.Element
+        comptime if (
+            OptT == Optional[Elem]
+            and _is_scalar_field_type[Elem]()
+            and conforms_to(Elem, Defaultable)
+            and conforms_to(Elem, Deinitable)
+            and conforms_to(Elem, Movable)
+        ):
+            comptime ScalarElem = downcast[
+                Elem, Defaultable & Deinitable & Movable
+            ]
+            var v = ScalarElem()
+            _parse_scalar_field(raw, plus_as_space, err_code, v)
+            Pointer(to=dst).unsafe_bitcast[
+                Optional[downcast[Elem, Movable]]
+            ]()[] = Optional(rebind_var[downcast[Elem, Movable]](v^))
+            return True
+    return False
+
+
 def _try_assign_optional_query[
     OptT: Defaultable & Deinitable & Movable
 ](raw: Span[UInt8, _], mut dst: OptT) raises Rejection -> Bool:
-    """Attempts to parse `raw` into `Optional[Inner]`; returns `False` if `OptT` is not a supported Optional.
+    """Attempts to parse `raw` into any `Optional[Scalar]` for query parameters.
     """
-    comptime if OptT == Optional[Int]:
-        var v = Int()
-        _parse_scalar_field(raw, True, WebErrorCode.INVALID_QUERY, v)
-        Pointer(to=dst).unsafe_bitcast[Optional[Int]]()[] = Optional(v)
-        return True
-    elif OptT == Optional[Int64]:
-        var v = Int64()
-        _parse_scalar_field(raw, True, WebErrorCode.INVALID_QUERY, v)
-        Pointer(to=dst).unsafe_bitcast[Optional[Int64]]()[] = Optional(v)
-        return True
-    elif OptT == Optional[UInt64]:
-        var v = UInt64()
-        _parse_scalar_field(raw, True, WebErrorCode.INVALID_QUERY, v)
-        Pointer(to=dst).unsafe_bitcast[Optional[UInt64]]()[] = Optional(v)
-        return True
-    elif OptT == Optional[Float64]:
-        var v = Float64()
-        _parse_scalar_field(raw, True, WebErrorCode.INVALID_QUERY, v)
-        Pointer(to=dst).unsafe_bitcast[Optional[Float64]]()[] = Optional(v)
-        return True
-    elif OptT == Optional[Bool]:
-        var v = Bool()
-        _parse_scalar_field(raw, True, WebErrorCode.INVALID_QUERY, v)
-        Pointer(to=dst).unsafe_bitcast[Optional[Bool]]()[] = Optional(v)
-        return True
-    elif OptT == Optional[String]:
-        var v = String()
-        _parse_scalar_field(raw, True, WebErrorCode.INVALID_QUERY, v)
-        Pointer(to=dst).unsafe_bitcast[Optional[String]]()[] = Optional(v^)
-        return True
-    else:
-        return False
+    return _try_assign_optional_scalar(
+        raw, True, WebErrorCode.INVALID_QUERY, dst
+    )
 
 
 def _is_optional_query_type[T: AnyType]() -> Bool:
-    return (
-        T == Optional[Int]
-        or T == Optional[Int64]
-        or T == Optional[UInt64]
-        or T == Optional[Float64]
-        or T == Optional[Bool]
-        or T == Optional[String]
-    )
+    comptime if reflect[T].base_name() == "Optional" and conforms_to(
+        T, IterableOwned
+    ):
+        comptime Elem = downcast[T, IterableOwned].IteratorOwnedType.Element
+        return T == Optional[Elem] and _is_scalar_field_type[Elem]()
+    return False
 
 
 struct Query[T: Defaultable & Deinitable & Movable](
@@ -2176,7 +2354,8 @@ struct State[S: Copyable & Deinitable & Send](
     Movable,
     Send,
 ):
-    """Shared `Send + Copyable` application state extractor."""
+    """Shared `Send + Copyable` application state extractor (supports multiple registered state types).
+    """
 
     var value: Self.S
 
@@ -2188,17 +2367,57 @@ struct State[S: Copyable & Deinitable & Send](
     def from_request_parts(mut parts: RequestParts) raises Rejection -> Self:
         comptime expected_name: StaticString = reflect[Self.S].name()
         comptime expected_hash: UInt64 = _type_fnv1a_64(expected_name)
-        if (
-            parts._app_state_hash != expected_hash
-            or parts._app_state_name != expected_name
+        if case .some(raw) = _lookup_app_state_ptr(
+            parts._app_states, expected_hash, expected_name
         ):
-            raise Rejection.internal("application state not configured")
-        var ptr = parts._app_state.unsafe_bitcast[Self.S]()
-        return Self(ptr[].copy())
+            var ptr = raw.unsafe_bitcast[Self.S]()
+            return Self(ptr[].copy())
+        raise Rejection.internal("application state not configured")
 
     @inline(.always)
     def get(ref self) -> ref[self] Self.S:
         return self.value
+
+
+struct StateRef[S: Deinitable & Send](
+    Copyable,
+    Deinitable,
+    FromRequestParts,
+    Movable,
+    Send,
+):
+    """Zero-copy borrowed view of shared `Send` application state (no per-request clone).
+    """
+
+    var _ptr: ImmPointer[Self.S, ImmUntrackedOrigin]
+
+    @doc_hidden
+    @inline(.always)
+    def __init__(out self, ptr: ImmPointer[Self.S, ImmUntrackedOrigin]):
+        self._ptr = ptr
+
+    @staticmethod
+    def from_request_parts(mut parts: RequestParts) raises Rejection -> Self:
+        comptime expected_name: StaticString = reflect[Self.S].name()
+        comptime expected_hash: UInt64 = _type_fnv1a_64(expected_name)
+        if case .some(raw) = _lookup_app_state_ptr(
+            parts._app_states, expected_hash, expected_name
+        ):
+            var ptr = (
+                raw.unsafe_bitcast[Self.S]()
+                .unsafe_mut_cast[False]()
+                .unsafe_origin_cast[ImmUntrackedOrigin]()
+            )
+            return Self(ptr)
+        raise Rejection.internal("application state not configured")
+
+    @inline(.always)
+    def get(self) -> ref[self] Self.S:
+        return self._ptr.unsafe_origin_cast[origin_of(self)]()[]
+
+    @inline(.always)
+    def as_ptr(self) -> ImmPointer[Self.S, ImmUntrackedOrigin]:
+        return self._ptr
 
 
 struct ShardState[S: Movable & Deinitable](
@@ -2218,12 +2437,11 @@ struct ShardState[S: Movable & Deinitable](
     def from_request_parts(mut parts: RequestParts) raises Rejection -> Self:
         comptime expected_name: StaticString = reflect[Self.S].name()
         comptime expected_hash: UInt64 = _type_fnv1a_64(expected_name)
-        if (
-            parts._shard_state_hash != expected_hash
-            or parts._shard_state_name != expected_name
+        if case .some(raw) = _lookup_shard_state_ptr(
+            parts._shard_states, expected_hash, expected_name
         ):
-            raise Rejection.internal("shard state not configured")
-        return Self(parts._shard_state.unsafe_bitcast[Self.S]())
+            return Self(raw.unsafe_bitcast[Self.S]())
+        raise Rejection.internal("shard state not configured")
 
     @inline(.always)
     def get(ref self) -> ref[self] Self.S:

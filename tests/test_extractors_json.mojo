@@ -1,6 +1,7 @@
 """Unit tests for `FromRequestParts`/`FromRequest` extractors, `State`/`ShardState`, and pure-Mojo RFC 8259 JSON."""
 
-from std.collections import List
+from std.collections import Array, Dict, List
+from std.memory import bitcast
 from std.testing import TestSuite, assert_equal, assert_false, assert_true
 
 from perno.bytes import Bytes, BytesMut
@@ -32,8 +33,10 @@ from perno_web.extract import (
     ShardState,
     State,
     Text,
+    WebLimitsConfig,
     percent_decode_span,
 )
+from perno_web.form_multipart import Form
 from perno_web.json import (
     JSON_DEFAULT_MAX_BYTES,
     JSON_DEFAULT_MAX_DEPTH,
@@ -423,6 +426,388 @@ def test_json_roundtrip_surrogates_depth_and_ct() raises:
     var cr = c^.into_response_pooled(pool)
     assert_equal(
         cr.take_body().collect(io), Bytes.from_static('{"custom_x":42}')
+    )
+
+
+__enum _JsonRole(Copyable, Deinitable, Equatable, Movable):
+    case Admin
+    case Member
+    case Guest
+
+
+__enum _SingleVariantEnum(Copyable, Deinitable, Equatable, Movable):
+    case Only
+
+
+@fieldwise_init
+struct _NonDefaultInner(Deinitable, Movable):
+    var label: String
+    var score: Float64
+
+
+@fieldwise_init
+struct _NonDefaultDto(Deinitable, Movable):
+    var title: String
+    var role: _JsonRole
+    var inner: _NonDefaultInner
+    var fixed: Array[String, 2]
+    var pair: Tuple[Int, String, Bool]
+    var meta: Dict[String, Int]
+    var opt_note: Optional[String]
+    var opt_inner: Optional[_NonDefaultInner]
+
+
+@fieldwise_init
+struct _DepthProbeDto(Deinitable, Movable):
+    var ok: Int
+
+
+@fieldwise_init
+struct _BigFormDto(Defaultable, Deinitable, Movable):
+    var blob: String
+
+
+@fieldwise_init
+struct _WideScalarQuery(Defaultable, Deinitable, Movable):
+    var i32: Optional[Int32]
+    var u16: Optional[UInt16]
+    var f32: Optional[Float32]
+
+
+def test_json_web_limits_non_defaultable_extended_reflection_and_diagnostics() raises:
+    # 1. Non-Defaultable DTO + Dict + Array + Tuple + fieldless __enum + omitted Optional
+    var raw = (
+        '{"title":"a long title with \\"quotes\\" and \\\\ slash and \\n'
+        " newline"
+        ' exceeding 32 bytes for SIMD escape",'
+        '"role":"Member",'
+        '"inner":{"label":"first","label":"second","score":1.7976931348623157e308},'
+        '"fixed":["alpha","beta"],'
+        '"pair":[7,"seven",true],'
+        '"meta":{"x":10,"y":20},'
+        '"ignored_unknown":{"nested":[1,2,{"deep":"skipped"}]}}'
+    )
+    var parsed = Json[_NonDefaultDto].from_bytes(raw.as_bytes())
+    assert_equal(parsed.value.role == _JsonRole.Member, True)
+    assert_equal(parsed.value.inner.label, "second")
+    assert_equal(parsed.value.inner.score, 1.7976931348623157e308)
+    assert_equal(parsed.value.fixed[0], "alpha")
+    assert_equal(parsed.value.fixed[1], "beta")
+    assert_equal(parsed.value.pair[0], 7)
+    assert_equal(parsed.value.pair[1], "seven")
+    assert_true(parsed.value.pair[2])
+    assert_equal(parsed.value.meta["x"], 10)
+    assert_equal(parsed.value.meta["y"], 20)
+    assert_false(Bool(parsed.value.opt_note))
+    assert_false(Bool(parsed.value.opt_inner))
+
+    # Single-variant fieldless __enum (size_of == 0 or 1) + Optional[NonDefaultable] present & null
+    var sv = Json[_SingleVariantEnum].from_bytes('"Only"'.as_bytes())
+    assert_true(sv.value == _SingleVariantEnum.Only)
+    var sv_buf = BytesMut(capacity=16)
+    sv.write_into_buf(sv_buf)
+    assert_equal(sv_buf.as_span(), '"Only"'.as_bytes())
+
+    var raw_opt_present = (
+        '{"title":"ok","role":"Guest","inner":{"label":"a","score":1.5},'
+        '"fixed":["x","y"],"pair":[1,"p",false],"meta":{},'
+        '"opt_note":null,"opt_inner":{"label":"nested","score":2.25}}'
+    )
+    var p_opt = Json[_NonDefaultDto].from_bytes(raw_opt_present.as_bytes())
+    assert_false(Bool(p_opt.value.opt_note))
+    assert_true(Bool(p_opt.value.opt_inner))
+    assert_equal(p_opt.value.opt_inner.value().label, "nested")
+
+    # Partial-init error cleanup for Array[String, 2] & Tuple[String, Int] (0 leaks under ASan/LSan)
+    var saw_arr_err = False
+    try:
+        _ = Json[Array[String, 2]].from_bytes(
+            '["heap-string-element-0-must-not-leak-on-error", 123]'.as_bytes()
+        )
+    except rej:
+        saw_arr_err = "[1]" in rej.detail
+    assert_true(saw_arr_err)
+
+    var saw_tup_err = False
+    try:
+        _ = Json[Tuple[String, Int]].from_bytes(
+            '["heap-tuple-elem-0-must-not-leak-on-error", "bad-int"]'.as_bytes()
+        )
+    except rej:
+        saw_tup_err = "[1]" in rej.detail
+    assert_true(saw_tup_err)
+
+    # Serialize back with SIMD escaping + Dragonbox + reflection and re-parse!
+    var out_buf = BytesMut(capacity=512)
+    parsed.write_into_buf(out_buf)
+    var reparsed = Json[_NonDefaultDto].from_bytes(out_buf.as_span())
+    assert_equal(reparsed.value.title, parsed.value.title)
+    assert_equal(reparsed.value.role == _JsonRole.Member, True)
+    assert_equal(
+        bitcast[DType.uint64](reparsed.value.inner.score),
+        bitcast[DType.uint64](1.7976931348623157e308),
+    )
+    assert_equal(reparsed.value.fixed[1], "beta")
+    assert_equal(reparsed.value.pair[1], "seven")
+
+    # 2. Partial-init failure cleanup (heap String initialized before error -> 0 leaks under ASan/LSan)
+    var partial_bad = (
+        '{"title":"a heap allocated string that must be destroyed cleanly!",'
+        '"role":"UnknownRole"}'
+    )
+    var saw_enum_err = False
+    try:
+        _ = Json[_NonDefaultDto].from_bytes(partial_bad.as_bytes())
+    except rej:
+        saw_enum_err = (
+            rej.status == StatusCode.UNPROCESSABLE_CONTENT
+            and "field 'role'" in rej.detail
+            and "line 1" in rej.detail
+        )
+    assert_true(saw_enum_err)
+
+    # 3. Cold-path line:col and nested field-path diagnostics (never leaked in HTTP body)
+    var multiline_bad = (
+        '{\n  "title": "ok",\n  "role": "Admin",\n  "inner": {\n    "label":'
+        ' "x",\n    "score": "not-a-float"\n  }\n}'
+    )
+    var saw_diag = False
+    try:
+        _ = Json[_NonDefaultDto].from_bytes(multiline_bad.as_bytes())
+    except rej:
+        saw_diag = (
+            "field 'inner.score'" in rej.detail and "line 6" in rej.detail
+        )
+        var http_resp = rej^.into_response()
+        var io = EagerIo()
+        var body_s = String(
+            from_utf8_lossy=http_resp.take_body().collect(io).as_span()
+        )
+        assert_false("line 6" in body_s)
+        assert_false("inner.score" in body_s)
+    assert_true(saw_diag)
+
+    # 4. Eisel-Lemire + Dragonbox float edge cases (subnormals, -0.0, exact midpoints, overflow)
+    for f_in in [
+        "0.0",
+        "-0.0",
+        "0.1",
+        "0.3",
+        "5e-324",
+        "2.2250738585072014e-308",
+        "1.7976931348623157e308",
+        "9007199254740993",
+        "9007199254740995",
+        "4503599627370496.5",
+        "4503599627370497.5",
+        "2.5e-324",
+        "2.5000000000000000000000001e-324",
+        "7.5e-324",
+    ]:
+        var jf = Json[Float64].from_bytes(f_in.as_bytes())
+        var bm = BytesMut(capacity=32)
+        jf.write_into_buf(bm)
+        var jf2 = Json[Float64].from_bytes(bm.as_span())
+        assert_equal(
+            bitcast[DType.uint64](jf.value), bitcast[DType.uint64](jf2.value)
+        )
+    # Exact halfway tie-to-even verification:
+    assert_equal(
+        bitcast[DType.uint64](
+            Json[Float64].from_bytes("4503599627370496.5".as_bytes()).value
+        ),
+        UInt64(0x4330000000000000),  # 2^52 (even)
+    )
+    assert_equal(
+        bitcast[DType.uint64](
+            Json[Float64].from_bytes("4503599627370497.5".as_bytes()).value
+        ),
+        UInt64(0x4330000000000002),  # 2^52 + 2 (even)
+    )
+    assert_equal(
+        bitcast[DType.uint64](
+            Json[Float64].from_bytes("2.47e-324".as_bytes()).value
+        ),
+        UInt64(0),  # < 0.5 * 2^-1074 -> 0
+    )
+    assert_equal(
+        bitcast[DType.uint64](
+            Json[Float64].from_bytes("2.5e-324".as_bytes()).value
+        ),
+        UInt64(1),  # > 0.5 * 2^-1074 -> min subnormal (5e-324)
+    )
+    assert_equal(
+        bitcast[DType.uint64](
+            Json[Float64].from_bytes("7.5e-324".as_bytes()).value
+        ),
+        UInt64(2),  # > 1.5 * 2^-1074 -> 2 * min subnormal
+    )
+    assert_equal(
+        bitcast[DType.uint64](
+            Json[Float64].from_bytes("2.2250738585072011e-308".as_bytes()).value
+        ),
+        UInt64(0x000FFFFFFFFFFFFF),  # max subnormal
+    )
+    assert_equal(
+        bitcast[DType.uint64](
+            Json[Float64].from_bytes("2.2250738585072012e-308".as_bytes()).value
+        ),
+        UInt64(0x0010000000000000),  # min normal
+    )
+
+    var saw_f64_ovf = False
+    try:
+        _ = Json[Float64].from_bytes("1e309".as_bytes())
+    except:
+        saw_f64_ovf = True
+    assert_true(saw_f64_ovf)
+
+    var saw_f32_ovf = False
+    try:
+        _ = Json[Float32].from_bytes("1e100".as_bytes())
+    except:
+        saw_f32_ovf = True
+    assert_true(saw_f32_ovf)
+
+    # 5. WebLimitsConfig propagation: custom json_max_bytes/form_max_bytes > 2 MiB AND custom json_max_depth
+    def _echo_str_json(var j: Json[String]) -> String:
+        return String(j.value.byte_length())
+
+    def _echo_depth(var j: Json[_DepthProbeDto]) -> String:
+        return String(j.value.ok)
+
+    def _echo_big_form(var f: Form[_BigFormDto]) -> String:
+        return String(f.value.blob.byte_length())
+
+    def _echo_q(var q: Query[_WideScalarQuery]) -> String:
+        return String(
+            q.value.i32.or_else(Int32(0)),
+            ":",
+            q.value.u16.or_else(UInt16(0)),
+            ":",
+            Int(q.value.f32.or_else(Float32(0.0)) * 10.0),
+        )
+
+    def _echo_f(var f: Form[_WideScalarQuery]) -> String:
+        return String(
+            f.value.i32.or_else(Int32(0)),
+            ":",
+            f.value.u16.or_else(UInt16(0)),
+        )
+
+    var app = App()
+    app.with_limits(
+        WebLimitsConfig(
+            max_body_bytes=3 * 1024 * 1024,
+            json_max_bytes=3 * 1024 * 1024,
+            json_max_depth=3,
+            form_max_bytes=3 * 1024 * 1024,
+            form_max_fields=2,
+        )
+    )
+    app.post("/big-json", _echo_str_json)
+    app.post("/depth-json", _echo_depth)
+    app.post("/big-form", _echo_big_form)
+    app.get("/wq", _echo_q)
+    app.post("/wf", _echo_f)
+    var svc = app^.into_service()
+    var io = EagerIo()
+    var tok = StopToken()
+
+    # > 2 MiB JSON payload succeeds because WebLimitsConfig raised json_max_bytes to 3 MiB!
+    var big_payload = BytesMut(capacity=2_200_000)
+    big_payload.push(UInt8(ord('"')))
+    for _ in range(2_150_000):
+        big_payload.push(UInt8(ord("a")))
+    big_payload.push(UInt8(ord('"')))
+    var req_big = (
+        Request.builder()
+        .method("POST")
+        .uri("/big-json")
+        .header(HeaderId.CONTENT_TYPE, "application/json")
+        .body(Body.full(big_payload^.freeze()))
+        .build()
+    )
+    var resp_big = svc.call(io, req_big^, tok)
+    assert_equal(resp_big.status, StatusCode.OK)
+    assert_equal(resp_big.take_body().collect(io), Bytes.from_static("2150000"))
+
+    # > 2 MiB Form payload succeeds because WebLimitsConfig raised form_max_bytes to 3 MiB!
+    var big_form = BytesMut(capacity=2_200_000)
+    big_form.extend("blob=".as_bytes())
+    for _ in range(2_150_000):
+        big_form.push(UInt8(ord("b")))
+    var req_big_form = (
+        Request.builder()
+        .method("POST")
+        .uri("/big-form")
+        .header(HeaderId.CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body.full(big_form^.freeze()))
+        .build()
+    )
+    var resp_big_form = svc.call(io, req_big_form^, tok)
+    assert_equal(resp_big_form.status, StatusCode.OK)
+    assert_equal(
+        resp_big_form.take_body().collect(io), Bytes.from_static("2150000")
+    )
+
+    # Depth 3 succeeds, depth 4 rejected when json_max_depth=3 is propagated via RequestParts
+    var req_depth_ok = (
+        Request.builder()
+        .method("POST")
+        .uri("/depth-json")
+        .header(HeaderId.CONTENT_TYPE, "application/json")
+        .body('{"ok":7,"skip":[[1]]}')
+        .build()
+    )
+    var resp_depth_ok = svc.call(io, req_depth_ok^, tok)
+    assert_equal(resp_depth_ok.status, StatusCode.OK)
+    assert_equal(resp_depth_ok.take_body().collect(io), Bytes.from_static("7"))
+
+    var req_deep = (
+        Request.builder()
+        .method("POST")
+        .uri("/depth-json")
+        .header(HeaderId.CONTENT_TYPE, "application/json")
+        .body('{"ok":7,"skip":[[[1]]]}')
+        .build()
+    )
+    var resp_deep = svc.call(io, req_deep^, tok)
+    assert_equal(resp_deep.status, StatusCode.BAD_REQUEST)
+    assert_true(
+        "json max depth exceeded"
+        in String(from_utf8_lossy=resp_deep.take_body().collect(io).as_span())
+    )
+
+    # Generalized Optional[Int32/UInt16/Float32] in Query and Form + form_max_fields=2
+    var r_wq = svc.call(io, Request.get("/wq?i32=-12&u16=65000&f32=2.5"), tok)
+    assert_equal(r_wq.status, StatusCode.OK)
+    assert_equal(
+        r_wq.take_body().collect(io), Bytes.from_static("-12:65000:25")
+    )
+
+    var req_wf_ok = (
+        Request.builder()
+        .method("POST")
+        .uri("/wf")
+        .header(HeaderId.CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body("i32=-5&u16=99")
+        .build()
+    )
+    var r_wf_ok = svc.call(io, req_wf_ok^, tok)
+    assert_equal(r_wf_ok.status, StatusCode.OK)
+    assert_equal(r_wf_ok.take_body().collect(io), Bytes.from_static("-5:99"))
+
+    var req_wf_too_many = (
+        Request.builder()
+        .method("POST")
+        .uri("/wf")
+        .header(HeaderId.CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body("a=1&b=2&c=3")
+        .build()
+    )
+    assert_equal(
+        svc.call(io, req_wf_too_many^, tok).status, StatusCode.BAD_REQUEST
     )
 
 

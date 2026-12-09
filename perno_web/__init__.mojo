@@ -3,16 +3,16 @@
 Built on Perno, Perno-TLS, and Perno-HTTP (`==1.3.0.dev2026120805`).
 
 ### Three-Tier API Stability
-- **Tier 1 (`perno_web`)**: Curated application prelude (`54` symbols, gated
+- **Tier 1 (`perno_web`)**: Curated application prelude (`55` symbols, gated
   `<= 55`) — `App`, `Router`, `RouteMeta`, `MethodFilter`, `WebContext`,
   `RequestParts`, `serve`, `serve_tls`, `WebError`, `WebErrorCode`,
   `Rejection`, `IntoResponse`, `Html`, `Redirect`, `FromRequestParts`,
-  `FromRequest`, `Path`, `Query`, `Headers`, `Cookies`, `State`, `ShardState`,
-  `Extension`, `ConnInfo`, `Json`, `Form`, `Multipart`, `UploadedFile`,
-  `RawBytes`, `Text`, `WebSocketUpgrade`, `WebSocket`, `WsMessage`,
-  `WsCloseCode`, `WsConfig`, `Sse`, `SseEvent`, `SseSender`, `Cookie`,
-  `CookieJar`, `SameSite`, `RequestId`, `ServeDir`, `ServeFile`, `CorsLayer`,
-  `RequestIdLayer`, `CompressionLayer`, `DecompressionLayer`,
+  `FromRequest`, `Path`, `Query`, `Headers`, `Cookies`, `State`, `StateRef`,
+  `ShardState`, `Extension`, `ConnInfo`, `Json`, `Form`, `Multipart`,
+  `UploadedFile`, `RawBytes`, `Text`, `WebSocketUpgrade`, `WebSocket`,
+  `WsMessage`, `WsCloseCode`, `WsConfig`, `Sse`, `SseEvent`, `SseSender`,
+  `Cookie`, `CookieJar`, `SameSite`, `RequestId`, `ServeDir`, `ServeFile`,
+  `CorsLayer`, `RequestIdLayer`, `CompressionLayer`, `DecompressionLayer`,
   `BodyLimitLayer`, `SecurityHeadersLayer`, `TimeoutLayer`, `Request`,
   `Response`, and `StatusCode`.
 - **Tier 2 (`perno_web.spi`)**: Sans-I/O codecs, `RadixTree`, `PathParams`,
@@ -42,6 +42,7 @@ from perno_web.extract import (
     RequestParts,
     ShardState,
     State,
+    StateRef,
     Text,
 )
 from perno_web.form_multipart import Form, Multipart, UploadedFile

@@ -1,9 +1,18 @@
 """Pure-Mojo RFC 1951 DEFLATE, RFC 1952 gzip, RFC 1950 zlib, CRC-32/Adler-32, `CompressionLayer`, and `DecompressionLayer`."""
 
+from std.atomic import Atomic, Ordering
 from std.builtin.globals import global_constant
 from std.builtin.rebind import downcast, rebind_var
 from std.collections import Array, List, Span
-from std.memory import Pointer
+from std.memory import (
+    Allocation,
+    ArcPointer,
+    Layout,
+    MutPointer,
+    Pointer,
+    alloc,
+    dealloc,
+)
 
 from perno.bytes import Bytes, BytesMut
 from perno.core.stop import StopToken
@@ -542,7 +551,7 @@ comptime _HUFF_LUT_SIZE: Int = 1 << _HUFF_LUT_BITS
 comptime _HUFF_MAX_SYMS: Int = 288
 
 
-struct _HuffDecodeTable(Defaultable, Movable):
+struct _HuffDecodeTable(Copyable, Defaultable, Deinitable, Movable):
     var lut: Array[UInt32, _HUFF_LUT_SIZE]
     var counts: Array[Int32, 16]
     var first_code: Array[Int32, 16]
@@ -650,7 +659,7 @@ struct _HuffDecodeTable(Defaultable, Movable):
         raise _reject_corrupt("invalid huffman code")
 
 
-def _build_fixed_tables() -> Tuple[_HuffDecodeTable, _HuffDecodeTable]:
+def _build_fixed_lit_table() -> _HuffDecodeTable:
     var lit_lens = Array[UInt8, 288](fill=UInt8(0))
     for i in range(0, 144):
         lit_lens[i] = 8
@@ -660,15 +669,50 @@ def _build_fixed_tables() -> Tuple[_HuffDecodeTable, _HuffDecodeTable]:
         lit_lens[i] = 7
     for i in range(280, 288):
         lit_lens[i] = 8
-    var dist_lens = Array[UInt8, 32](fill=UInt8(5))
     var lt = _HuffDecodeTable()
-    var dt = _HuffDecodeTable()
     try:
         lt.build(Span(lit_lens), 288)
+    except:
+        pass
+    return lt^
+
+
+def _build_fixed_dist_table() -> _HuffDecodeTable:
+    var dist_lens = Array[UInt8, 32](fill=UInt8(5))
+    var dt = _HuffDecodeTable()
+    try:
         dt.build(Span(dist_lens), 32)
     except:
         pass
-    return (lt^, dt^)
+    return dt^
+
+
+comptime _FIXED_LIT_TABLE: _HuffDecodeTable = _build_fixed_lit_table()
+comptime _FIXED_DIST_TABLE: _HuffDecodeTable = _build_fixed_dist_table()
+
+
+def _build_fixed_enc_lens() -> Array[UInt8, 288]:
+    var fix_lens = Array[UInt8, 288](fill=UInt8(0))
+    for i in range(0, 144):
+        fix_lens[i] = 8
+    for i in range(144, 256):
+        fix_lens[i] = 9
+    for i in range(256, 280):
+        fix_lens[i] = 7
+    for i in range(280, 288):
+        fix_lens[i] = 8
+    return fix_lens^
+
+
+def _build_fixed_enc_codes() -> Array[UInt32, 288]:
+    var fix_lens = _build_fixed_enc_lens()
+    var fix_codes = Array[UInt32, 288](fill=UInt32(0))
+    _assign_canonical_codes(Span(fix_lens), 288, fix_codes)
+    return fix_codes^
+
+
+comptime _FIXED_ENC_LENS: Array[UInt8, 288] = _build_fixed_enc_lens()
+comptime _FIXED_ENC_CODES: Array[UInt32, 288] = _build_fixed_enc_codes()
 
 
 # ===-----------------------------------------------------------------------===#
@@ -697,7 +741,8 @@ struct DeflateDecoder:
             init_cap = 64
         var out = BytesMut(capacity=init_cap)
 
-        var fixed_lt, fixed_dt = _build_fixed_tables()
+        ref fixed_lt = global_constant[_FIXED_LIT_TABLE]()
+        ref fixed_dt = global_constant[_FIXED_DIST_TABLE]()
         var dyn_lt = _HuffDecodeTable()
         var dyn_dt = _HuffDecodeTable()
         var cl_tbl = _HuffDecodeTable()
@@ -861,97 +906,98 @@ def _build_limited_huffman_lengths[
     num_syms: Int,
     max_bits: Int,
     mut out_lens: Array[UInt8, N],
+    mut st: _DeflateEncoderState,
 ):
     for i in range(num_syms):
         out_lens[i] = 0
 
-    var active_syms = List[Int](capacity=num_syms)
+    st.pm_active.clear()
     for i in range(num_syms):
         if freqs[i] > 0:
-            active_syms.append(i)
+            st.pm_active.append(i)
 
-    var m = len(active_syms)
+    var m = len(st.pm_active)
     if m == 0:
         return
     if m == 1:
-        out_lens[active_syms[0]] = 1
+        out_lens[st.pm_active[0]] = 1
         return
 
     # Insertion sort active symbols by (freq, sym) ascending.
     for i in range(1, m):
-        var key = active_syms[i]
+        var key = st.pm_active[i]
         var kf = freqs[key]
         var j = i - 1
         while j >= 0 and (
-            freqs[active_syms[j]] > kf
-            or (freqs[active_syms[j]] == kf and active_syms[j] > key)
+            freqs[st.pm_active[j]] > kf
+            or (freqs[st.pm_active[j]] == kf and st.pm_active[j] > key)
         ):
-            active_syms[j + 1] = active_syms[j]
+            st.pm_active[j + 1] = st.pm_active[j]
             j -= 1
-        active_syms[j + 1] = key
+        st.pm_active[j + 1] = key
 
     # Package-merge from bottom level (max_bits) up to top level (1).
-    var pool = List[_PmNode](capacity=m * max_bits * 2)
-    var cur_pkgs = List[Int32]()
-    var last_level = List[Int32]()
+    st.pm_pool.clear()
+    st.pm_cur_pkgs.clear()
+    st.pm_merged.clear()
 
     for lvl in range(max_bits):
-        var singletons = List[Int32](capacity=m)
+        st.pm_singletons.clear()
         for i in range(m):
-            var idx = Int32(len(pool))
-            var s = active_syms[i]
-            pool.append(_PmNode(UInt64(freqs[s]), Int16(s), -1, -1))
-            singletons.append(idx)
+            var idx = Int32(len(st.pm_pool))
+            var s = st.pm_active[i]
+            st.pm_pool.append(_PmNode(UInt64(freqs[s]), Int16(s), -1, -1))
+            st.pm_singletons.append(idx)
 
         # Merge sorted singletons and sorted cur_pkgs.
-        var merged = List[Int32](capacity=m + len(cur_pkgs))
+        st.pm_merged.clear()
         var si = 0
         var pi = 0
-        while si < len(singletons) and pi < len(cur_pkgs):
-            var s_idx = singletons[si]
-            var p_idx = cur_pkgs[pi]
-            if pool[Int(s_idx)].weight <= pool[Int(p_idx)].weight:
-                merged.append(s_idx)
+        while si < len(st.pm_singletons) and pi < len(st.pm_cur_pkgs):
+            var s_idx = st.pm_singletons[si]
+            var p_idx = st.pm_cur_pkgs[pi]
+            if st.pm_pool[Int(s_idx)].weight <= st.pm_pool[Int(p_idx)].weight:
+                st.pm_merged.append(s_idx)
                 si += 1
             else:
-                merged.append(p_idx)
+                st.pm_merged.append(p_idx)
                 pi += 1
-        while si < len(singletons):
-            merged.append(singletons[si])
+        while si < len(st.pm_singletons):
+            st.pm_merged.append(st.pm_singletons[si])
             si += 1
-        while pi < len(cur_pkgs):
-            merged.append(cur_pkgs[pi])
+        while pi < len(st.pm_cur_pkgs):
+            st.pm_merged.append(st.pm_cur_pkgs[pi])
             pi += 1
 
         if lvl == max_bits - 1:
-            last_level = merged^
             break
 
-        var next_pkgs = List[Int32](capacity=len(merged) // 2)
+        st.pm_cur_pkgs.clear()
         var k = 0
-        while k + 1 < len(merged):
-            var l_idx = merged[k]
-            var r_idx = merged[k + 1]
-            var w = pool[Int(l_idx)].weight + pool[Int(r_idx)].weight
-            var p_idx = Int32(len(pool))
-            pool.append(_PmNode(w, -1, l_idx, r_idx))
-            next_pkgs.append(p_idx)
+        while k + 1 < len(st.pm_merged):
+            var l_idx = st.pm_merged[k]
+            var r_idx = st.pm_merged[k + 1]
+            var w = (
+                st.pm_pool[Int(l_idx)].weight + st.pm_pool[Int(r_idx)].weight
+            )
+            var p_idx = Int32(len(st.pm_pool))
+            st.pm_pool.append(_PmNode(w, -1, l_idx, r_idx))
+            st.pm_cur_pkgs.append(p_idx)
             k += 2
-        cur_pkgs = next_pkgs^
 
     var take = 2 * m - 2
-    var stack = List[Int32](capacity=take * 2)
+    st.pm_stack.clear()
     for i in range(take):
-        stack.append(last_level[i])
+        st.pm_stack.append(st.pm_merged[i])
 
-    while len(stack) > 0:
-        var nid = Int(stack.pop())
-        var node = pool[nid]
+    while len(st.pm_stack) > 0:
+        var nid = Int(st.pm_stack.pop())
+        var node = st.pm_pool[nid]
         if node.sym >= 0:
             out_lens[Int(node.sym)] += 1
         else:
-            stack.append(node.left)
-            stack.append(node.right)
+            st.pm_stack.append(node.left)
+            st.pm_stack.append(node.right)
 
 
 def _assign_canonical_codes[
@@ -1058,12 +1104,126 @@ def _emit_stored_block(mut bw: _BitWriter, src: Span[UInt8, _], is_final: Bool):
             break
 
 
+struct _DeflateEncoderState(Deinitable, Movable):
+    """Reusable LZ77 hash-chain + Huffman scratch buffers (~352 KiB) pooled across responses.
+    """
+
+    var head: List[Int32]
+    var prev: List[Int32]
+    var tokens: List[_LzToken]
+    var rle_syms: List[UInt8]
+    var rle_extra: List[UInt8]
+    var rle_ebits: List[UInt8]
+    var pm_active: List[Int]
+    var pm_pool: List[_PmNode]
+    var pm_cur_pkgs: List[Int32]
+    var pm_singletons: List[Int32]
+    var pm_merged: List[Int32]
+    var pm_stack: List[Int32]
+
+    def __init__(out self):
+        self.head = List[Int32]()
+        self.head.resize(_LZ_HASH_SIZE, Int32(-1))
+        self.prev = List[Int32]()
+        self.prev.resize(_LZ_WINDOW, Int32(-1))
+        self.tokens = List[_LzToken](capacity=_BLOCK_MAX_TOKENS)
+        self.rle_syms = List[UInt8](capacity=320)
+        self.rle_extra = List[UInt8](capacity=320)
+        self.rle_ebits = List[UInt8](capacity=320)
+        self.pm_active = List[Int](capacity=288)
+        self.pm_pool = List[_PmNode](capacity=288 * 16)
+        self.pm_cur_pkgs = List[Int32](capacity=288)
+        self.pm_singletons = List[Int32](capacity=288)
+        self.pm_merged = List[Int32](capacity=576)
+        self.pm_stack = List[Int32](capacity=576)
+
+    @inline(.always)
+    def reset_lz(mut self):
+        var hptr = self.head.unsafe_ptr()
+        for i in range(_LZ_HASH_SIZE):
+            hptr.unsafe_offset(i)[] = Int32(-1)
+        self.tokens.clear()
+
+
+struct _DeflateEncoderPool(Deinitable, Movable, Send):
+    """Lock-free, TSan-clean pool of up to 4 reusable `_DeflateEncoderState` instances.
+    """
+
+    comptime _SLOTS: Int = 4
+
+    var _slots: Array[UInt64, 4]
+
+    def __init__(out self):
+        self._slots = Array[UInt64, 4](fill=UInt64(0))
+
+    def acquire(
+        mut self,
+    ) -> MutPointer[_DeflateEncoderState, MutUntrackedOrigin]:
+        for i in range(Self._SLOTS):
+            var sptr = MutPointer(to=self._slots[i]).unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+            var cur = Atomic.load[ordering=Ordering.relaxed](sptr)
+            if cur != UInt64(0):
+                if Atomic.compare_exchange[
+                    success_ordering=Ordering.acquire,
+                    failure_ordering=Ordering.relaxed,
+                ](sptr, cur, UInt64(0)):
+                    return MutPointer[_DeflateEncoderState, MutUntrackedOrigin](
+                        unsafe_from_address=Int(cur)
+                    )
+        var a = alloc(Layout[_DeflateEncoderState].single())
+        var ptr = a^.unsafe_leak()
+        ptr.unsafe_write(_DeflateEncoderState())
+        return ptr
+
+    def release(
+        mut self, ptr: MutPointer[_DeflateEncoderState, MutUntrackedOrigin]
+    ):
+        var addr = UInt64(Int(ptr))
+        for i in range(Self._SLOTS):
+            var sptr = MutPointer(to=self._slots[i]).unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+            var expected = UInt64(0)
+            if Atomic.compare_exchange[
+                success_ordering=Ordering.release,
+                failure_ordering=Ordering.relaxed,
+            ](sptr, expected, addr):
+                return
+        ptr.unsafe_deinit_pointee()
+        dealloc(
+            Allocation[_DeflateEncoderState](
+                unsafe_owned_ptr=ptr,
+                layout=Layout[_DeflateEncoderState].single(),
+            )
+        )
+
+    def __deinit__(deinit self):
+        for i in range(Self._SLOTS):
+            var sptr = MutPointer(to=self._slots[i]).unsafe_origin_cast[
+                MutUntrackedOrigin
+            ]()
+            var cur = Atomic.load[ordering=Ordering.acquire](sptr)
+            if cur != UInt64(0):
+                var ptr = MutPointer[_DeflateEncoderState, MutUntrackedOrigin](
+                    unsafe_from_address=Int(cur)
+                )
+                ptr.unsafe_deinit_pointee()
+                dealloc(
+                    Allocation[_DeflateEncoderState](
+                        unsafe_owned_ptr=ptr,
+                        layout=Layout[_DeflateEncoderState].single(),
+                    )
+                )
+
+
 def _emit_block(
     mut bw: _BitWriter,
     src: Span[UInt8, _],
     block_start: Int,
     block_end: Int,
-    tokens: List[_LzToken],
+    mut st: _DeflateEncoderState,
     lit_freqs: Span[UInt32, _],
     dist_freqs: Span[UInt32, _],
     is_final: Bool,
@@ -1103,8 +1263,8 @@ def _emit_block(
     # 2. Dynamic Huffman lengths + codes
     var lit_lens = Array[UInt8, 286](fill=UInt8(0))
     var dist_lens = Array[UInt8, 30](fill=UInt8(0))
-    _build_limited_huffman_lengths(lit_freqs, 286, 15, lit_lens)
-    _build_limited_huffman_lengths(dist_freqs, 30, 15, dist_lens)
+    _build_limited_huffman_lengths(lit_freqs, 286, 15, lit_lens, st)
+    _build_limited_huffman_lengths(dist_freqs, 30, 15, dist_lens, st)
 
     var hlit = 286
     while hlit > 257 and lit_lens[hlit - 1] == 0:
@@ -1121,9 +1281,9 @@ def _emit_block(
         combined[hlit + i] = dist_lens[i]
 
     var total_l = hlit + hdist
-    var rle_syms = List[UInt8](capacity=total_l)
-    var rle_extra = List[UInt8](capacity=total_l)
-    var rle_ebits = List[UInt8](capacity=total_l)
+    st.rle_syms.clear()
+    st.rle_extra.clear()
+    st.rle_ebits.clear()
     var cl_freqs = Array[UInt32, 19](fill=UInt32(0))
 
     var ci = 0
@@ -1135,51 +1295,51 @@ def _emit_block(
         if v == 0:
             while run >= 11:
                 var take = run if run <= 138 else 138
-                rle_syms.append(18)
-                rle_extra.append(UInt8(take - 11))
-                rle_ebits.append(7)
+                st.rle_syms.append(18)
+                st.rle_extra.append(UInt8(take - 11))
+                st.rle_ebits.append(7)
                 cl_freqs[18] += 1
                 ci += take
                 run -= take
             if run >= 3:
-                rle_syms.append(17)
-                rle_extra.append(UInt8(run - 3))
-                rle_ebits.append(3)
+                st.rle_syms.append(17)
+                st.rle_extra.append(UInt8(run - 3))
+                st.rle_ebits.append(3)
                 cl_freqs[17] += 1
                 ci += run
                 run = 0
             while run > 0:
-                rle_syms.append(0)
-                rle_extra.append(0)
-                rle_ebits.append(0)
+                st.rle_syms.append(0)
+                st.rle_extra.append(0)
+                st.rle_ebits.append(0)
                 cl_freqs[0] += 1
                 ci += 1
                 run -= 1
         else:
-            rle_syms.append(v)
-            rle_extra.append(0)
-            rle_ebits.append(0)
+            st.rle_syms.append(v)
+            st.rle_extra.append(0)
+            st.rle_ebits.append(0)
             cl_freqs[Int(v)] += 1
             ci += 1
             run -= 1
             while run >= 3:
                 var take = run if run <= 6 else 6
-                rle_syms.append(16)
-                rle_extra.append(UInt8(take - 3))
-                rle_ebits.append(2)
+                st.rle_syms.append(16)
+                st.rle_extra.append(UInt8(take - 3))
+                st.rle_ebits.append(2)
                 cl_freqs[16] += 1
                 ci += take
                 run -= take
             while run > 0:
-                rle_syms.append(v)
-                rle_extra.append(0)
-                rle_ebits.append(0)
+                st.rle_syms.append(v)
+                st.rle_extra.append(0)
+                st.rle_ebits.append(0)
                 cl_freqs[Int(v)] += 1
                 ci += 1
                 run -= 1
 
     var cl_lens = Array[UInt8, 19](fill=UInt8(0))
-    _build_limited_huffman_lengths(Span(cl_freqs), 19, 7, cl_lens)
+    _build_limited_huffman_lengths(Span(cl_freqs), 19, 7, cl_lens, st)
     var hclen = 19
     while hclen > 4 and cl_lens[cl_ord[hclen - 1]] == 0:
         hclen -= 1
@@ -1187,8 +1347,8 @@ def _emit_block(
     var dyn_bits = 3 + 5 + 5 + 4 + hclen * 3
     for i in range(19):
         dyn_bits += Int(cl_freqs[i]) * Int(cl_lens[i])
-    for i in range(len(rle_syms)):
-        dyn_bits += Int(rle_ebits[i])
+    for i in range(len(st.rle_syms)):
+        dyn_bits += Int(st.rle_ebits[i])
     for s in range(hlit):
         var f = Int(lit_freqs[s])
         if f > 0:
@@ -1222,19 +1382,19 @@ def _emit_block(
 
         var cl_codes = Array[UInt32, 19](fill=UInt32(0))
         _assign_canonical_codes(Span(cl_lens), 19, cl_codes)
-        for i in range(len(rle_syms)):
-            var cs = Int(rle_syms[i])
+        for i in range(len(st.rle_syms)):
+            var cs = Int(st.rle_syms[i])
             bw.write_bits(cl_codes[cs], Int(cl_lens[cs]))
-            if rle_ebits[i] > 0:
-                bw.write_bits(UInt32(rle_extra[i]), Int(rle_ebits[i]))
+            if st.rle_ebits[i] > 0:
+                bw.write_bits(UInt32(st.rle_extra[i]), Int(st.rle_ebits[i]))
 
         var lit_codes = Array[UInt32, 286](fill=UInt32(0))
         var dist_codes = Array[UInt32, 30](fill=UInt32(0))
         _assign_canonical_codes(Span(lit_lens), hlit, lit_codes)
         _assign_canonical_codes(Span(dist_lens), hdist, dist_codes)
 
-        for i in range(len(tokens)):
-            var tok = tokens[i]
+        for i in range(len(st.tokens)):
+            var tok = st.tokens[i]
             if tok.dist == 0:
                 var sym = Int(tok.lit_or_len)
                 bw.write_bits(lit_codes[sym], Int(lit_lens[sym]))
@@ -1256,23 +1416,14 @@ def _emit_block(
                     )
         bw.write_bits(lit_codes[256], Int(lit_lens[256]))
     else:
-        # Fixed Huffman
+        # Fixed Huffman (precomputed comptime tables)
         bw.write_bits(UInt32(1 if is_final else 0), 1)
         bw.write_bits(UInt32(1), 2)
-        var fix_lens = Array[UInt8, 288](fill=UInt8(0))
-        for i in range(0, 144):
-            fix_lens[i] = 8
-        for i in range(144, 256):
-            fix_lens[i] = 9
-        for i in range(256, 280):
-            fix_lens[i] = 7
-        for i in range(280, 288):
-            fix_lens[i] = 8
-        var fix_codes = Array[UInt32, 288](fill=UInt32(0))
-        _assign_canonical_codes(Span(fix_lens), 288, fix_codes)
+        ref fix_lens = global_constant[_FIXED_ENC_LENS]()
+        ref fix_codes = global_constant[_FIXED_ENC_CODES]()
 
-        for i in range(len(tokens)):
-            var tok = tokens[i]
+        for i in range(len(st.tokens)):
+            var tok = st.tokens[i]
             if tok.dist == 0:
                 var sym = Int(tok.lit_or_len)
                 bw.write_bits(fix_codes[sym], Int(fix_lens[sym]))
@@ -1300,22 +1451,15 @@ struct DeflateEncoder:
     """
 
     @staticmethod
-    def encode_into(src: Span[UInt8, _], mut bw: _BitWriter):
+    def encode_into_with_state(
+        src: Span[UInt8, _], mut bw: _BitWriter, mut st: _DeflateEncoderState
+    ):
         var n = len(src)
-        if n == 0:
+        if n == 0 or n <= 16:
             _emit_stored_block(bw, src, is_final=True)
             return
 
-        if n <= 16:
-            _emit_stored_block(bw, src, is_final=True)
-            return
-
-        var head = List[Int32]()
-        head.resize(_LZ_HASH_SIZE, Int32(-1))
-        var prev = List[Int32]()
-        prev.resize(_LZ_WINDOW, Int32(-1))
-
-        var tokens = List[_LzToken](capacity=_BLOCK_MAX_TOKENS)
+        st.reset_lz()
         var lit_freqs = Array[UInt32, 286](fill=UInt32(0))
         var dist_freqs = Array[UInt32, 30](fill=UInt32(0))
 
@@ -1327,9 +1471,9 @@ struct DeflateEncoder:
             var best_dist = 0
             if pos + _LZ_MIN_MATCH <= n:
                 var h = _hash3(src, pos)
-                var cur = Int(head[h])
-                prev[pos & _LZ_WINDOW_MASK] = Int32(cur)
-                head[h] = Int32(pos)
+                var cur = Int(st.head[h])
+                st.prev[pos & _LZ_WINDOW_MASK] = Int32(cur)
+                st.head[h] = Int32(pos)
 
                 var max_len = n - pos
                 if max_len > _LZ_MAX_MATCH:
@@ -1359,13 +1503,13 @@ struct DeflateEncoder:
                                 best_dist = dist
                                 if best_len == max_len:
                                     break
-                    cur = Int(prev[cur & _LZ_WINDOW_MASK])
+                    cur = Int(st.prev[cur & _LZ_WINDOW_MASK])
                     chain += 1
 
             if best_len >= _LZ_MIN_MATCH:
                 var lsym = _length_to_code(best_len)
                 var dsym = _dist_to_code(best_dist)
-                tokens.append(
+                st.tokens.append(
                     _LzToken(UInt16(lsym), UInt16(best_dist), UInt16(best_len))
                 )
                 lit_freqs[lsym] += 1
@@ -1376,28 +1520,28 @@ struct DeflateEncoder:
                 while pos < end_match:
                     if pos + _LZ_MIN_MATCH <= n:
                         var h2 = _hash3(src, pos)
-                        prev[pos & _LZ_WINDOW_MASK] = head[h2]
-                        head[h2] = Int32(pos)
+                        st.prev[pos & _LZ_WINDOW_MASK] = st.head[h2]
+                        st.head[h2] = Int32(pos)
                     pos += 1
             else:
                 var b = src[pos]
-                tokens.append(_LzToken(UInt16(b), 0, 0))
+                st.tokens.append(_LzToken(UInt16(b), 0, 0))
                 lit_freqs[Int(b)] += 1
                 pos += 1
 
-            if len(tokens) >= _BLOCK_MAX_TOKENS and pos < n:
+            if len(st.tokens) >= _BLOCK_MAX_TOKENS and pos < n:
                 lit_freqs[256] = 1
                 _emit_block(
                     bw,
                     src,
                     block_start,
                     pos,
-                    tokens,
+                    st,
                     Span(lit_freqs),
                     Span(dist_freqs),
                     is_final=False,
                 )
-                tokens.clear()
+                st.tokens.clear()
                 for i in range(286):
                     lit_freqs[i] = 0
                 for i in range(30):
@@ -1410,11 +1554,16 @@ struct DeflateEncoder:
             src,
             block_start,
             n,
-            tokens,
+            st,
             Span(lit_freqs),
             Span(dist_freqs),
             is_final=True,
         )
+
+    @staticmethod
+    def encode_into(src: Span[UInt8, _], mut bw: _BitWriter):
+        var st = _DeflateEncoderState()
+        Self.encode_into_with_state(src, bw, st)
 
     @staticmethod
     def encode(src: Span[UInt8, _]) -> Bytes:
@@ -1436,7 +1585,9 @@ struct GzipEncoder:
     """Pure-Mojo RFC 1952 gzip encoder."""
 
     @staticmethod
-    def encode(src: Span[UInt8, _]) -> Bytes:
+    def encode_with_state(
+        src: Span[UInt8, _], mut st: _DeflateEncoderState
+    ) -> Bytes:
         var est = len(src) // 2 + 64
         if est < 64:
             est = 64
@@ -1450,13 +1601,18 @@ struct GzipEncoder:
         bw.out.push(0x00)
         bw.out.push(0xFF)
 
-        DeflateEncoder.encode_into(src, bw)
+        DeflateEncoder.encode_into_with_state(src, bw, st)
         bw.align_byte()
 
         var sum = crc32(src)
         bw.write_u32_le(sum)
         bw.write_u32_le(UInt32(len(src) & 0xFFFFFFFF))
         return bw^.finish()
+
+    @staticmethod
+    def encode(src: Span[UInt8, _]) -> Bytes:
+        var st = _DeflateEncoderState()
+        return Self.encode_with_state(src, st)
 
 
 struct GzipDecoder:
@@ -1550,7 +1706,9 @@ struct ZlibEncoder:
     """
 
     @staticmethod
-    def encode(src: Span[UInt8, _]) -> Bytes:
+    def encode_with_state(
+        src: Span[UInt8, _], mut st: _DeflateEncoderState
+    ) -> Bytes:
         var est = len(src) // 2 + 48
         if est < 48:
             est = 48
@@ -1559,11 +1717,16 @@ struct ZlibEncoder:
         bw.out.push(0x78)
         bw.out.push(0x9C)
 
-        DeflateEncoder.encode_into(src, bw)
+        DeflateEncoder.encode_into_with_state(src, bw, st)
         bw.align_byte()
 
         bw.write_u32_be(adler32(src))
         return bw^.finish()
+
+    @staticmethod
+    def encode(src: Span[UInt8, _]) -> Bytes:
+        var st = _DeflateEncoderState()
+        return Self.encode_with_state(src, st)
 
 
 struct ZlibDecoder:
@@ -1928,6 +2091,7 @@ struct CompressionService[S: Service](
     var _enable_gzip: Bool
     var _enable_deflate: Bool
     var _min_compress_bytes: Int
+    var _enc_pool: ArcPointer[_DeflateEncoderPool]
 
     def __init__(
         out self,
@@ -1940,6 +2104,7 @@ struct CompressionService[S: Service](
         self._enable_gzip = enable_gzip
         self._enable_deflate = enable_deflate
         self._min_compress_bytes = min_compress_bytes
+        self._enc_pool = ArcPointer(_DeflateEncoderPool())
 
     def __init__(out self, *, copy: Self) where conforms_to(Self.S, Copyable):
         self._inner = rebind_var[Self.S](
@@ -1950,17 +2115,28 @@ struct CompressionService[S: Service](
         self._enable_gzip = copy._enable_gzip
         self._enable_deflate = copy._enable_deflate
         self._min_compress_bytes = copy._min_compress_bytes
+        self._enc_pool = copy._enc_pool
 
-    def _maybe_compress(self, mut resp: Response, chosen: UInt8):
-        if chosen == _ENC_NONE:
+    def _maybe_compress(mut self, mut resp: Response, chosen: UInt8):
+        if not self._enable_gzip and not self._enable_deflate:
             return
         if resp.status.must_omit_body():
             return
         if resp.headers.contains(HeaderId.CONTENT_ENCODING):
             return
-        if resp.body.is_stream() or resp.body.is_empty():
+        if resp.body.is_stream():
             return
         if not _is_compressible_content_type(resp.headers):
+            return
+        if resp.body.is_empty():
+            # Preserve RFC 9110 §12.5.5 Vary parity on HEAD responses whose
+            # Content-Length indicates a compressible representation.
+            if case .some(cl_sp) = resp.headers.get_span(
+                HeaderId.CONTENT_LENGTH
+            ):
+                if case .some(cl) = parse_decimal_int(cl_sp):
+                    if cl >= self._min_compress_bytes:
+                        _append_vary_accept_encoding(resp.headers)
             return
         var raw_opt = resp.body.as_bytes()
         if not raw_opt:
@@ -1969,23 +2145,30 @@ struct CompressionService[S: Service](
         if len(raw) < self._min_compress_bytes:
             return
 
+        # RFC 9110 §12.5.5: ALWAYS emit Vary: Accept-Encoding on compressible
+        # responses even when serving uncompressed (chosen == _ENC_NONE).
+        _append_vary_accept_encoding(resp.headers)
+        if chosen == _ENC_NONE:
+            return
+
+        var st_ptr = self._enc_pool[].acquire()
         var compressed: Bytes
         if chosen == _ENC_GZIP:
-            compressed = GzipEncoder.encode(raw.as_span())
+            compressed = GzipEncoder.encode_with_state(raw.as_span(), st_ptr[])
             resp.headers.append_validated(
                 HeaderId.CONTENT_ENCODING,
                 Bytes(),
                 Bytes.from_static("gzip"),
             )
         else:
-            compressed = ZlibEncoder.encode(raw.as_span())
+            compressed = ZlibEncoder.encode_with_state(raw.as_span(), st_ptr[])
             resp.headers.append_validated(
                 HeaderId.CONTENT_ENCODING,
                 Bytes(),
                 Bytes.from_static("deflate"),
             )
+        self._enc_pool[].release(st_ptr)
 
-        _append_vary_accept_encoding(resp.headers)
         _ = resp.headers.remove(HeaderId.CONTENT_LENGTH)
         resp.headers.append_validated(
             HeaderId.CONTENT_LENGTH,
@@ -2139,16 +2322,25 @@ struct DecompressionService[S: Service](
 
     def _decompress_request[
         I: Io
-    ](self, mut io: I, mut req: Request) raises Rejection:
+    ](self, mut io: I, mut req: Request, body_limit: Int = -1) raises Rejection:
         var layers = _parse_content_encodings(
             req.headers, self._limits.max_encoding_layers
         )
         if len(layers) == 0:
             return
 
+        # Enforce outer BodyLimitLayer cap BEFORE decompression to prevent
+        # RAM amplification past the route/request body limit.
+        var eff_limits = self._limits
+        if body_limit >= 0:
+            if body_limit < eff_limits.max_compressed_bytes:
+                eff_limits.max_compressed_bytes = body_limit
+            if body_limit < eff_limits.max_decompressed_bytes:
+                eff_limits.max_decompressed_bytes = body_limit
+
         if case .some(cl_sp) = req.headers.get_span(HeaderId.CONTENT_LENGTH):
             if case .some(cl) = parse_decimal_int(cl_sp):
-                if cl > self._limits.max_compressed_bytes:
+                if cl > eff_limits.max_compressed_bytes:
                     req.take_body().abort()
                     raise _reject_bomb()
             else:
@@ -2156,7 +2348,7 @@ struct DecompressionService[S: Service](
                 raise Rejection.bad_request("invalid content-length")
 
         if case .some(klen) = req.body.known_len():
-            if klen > self._limits.max_compressed_bytes:
+            if klen > eff_limits.max_compressed_bytes:
                 req.take_body().abort()
                 raise _reject_bomb()
 
@@ -2164,7 +2356,7 @@ struct DecompressionService[S: Service](
         var compressed: Bytes
         try:
             compressed = raw_body^.collect(
-                io, max_bytes=self._limits.max_compressed_bytes
+                io, max_bytes=eff_limits.max_compressed_bytes
             )
         except err:
             var rej = Rejection.from_http_error(err)
@@ -2179,11 +2371,11 @@ struct DecompressionService[S: Service](
             var enc = layers[idx]
             if enc == _ENC_GZIP:
                 cur = GzipDecoder.decode(
-                    cur.as_span(), self._limits, compressed_basis=wire_len
+                    cur.as_span(), eff_limits, compressed_basis=wire_len
                 )
             elif enc == _ENC_DEFLATE:
                 cur = ZlibDecoder.decode(
-                    cur.as_span(), self._limits, compressed_basis=wire_len
+                    cur.as_span(), eff_limits, compressed_basis=wire_len
                 )
             idx -= 1
 
@@ -2202,7 +2394,7 @@ struct DecompressionService[S: Service](
         mut self, mut io: I, var req: Request, tok: StopToken
     ) raises HttpError -> Response:
         try:
-            self._decompress_request(io, req)
+            self._decompress_request(io, req, -1)
         except rej:
             req.take_body().abort()
             return rej^.into_response()
@@ -2218,7 +2410,7 @@ struct DecompressionService[S: Service](
         body_limit: Int,
     ) raises HttpError -> Response:
         try:
-            self._decompress_request(io, req)
+            self._decompress_request(io, req, body_limit)
         except rej:
             req.take_body().abort()
             return rej^.into_response()

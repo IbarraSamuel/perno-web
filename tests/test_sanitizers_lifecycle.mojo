@@ -31,7 +31,7 @@ from perno import (
     sim_run,
 )
 from perno.bytes import Bytes, BytesMut
-from perno.core.traits import Send
+from perno.core.traits import Send, Sync
 from perno.fiber.executor import CoreShard, FiberExecutor
 from perno.io.fs import File, OpenOptions
 from perno.io.traits import EagerIo, Io
@@ -113,6 +113,14 @@ struct _DropTracker(Defaultable, not Movable):
         self.dropped = Atomic[Int](0)
 
 
+@fieldwise_init
+struct _DropTrackerSeed(Copyable, Deinitable, Movable, Send, Sync):
+    """`Send & Sync` handle to an atomic `_DropTracker` for multi-shard state factories.
+    """
+
+    var ptr: MutPointer[_DropTracker, MutUntrackedOrigin]
+
+
 struct _LocalShardState(Deinitable, Movable):
     """Per-shard `!Send` state holding non-atomic allocations & drop tracking.
     """
@@ -169,15 +177,17 @@ def test_local_rc_scratch_pool_and_make_service_zero_leaks() raises:
     # 2. AppMakeService multi-shard creation & teardown
     var app = App()
 
-    def _mk(sid: Int) {var dt_ptr} -> _LocalShardState:
-        return _LocalShardState(sid, dt_ptr)
+    def _mk(seed: _DropTrackerSeed, sid: Int) -> _LocalShardState:
+        return _LocalShardState(sid, seed.ptr)
 
     def _ping(var sh: ShardState[_LocalShardState]) -> String:
         sh.get_mut().hits += 1
         sh.get_mut().history.append(sh.get().hits)
         return String("s=", sh.get().shard_id, ",h=", sh.get().hits)
 
-    app.with_shard_state[_LocalShardState](_mk)
+    app.with_shard_state_with[_LocalShardState, _DropTrackerSeed](
+        _DropTrackerSeed(dt_ptr), _mk
+    )
     app.get("/ping", _ping)
 
     var mk = app^.into_make_service()
@@ -650,10 +660,12 @@ def _run_multishard_web_lifecycle[
     var app = App()
     app.with_state(_LifecycleAppState("perno-web-lc"))
 
-    def _mk_shard(sid: Int) {var dt_ptr} -> _LocalShardState:
-        return _LocalShardState(sid, dt_ptr)
+    def _mk_shard(seed: _DropTrackerSeed, sid: Int) -> _LocalShardState:
+        return _LocalShardState(sid, seed.ptr)
 
-    app.with_shard_state[_LocalShardState](_mk_shard)
+    app.with_shard_state_with[_LocalShardState, _DropTrackerSeed](
+        _DropTrackerSeed(dt_ptr), _mk_shard
+    )
     app.post("/items/{id}", _json_shard_route)
     app.get("/ws", _ws_split_route)
     app.get_ctx("/events", _sse_lifecycle_route)

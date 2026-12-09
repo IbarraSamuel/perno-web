@@ -507,5 +507,113 @@ def test_sim_proactor_streaming_and_aborted_stream_strict_fds() raises:
     assert_true(res.zero_leaks)
 
 
+def test_static_if_range_rfc9110_validation() raises:
+    def _entry(mut io: FiberIo[SimProactor]) raises -> Bool:
+        create_dir(io, "/ir")
+        var f = File.create(io, "/ir/data.txt")
+        with f^.closing(io) as fh:
+            _ = fh.write_all_at(io, Int64(0), "0123456789abcdef".as_bytes())
+
+        var router = Router()
+        ServeDir("/ir").mount(router, "/files")
+        var svc = router^.into_service()
+        var tok = StopToken()
+
+        # Baseline GET to fetch ETag and Last-Modified
+        var base = svc.call(io, Request.get("/files/data.txt"), tok)
+        assert_equal(base.status, StatusCode.OK)
+        var etag = base.header(HeaderId.ETAG).value().copy()
+        var last_mod = base.header(HeaderId.LAST_MODIFIED).value().copy()
+        assert_equal(
+            base.take_body().collect(io), Bytes.from_static("0123456789abcdef")
+        )
+
+        # 1. Strong ETag match -> 206 Partial Content
+        var r_etag_ok = svc.call(
+            io,
+            Request.builder()
+            .uri("/files/data.txt")
+            .header(HeaderId.RANGE, "bytes=0-3")
+            .header(HeaderId.IF_RANGE, etag.copy())
+            .build(),
+            tok,
+        )
+        assert_equal(r_etag_ok.status, StatusCode.PARTIAL_CONTENT)
+        assert_equal(
+            r_etag_ok.take_body().collect(io), Bytes.from_static("0123")
+        )
+
+        # 2. Weak ETag MUST NOT match If-Range (RFC 9110 §13.1.5) -> 200 OK full body
+        var weak_etag = String("W/", String(unsafe_from_utf8=etag.as_span()))
+        var r_weak = svc.call(
+            io,
+            Request.builder()
+            .uri("/files/data.txt")
+            .header(HeaderId.RANGE, "bytes=0-3")
+            .header(HeaderId.IF_RANGE, Bytes.copy_from(weak_etag.as_bytes()))
+            .build(),
+            tok,
+        )
+        assert_equal(r_weak.status, StatusCode.OK)
+        assert_equal(
+            r_weak.take_body().collect(io),
+            Bytes.from_static("0123456789abcdef"),
+        )
+
+        # 3. Mismatched ETag -> 200 OK full body
+        var r_etag_miss = svc.call(
+            io,
+            Request.builder()
+            .uri("/files/data.txt")
+            .header(HeaderId.RANGE, "bytes=0-3")
+            .header(HeaderId.IF_RANGE, '"mismatch"')
+            .build(),
+            tok,
+        )
+        assert_equal(r_etag_miss.status, StatusCode.OK)
+        assert_equal(
+            r_etag_miss.take_body().collect(io),
+            Bytes.from_static("0123456789abcdef"),
+        )
+
+        # 4. Exact Last-Modified HTTP-date match -> 206 Partial Content
+        var r_date_ok = svc.call(
+            io,
+            Request.builder()
+            .uri("/files/data.txt")
+            .header(HeaderId.RANGE, "bytes=4-7")
+            .header(HeaderId.IF_RANGE, last_mod.copy())
+            .build(),
+            tok,
+        )
+        assert_equal(r_date_ok.status, StatusCode.PARTIAL_CONTENT)
+        assert_equal(
+            r_date_ok.take_body().collect(io), Bytes.from_static("4567")
+        )
+
+        # 5. Stale HTTP-date -> 200 OK full body
+        var r_date_stale = svc.call(
+            io,
+            Request.builder()
+            .uri("/files/data.txt")
+            .header(HeaderId.RANGE, "bytes=4-7")
+            .header(HeaderId.IF_RANGE, "Sun, 06 Nov 1994 08:49:37 GMT")
+            .build(),
+            tok,
+        )
+        assert_equal(r_date_stale.status, StatusCode.OK)
+        assert_equal(
+            r_date_stale.take_body().collect(io),
+            Bytes.from_static("0123456789abcdef"),
+        )
+
+        return True
+
+    var res = sim_run(_entry, seed=4321, strict_fds=True)
+    assert_true(res.value)
+    assert_equal(res.open_fds, 0)
+    assert_true(res.zero_leaks)
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

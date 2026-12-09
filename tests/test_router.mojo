@@ -6,28 +6,34 @@ from std.testing import TestSuite, assert_equal, assert_false, assert_true
 
 from perno.bytes import Bytes
 from perno.core.stop import StopToken
-from perno.core.traits import Send
+from perno.core.traits import Send, Sync
 from perno.io.traits import EagerIo
 from perno.service import Service
 from perno_http import (
     Body,
     HeaderId,
+    HeaderMap,
     Method,
     Request,
     Response,
     StatusCode,
     Uri,
 )
-from perno_web.error import Rejection, WebError, WebErrorCode
+from perno_web.error import IntoResponse, Rejection, WebError, WebErrorCode
 from perno_web.extract import (
     Headers,
     Path,
     PathParams,
     Query,
+    ShardState,
     ShardStreamTracker,
+    State,
+    StateRef,
     Text,
+    WebLimitsConfig,
 )
 from perno_web.json import Json
+from perno_web.middleware import BodyLimitLayer, SecurityHeadersLayer
 from perno_web.response import Html, with_status
 from perno_web.router import (
     App,
@@ -39,6 +45,7 @@ from perno_web.router import (
     WebContext,
     WebIo,
 )
+from perno_web.testing import TestClient
 
 
 @fieldwise_init
@@ -511,6 +518,322 @@ def test_raises_handler_rejection_and_weberror_mapping() raises:
     var b3 = String(from_utf8_lossy=r3.take_body().collect(io).as_span())
     assert_true("internal" in b3)
     assert_false("panic message" in b3)
+
+
+struct _CustomDomainError(Deinitable, IntoResponse, Movable):
+    var msg: StaticString
+
+    def __init__(out self, msg: StaticString):
+        self.msg = msg
+
+    def into_response(deinit self) -> Response:
+        var hdrs = HeaderMap()
+        try:
+            hdrs.append("x-domain-error", "1")
+        except:
+            pass
+        return Response(
+            status=StatusCode.CONFLICT,
+            headers=hdrs^,
+            body=Body.from_static(self.msg),
+        )
+
+
+@fieldwise_init
+struct _StateA(Copyable, Deinitable, Movable, Send, Sync):
+    var a: Int
+
+
+@fieldwise_init
+struct _StateB(Copyable, Deinitable, Movable, Send):
+    var label: StaticString
+
+
+struct _ShardLocalA(Deinitable, Movable):
+    var hits: Int
+
+    def __init__(out self, shard_id: Int):
+        self.hits = shard_id * 10
+
+
+struct _ShardLocalB(Deinitable, Movable):
+    var base: Int
+
+    def __init__(out self, base: Int):
+        self.base = base
+
+
+@fieldwise_init
+struct _TestJsonItem(Deinitable, Movable):
+    var name: String
+    var qty: Int
+
+
+def test_head_to_get_preserves_content_length_and_service_size() raises:
+    assert_true(size_of[RouterService]() <= 256)
+
+    def _hello() -> StaticString:
+        return "hello"
+
+    def _empty() -> StatusCode:
+        return StatusCode.OK
+
+    def _no_content() -> StatusCode:
+        return StatusCode.NO_CONTENT
+
+    var app = App()
+    app.get("/hello", _hello)
+    app.get("/empty", _empty)
+    app.get("/no-content", _no_content)
+    var cli = TestClient.from_app(app^)
+
+    var g = cli.get("/hello")
+    g.assert_status(StatusCode.OK)
+    assert_equal(g.text(), "hello")
+
+    var h = cli.head("/hello")
+    h.assert_status(StatusCode.OK)
+    assert_equal(len(h.bytes()), 0)
+    assert_equal(h.header_str(HeaderId.CONTENT_LENGTH).value(), "5")
+
+    var he = cli.head("/empty")
+    he.assert_status(StatusCode.OK)
+    assert_equal(len(he.bytes()), 0)
+    assert_equal(he.header_str(HeaderId.CONTENT_LENGTH).value(), "0")
+
+    # RFC 9110 §8.6: 204 No Content MUST NOT synthesize Content-Length
+    var hnc = cli.head("/no-content")
+    hnc.assert_status(StatusCode.NO_CONTENT)
+    assert_equal(len(hnc.bytes()), 0)
+    assert_false(Bool(hnc.header(HeaderId.CONTENT_LENGTH)))
+
+
+def test_typed_handler_errors_preserve_metadata_and_custom_into_response() raises:
+    def _typed_rej() raises Rejection -> StaticString:
+        raise Rejection.method_not_allowed(String("GET, POST"))
+
+    def _typed_range() raises Rejection -> StaticString:
+        raise Rejection.range_not_satisfiable(Int64(512))
+
+    def _typed_we() raises WebError -> StaticString:
+        raise WebError(
+            code=WebErrorCode.FORBIDDEN,
+            status=StatusCode.FORBIDDEN,
+            message="custom forbidden",
+        )
+
+    def _typed_custom() raises _CustomDomainError -> StaticString:
+        raise _CustomDomainError("already exists")
+
+    var app = App()
+    app.get("/rej-allow", _typed_rej)
+    app.get("/rej-range", _typed_range)
+    app.get("/we", _typed_we)
+    app.get("/custom", _typed_custom)
+    var cli = TestClient.from_app(app^)
+
+    var r1 = cli.get("/rej-allow")
+    r1.assert_status(StatusCode.METHOD_NOT_ALLOWED)
+    assert_equal(r1.header_str(HeaderId.ALLOW).value(), "GET, POST")
+
+    var r2 = cli.get("/rej-range")
+    r2.assert_status(StatusCode.RANGE_NOT_SATISFIABLE)
+    assert_equal(r2.header_str(HeaderId.CONTENT_RANGE).value(), "bytes */512")
+
+    var r3 = cli.get("/we")
+    r3.assert_status(StatusCode.FORBIDDEN)
+    assert_true("custom forbidden" in r3.text())
+
+    var r4 = cli.get("/custom")
+    r4.assert_status(StatusCode.CONFLICT)
+    assert_equal(r4.text(), "already exists")
+    assert_equal(r4.header_str("x-domain-error").value(), "1")
+
+
+def test_multi_state_state_ref_and_sound_shard_state_with() raises:
+    def _h(
+        var sa: State[_StateA],
+        var sb: StateRef[_StateB],
+        var sha: ShardState[_ShardLocalA],
+        var shb: ShardState[_ShardLocalB],
+    ) -> String:
+        sha.get_mut().hits += 1
+        return String(
+            sb.get().label,
+            ":",
+            sa.value.a,
+            ":",
+            sha.get().hits,
+            ":",
+            shb.get().base,
+        )
+
+    def _mk_a(sid: Int) -> _ShardLocalA:
+        return _ShardLocalA(sid)
+
+    def _mk_b(cfg: _StateA, sid: Int) -> _ShardLocalB:
+        return _ShardLocalB(cfg.a + sid)
+
+    var app = App()
+    app.with_state(_StateA(100))
+    app.with_state(_StateB("multi"))
+    app.with_shard_state[_ShardLocalA](_mk_a)
+    app.with_shard_state_with[_ShardLocalB, _StateA](_StateA(7), _mk_b)
+    app.get("/multi", _h)
+
+    var make = app^.into_make_service()
+    var s0 = make.make_service(0)
+    var s1 = make.make_service(1)
+    var io = EagerIo()
+    var tok = StopToken()
+
+    var m0 = s0.call(io, Request.get("/multi"), tok)
+    assert_equal(
+        m0.take_body().collect(io),
+        Bytes.from_static("multi:100:1:7"),
+    )
+    var m1 = s0.call(io, Request.get("/multi"), tok)
+    assert_equal(
+        m1.take_body().collect(io),
+        Bytes.from_static("multi:100:2:7"),
+    )
+    var m2 = s1.call(io, Request.get("/multi"), tok)
+    assert_equal(
+        m2.take_body().collect(io),
+        Bytes.from_static("multi:100:11:8"),
+    )
+
+
+def test_router_scoped_layer_and_atomic_nest_merge() raises:
+    def _echo_text(var t: Text) -> String:
+        return t.text
+
+    def _open() -> StaticString:
+        return "open"
+
+    def _fb(mut ctx: WebContext[WebIo]) -> Response:
+        _ = ctx.take_body().abort()
+        return Response(
+            status=StatusCode.NOT_FOUND, body=Body.from_static("custom-404")
+        )
+
+    def _state_a_route(var sa: StateRef[_StateA]) -> String:
+        return String("sa:", sa.get().a)
+
+    def _json_lim_route(var s: Json[String]) -> String:
+        return s.value
+
+    var sub = Router()
+    sub.post("/echo", _echo_text)
+    sub.layer(SecurityHeadersLayer())
+    sub.layer(BodyLimitLayer(8))
+
+    var root = Router()
+    root.get("/open", _open)
+    root.nest("/api", sub^)
+
+    # Atomic nest rollback on duplicate route conflict
+    var bad_sub = Router()
+    bad_sub.get("/new-route", _open)
+    bad_sub.post("/echo", _echo_text)
+    var nest_failed = False
+    try:
+        root.nest("/api", bad_sub^)
+    except:
+        nest_failed = True
+    assert_true(nest_failed)
+
+    # Merge preserves fallback_handler, limits, and app_state
+    var other = Router()
+    other.get("/extra", _open)
+    other.get("/state-a", _state_a_route)
+    other.post("/jlim", _json_lim_route)
+    other.with_state(_StateA(77))
+    other.with_limits(WebLimitsConfig(json_max_bytes=12))
+    other.fallback(_fb)
+    root.merge(other^)
+
+    var cli = TestClient.from_router(root^)
+
+    # Scoped sub-router route has SecurityHeadersLayer AND 8-byte BodyLimitLayer
+    var ok_api = cli.post_text("/api/echo", "12345678")
+    ok_api.assert_status(StatusCode.OK)
+    assert_equal(ok_api.text(), "12345678")
+    assert_true(Bool(ok_api.header_str("x-content-type-options")))
+
+    var big_api = cli.post_text("/api/echo", "123456789")
+    big_api.assert_status(StatusCode.PAYLOAD_TOO_LARGE)
+
+    # Root /open does NOT have sub-router's SecurityHeadersLayer
+    var r_open = cli.get("/open")
+    r_open.assert_status(StatusCode.OK)
+    assert_false(Bool(r_open.header_str("x-content-type-options")))
+
+    # Merged app_state and limits preserved on root
+    var r_sa = cli.get("/state-a")
+    r_sa.assert_status(StatusCode.OK)
+    assert_equal(r_sa.text(), "sa:77")
+
+    var r_jok = cli.post_json_raw("/jlim", '"1234567890"')
+    r_jok.assert_status(StatusCode.OK)
+    var r_jbig = cli.post_json_raw("/jlim", '"1234567890123"')
+    r_jbig.assert_status(StatusCode.PAYLOAD_TOO_LARGE)
+
+    # Rolled-back /api/new-route was NOT partially inserted -> hits merged fallback
+    var r_rolled = cli.get("/api/new-route")
+    r_rolled.assert_status(StatusCode.NOT_FOUND)
+    assert_equal(r_rolled.text(), "custom-404")
+
+
+def test_app_method_parity_and_test_client() raises:
+    def _echo_item(var item: Json[_TestJsonItem]) -> Json[_TestJsonItem]:
+        return item^
+
+    def _del(var id: Path[Int]) -> String:
+        return String("del:", id.value)
+
+    def _opt() -> StaticString:
+        return "opts"
+
+    def _any_h() -> StaticString:
+        return "any"
+
+    var app = App()
+    app.post("/items", _echo_item)
+    app.put("/items", _echo_item)
+    app.patch("/items", _echo_item)
+    app.delete("/items/{id}", _del)
+    app.options("/items", _opt)
+    app.any("/catch", _any_h)
+    app.with_limits(WebLimitsConfig(json_max_bytes=1024, json_max_depth=16))
+
+    var cli = TestClient.from_app(app^)
+
+    var r_post = cli.post_json("/items", _TestJsonItem("bolt", 3))
+    r_post.assert_status(StatusCode.OK)
+    var parsed_post = r_post.json[_TestJsonItem]()
+    assert_equal(parsed_post.name, "bolt")
+    assert_equal(parsed_post.qty, 3)
+
+    var r_put = cli.put_json("/items", _TestJsonItem("nut", 9))
+    r_put.assert_status(StatusCode.OK)
+    assert_equal(r_put.json[_TestJsonItem]().qty, 9)
+
+    var r_patch = cli.patch_json("/items", _TestJsonItem("washer", 12))
+    r_patch.assert_status(StatusCode.OK)
+    assert_equal(r_patch.json[_TestJsonItem]().name, "washer")
+
+    var r_del = cli.delete("/items/42")
+    r_del.assert_status(StatusCode.OK)
+    assert_equal(r_del.text(), "del:42")
+
+    var r_opt = cli.options("/items")
+    r_opt.assert_status(StatusCode.OK)
+    assert_equal(r_opt.text(), "opts")
+
+    var r_any = cli.request(Method.PATCH, "/catch")
+    r_any.assert_status(StatusCode.OK)
+    assert_equal(r_any.text(), "any")
 
 
 def main() raises:

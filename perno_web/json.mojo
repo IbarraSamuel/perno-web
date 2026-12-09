@@ -1,9 +1,33 @@
-"""Pure-Mojo RFC 8259 JSON parser/writer, `reflect[T]` `JsonCodec`, and `Json[T]` (`alloc_spy == 0` scratch pool)."""
+"""Pure-Mojo RFC 8259 JSON parser/writer, `reflect[T]` `JsonCodec`, and `Json[T]` (`alloc_spy == 0` scratch pool).
 
+Features:
+- Portable 16-byte SIMD string scanning & escaping (`pack_bits` + `ctz`).
+- Fast 2-digit LUT `itoa`, pure-integer Dragonbox `Float64` formatting, and
+  exact zero-alloc Clinger + Eisel-Lemire + stack-`Decimal` `Float64` parsing.
+- Non-`Defaultable` `MaybeUninit[T]` struct/array/tuple/enum deserialization
+  with leak-free partial-initialization cleanup on error.
+- Borrowed `Span[UInt8]` struct-key and enum-variant matching (zero per-key
+  `String` allocation) and iterative O(1)-stack `skip_value`.
+- Reflection serde for structs, `Optional`, `List`, `Dict[String, V]`,
+  `Array[T, N]`, `Tuple`, fieldless `__enum`, and custom `JsonCodec`.
+- Cold-path `line:col` and field-path diagnostics in `Rejection.detail`.
+"""
+
+from std.bit import count_trailing_zeros
 from std.builtin.rebind import downcast, rebind_var
-from std.collections import Array, List, Span
+from std.builtin.tuple import __TupleLike
+from std.collections import Array, Dict, List, Span
 from std.math import isfinite
-from std.memory import MutPointer, Pointer
+from std.memory import (
+    ImmPointer,
+    MaybeUninit,
+    MutPointer,
+    Pointer,
+    forget_deinit,
+    pack_bits,
+)
+from std.reflection import reflect
+from std.sys import size_of
 
 from perno.bytes import Bytes, BytesMut
 from perno.core.traits import Send
@@ -12,6 +36,12 @@ from perno_http.body import Body
 from perno_http.headers import HeaderId, HeaderMap
 from perno_http.response import Response
 from perno_http.status import StatusCode
+from perno_web._json_num import (
+    parse_f64_span,
+    write_f64_into,
+    write_i64_into,
+    write_u64_into,
+)
 from perno_web.error import IntoResponse, Rejection, WebErrorCode
 from perno_web.extract import (
     FromRequest,
@@ -28,24 +58,7 @@ comptime JSON_DEFAULT_MAX_DEPTH: Int = 64
 
 
 # ===-----------------------------------------------------------------------===#
-# Zero-Alloc BytesMut Writer Adapter
-# ===-----------------------------------------------------------------------===#
-
-
-struct _BytesMutWriter(Writer):
-    var _buf: MutPointer[BytesMut, MutUntrackedOrigin]
-
-    @inline(.always)
-    def __init__(out self, buf: MutPointer[BytesMut, MutUntrackedOrigin]):
-        self._buf = buf
-
-    @inline(.always)
-    def write_string(mut self, string: StringSpan):
-        self._buf[].extend(string.as_bytes())
-
-
-# ===-----------------------------------------------------------------------===#
-# JsonWriter (Zero Intermediate String Allocations)
+# JsonWriter (Zero Intermediate String Allocations, SIMD Escaping, Dragonbox)
 # ===-----------------------------------------------------------------------===#
 
 
@@ -161,56 +174,20 @@ struct JsonWriter(Deinitable, Movable):
     def write_int(mut self, v: Int):
         self.write_i64(Int64(v))
 
+    @inline(.always)
     def write_i64(mut self, v: Int64):
         self._before_value()
-        if v == 0:
-            self._buf[].push(UInt8(ord("0")))
-            return
-        var tmp = Array[UInt8, 24](fill=UInt8(0))
-        var pos = 24
-        var mag: UInt64
-        var neg = v < 0
-        if neg:
-            if v == Int64.min:
-                self._buf[].extend("-9223372036854775808".as_bytes())
-                return
-            mag = UInt64(-v)
-        else:
-            mag = UInt64(v)
-        while mag > 0:
-            pos -= 1
-            tmp[pos] = UInt8(ord("0")) + UInt8(mag % UInt64(10))
-            mag //= UInt64(10)
-        if neg:
-            pos -= 1
-            tmp[pos] = UInt8(ord("-"))
-        self._buf[].extend(
-            Span(tmp).unsafe_subspan(offset=pos, length=24 - pos)
-        )
+        write_i64_into(v, self._buf[])
 
+    @inline(.always)
     def write_u64(mut self, v: UInt64):
         self._before_value()
-        if v == 0:
-            self._buf[].push(UInt8(ord("0")))
-            return
-        var tmp = Array[UInt8, 24](fill=UInt8(0))
-        var pos = 24
-        var mag = v
-        while mag > 0:
-            pos -= 1
-            tmp[pos] = UInt8(ord("0")) + UInt8(mag % UInt64(10))
-            mag //= UInt64(10)
-        self._buf[].extend(
-            Span(tmp).unsafe_subspan(offset=pos, length=24 - pos)
-        )
+        write_u64_into(v, self._buf[])
 
+    @inline(.always)
     def write_f64(mut self, v: Float64):
         self._before_value()
-        if not isfinite(v):
-            self._buf[].extend("null".as_bytes())
-            return
-        var w = _BytesMutWriter(self._buf)
-        v.write_to(w)
+        write_f64_into(v, self._buf[])
 
     @inline(.always)
     def write_static_str(mut self, s: StaticString):
@@ -227,13 +204,57 @@ struct JsonWriter(Deinitable, Movable):
         self._before_value()
         self._write_escaped_string_bytes(data)
 
-    def _write_escaped_string_bytes(mut self, data: Span[UInt8, _]):
+    def _emit_escape_byte(mut self, b: UInt8):
         comptime hex = "0123456789abcdef"
+        if b == UInt8(ord('"')):
+            self._buf[].extend('\\"'.as_bytes())
+        elif b == UInt8(ord("\\")):
+            self._buf[].extend("\\\\".as_bytes())
+        elif b == 0x08:
+            self._buf[].extend("\\b".as_bytes())
+        elif b == 0x0C:
+            self._buf[].extend("\\f".as_bytes())
+        elif b == 0x0A:
+            self._buf[].extend("\\n".as_bytes())
+        elif b == 0x0D:
+            self._buf[].extend("\\r".as_bytes())
+        elif b == 0x09:
+            self._buf[].extend("\\t".as_bytes())
+        else:
+            self._buf[].extend("\\u00".as_bytes())
+            self._buf[].push(hex.as_bytes()[Int(b >> 4)])
+            self._buf[].push(hex.as_bytes()[Int(b & 0xF)])
+
+    def _write_escaped_string_bytes(mut self, data: Span[UInt8, _]):
         var n = len(data)
         self._buf[].reserve(n + 2)
         self._buf[].push(UInt8(ord('"')))
+        var ptr = data.unsafe_ptr()
         var clean_start = 0
-        for i in range(n):
+        var i = 0
+        while i < n:
+            if i + 16 <= n:
+                var chunk = ptr.unsafe_offset(i).unsafe_load[width=16]()
+                var esc_mask = (
+                    chunk.eq(UInt8(ord('"')))
+                    | chunk.eq(UInt8(ord("\\")))
+                    | chunk.lt(UInt8(0x20))
+                )
+                var bits = pack_bits(esc_mask)
+                if bits == 0:
+                    i += 16
+                    continue
+                i += Int(count_trailing_zeros(bits))
+                if i > clean_start:
+                    self._buf[].extend(
+                        data.unsafe_subspan(
+                            offset=clean_start, length=i - clean_start
+                        )
+                    )
+                self._emit_escape_byte(data[i])
+                clean_start = i + 1
+                i += 1
+                continue
             var b = data[i]
             if b == UInt8(ord('"')) or b == UInt8(ord("\\")) or b < 0x20:
                 if i > clean_start:
@@ -242,25 +263,9 @@ struct JsonWriter(Deinitable, Movable):
                             offset=clean_start, length=i - clean_start
                         )
                     )
-                if b == UInt8(ord('"')):
-                    self._buf[].extend('\\"'.as_bytes())
-                elif b == UInt8(ord("\\")):
-                    self._buf[].extend("\\\\".as_bytes())
-                elif b == 0x08:
-                    self._buf[].extend("\\b".as_bytes())
-                elif b == 0x0C:
-                    self._buf[].extend("\\f".as_bytes())
-                elif b == 0x0A:
-                    self._buf[].extend("\\n".as_bytes())
-                elif b == 0x0D:
-                    self._buf[].extend("\\r".as_bytes())
-                elif b == 0x09:
-                    self._buf[].extend("\\t".as_bytes())
-                else:
-                    self._buf[].extend("\\u00".as_bytes())
-                    self._buf[].push(hex.as_bytes()[Int(b >> 4)])
-                    self._buf[].push(hex.as_bytes()[Int(b & 0xF)])
+                self._emit_escape_byte(b)
                 clean_start = i + 1
+            i += 1
         if n > clean_start:
             self._buf[].extend(
                 data.unsafe_subspan(offset=clean_start, length=n - clean_start)
@@ -269,7 +274,36 @@ struct JsonWriter(Deinitable, Movable):
 
 
 # ===-----------------------------------------------------------------------===#
-# JsonReader (Strict RFC 8259 Parser with Surrogate Pairs & Max Depth)
+# Diagnostic Helpers (Cold-Path Only, Zero Cost on Happy Path)
+# ===-----------------------------------------------------------------------===#
+
+
+def _prepend_field_path(var err: Rejection, seg: StringSpan) -> Rejection:
+    if err.detail.byte_length() == 0:
+        err.detail = String("field '", seg, "'")
+    elif err.detail.startswith("line "):
+        err.detail = String("field '", seg, "' at ", err.detail)
+    elif err.detail.startswith("field '"):
+        var rest = err.detail.as_bytes()
+        var after_prefix = rest.unsafe_subspan(offset=7, length=len(rest) - 7)
+        var out = String("field '")
+        out += seg
+        if len(after_prefix) > 0 and after_prefix[0] != UInt8(ord("[")):
+            out += "."
+        out += String(unsafe_from_utf8=after_prefix)
+        err.detail = out^
+    else:
+        err.detail = String("field '", seg, "': ", err.detail)
+    return err^
+
+
+def _prepend_index_path(var err: Rejection, idx: Int) -> Rejection:
+    var seg = String("[", idx, "]")
+    return _prepend_field_path(err^, seg)
+
+
+# ===-----------------------------------------------------------------------===#
+# JsonReader (Strict RFC 8259 Parser with Surrogate Pairs, SIMD & O(1) Skip)
 # ===-----------------------------------------------------------------------===#
 
 
@@ -323,6 +357,60 @@ struct JsonReader[origin: ImmOrigin](Movable):
         self._pos = 0
         self._max_depth = max_depth if max_depth > 0 else 1
 
+    def _line_col(self, pos: Int) -> Tuple[Int, Int]:
+        """Cold-path 1-based `(line, col)` computation for error diagnostics."""
+        var lim = pos
+        if lim > len(self._data):
+            lim = len(self._data)
+        if lim < 0:
+            lim = 0
+        var line = 1
+        var col = 1
+        for i in range(lim):
+            if self._data[i] == 0x0A:
+                line += 1
+                col = 1
+            else:
+                col += 1
+        return (line, col)
+
+    def _err_at(
+        self,
+        pos: Int,
+        message: StaticString,
+        status: StatusCode = StatusCode.BAD_REQUEST,
+    ) -> Rejection:
+        var line, col = self._line_col(pos)
+        return Rejection(
+            status=status,
+            code=WebErrorCode.INVALID_JSON,
+            message=message,
+            detail=String("line ", line, ", col ", col),
+        )
+
+    def _err(
+        self,
+        message: StaticString,
+        status: StatusCode = StatusCode.BAD_REQUEST,
+    ) -> Rejection:
+        return self._err_at(self._pos, message, status)
+
+    def _err_field(
+        self,
+        field_name: StaticString,
+        message: StaticString,
+        status: StatusCode = StatusCode.BAD_REQUEST,
+    ) -> Rejection:
+        var line, col = self._line_col(self._pos)
+        return Rejection(
+            status=status,
+            code=WebErrorCode.INVALID_JSON,
+            message=message,
+            detail=String(
+                "field '", field_name, "' at line ", line, ", col ", col
+            ),
+        )
+
     @inline(.always)
     def skip_ws(mut self):
         var n = len(self._data)
@@ -339,16 +427,12 @@ struct JsonReader[origin: ImmOrigin](Movable):
     def expect_eof(mut self) raises Rejection:
         self.skip_ws()
         if self._pos != len(self._data):
-            raise Rejection.bad_request(
-                "trailing data after json value", WebErrorCode.INVALID_JSON
-            )
+            raise self._err("trailing data after json value")
 
     def consume_byte(mut self, expected: UInt8) raises Rejection:
         self.skip_ws()
         if self._pos >= len(self._data) or self._data[self._pos] != expected:
-            raise Rejection.bad_request(
-                "unexpected json token", WebErrorCode.INVALID_JSON
-            )
+            raise self._err("unexpected json token")
         self._pos += 1
 
     def try_consume_null(mut self) -> Bool:
@@ -367,9 +451,7 @@ struct JsonReader[origin: ImmOrigin](Movable):
 
     def read_null(mut self) raises Rejection:
         if not self.try_consume_null():
-            raise Rejection.bad_request(
-                "expected json null", WebErrorCode.INVALID_JSON
-            )
+            raise self._err("expected json null")
 
     def read_bool(mut self) raises Rejection -> Bool:
         self.skip_ws()
@@ -393,90 +475,87 @@ struct JsonReader[origin: ImmOrigin](Movable):
             ):
                 self._pos += 5
                 return False
-        raise Rejection.bad_request(
-            "expected json boolean", WebErrorCode.INVALID_JSON
-        )
+        raise self._err("expected json boolean")
 
-    def _parse_u16_hex4(mut self) raises Rejection -> UInt32:
-        if self._pos + 4 > len(self._data):
-            raise Rejection.bad_request(
-                "truncated json unicode escape", WebErrorCode.INVALID_JSON
-            )
+    def _parse_u16_hex4_at(
+        self, mut cur: Int, end_quote: Int
+    ) raises Rejection -> UInt32:
+        if cur + 4 > end_quote:
+            raise self._err_at(cur, "truncated json unicode escape")
         var acc: UInt32 = 0
         for i in range(4):
-            var d = _json_hex_digit(self._data[self._pos + i])
+            var d = _json_hex_digit(self._data[cur + i])
             if d < 0:
-                raise Rejection.bad_request(
-                    "invalid hex digit in json unicode escape",
-                    WebErrorCode.INVALID_JSON,
+                raise self._err_at(
+                    cur + i, "invalid hex digit in json unicode escape"
                 )
             acc = (acc << 4) | UInt32(d)
-        self._pos += 4
+        cur += 4
         return acc
 
-    def read_string(mut self) raises Rejection -> String:
+    def _scan_string_fast(mut self) raises Rejection -> Tuple[Int, Int, Bool]:
+        """Scans a JSON string using 16-byte SIMD, advancing `_pos` past closing `"`.
+
+        Returns `(content_start, end_quote, has_escape)`.
+        """
         self.skip_ws()
         var n = len(self._data)
         if self._pos >= n or self._data[self._pos] != UInt8(ord('"')):
-            raise Rejection.bad_request(
-                "expected json string", WebErrorCode.INVALID_JSON
-            )
+            raise self._err("expected json string")
         self._pos += 1
         var start = self._pos
+        var ptr = self._data.unsafe_ptr()
         var has_escape = False
         while self._pos < n:
+            if self._pos + 16 <= n:
+                var chunk = ptr.unsafe_offset(self._pos).unsafe_load[width=16]()
+                var special = (
+                    chunk.eq(UInt8(ord('"')))
+                    | chunk.eq(UInt8(ord("\\")))
+                    | chunk.lt(UInt8(0x20))
+                )
+                var bits = pack_bits(special)
+                if bits == 0:
+                    self._pos += 16
+                    continue
+                self._pos += Int(count_trailing_zeros(bits))
             var b = self._data[self._pos]
             if b < 0x20:
-                raise Rejection.bad_request(
-                    "unescaped control character in json string",
-                    WebErrorCode.INVALID_JSON,
-                )
+                raise self._err("unescaped control character in json string")
             if b == UInt8(ord('"')):
-                if not has_escape:
-                    var sp = self._data.unsafe_subspan(
-                        offset=start, length=self._pos - start
-                    )
-                    self._pos += 1
-                    return String(unsafe_from_utf8=sp)
-                break
+                var end_q = self._pos
+                self._pos += 1
+                return (start, end_q, has_escape)
             if b == UInt8(ord("\\")):
                 has_escape = True
                 self._pos += 1
                 if self._pos >= n:
-                    raise Rejection.bad_request(
-                        "unterminated json string escape",
-                        WebErrorCode.INVALID_JSON,
-                    )
+                    raise self._err("unterminated json string escape")
                 var esc = self._data[self._pos]
                 self._pos += 1
                 if esc == UInt8(ord("u")):
                     if self._pos + 4 > n:
-                        raise Rejection.bad_request(
-                            "truncated json unicode escape",
-                            WebErrorCode.INVALID_JSON,
-                        )
+                        raise self._err("truncated json unicode escape")
                     self._pos += 4
                 continue
             self._pos += 1
 
-        if self._pos >= n:
-            raise Rejection.bad_request(
-                "unterminated json string", WebErrorCode.INVALID_JSON
-            )
+        raise self._err("unterminated json string")
 
-        # Slow path: unescape from `start`
-        var end_quote = self._pos
-        self._pos = start
+    def _unescape_string(
+        self, start: Int, end_quote: Int
+    ) raises Rejection -> String:
+        var cur = start
         var out = List[UInt8](capacity=end_quote - start)
-        while self._pos < end_quote:
-            var b = self._data[self._pos]
+        while cur < end_quote:
+            var b = self._data[cur]
             if b != UInt8(ord("\\")):
                 out.append(b)
-                self._pos += 1
+                cur += 1
                 continue
-            self._pos += 1
-            var esc = self._data[self._pos]
-            self._pos += 1
+            cur += 1
+            var esc = self._data[cur]
+            cur += 1
             if esc == UInt8(ord('"')):
                 out.append(UInt8(ord('"')))
             elif esc == UInt8(ord("\\")):
@@ -494,40 +573,100 @@ struct JsonReader[origin: ImmOrigin](Movable):
             elif esc == UInt8(ord("t")):
                 out.append(0x09)
             elif esc == UInt8(ord("u")):
-                var cp = self._parse_u16_hex4()
+                var cp = self._parse_u16_hex4_at(cur, end_quote)
                 if cp >= 0xD800 and cp <= 0xDBFF:
                     if (
-                        self._pos + 2 > end_quote
-                        or self._data[self._pos] != UInt8(ord("\\"))
-                        or self._data[self._pos + 1] != UInt8(ord("u"))
+                        cur + 2 > end_quote
+                        or self._data[cur] != UInt8(ord("\\"))
+                        or self._data[cur + 1] != UInt8(ord("u"))
                     ):
-                        raise Rejection.bad_request(
-                            "unpaired high surrogate in json string",
-                            WebErrorCode.INVALID_JSON,
+                        raise self._err_at(
+                            cur, "unpaired high surrogate in json string"
                         )
-                    self._pos += 2
-                    var low = self._parse_u16_hex4()
+                    cur += 2
+                    var low = self._parse_u16_hex4_at(cur, end_quote)
                     if low < 0xDC00 or low > 0xDFFF:
-                        raise Rejection.bad_request(
-                            "invalid low surrogate in json string",
-                            WebErrorCode.INVALID_JSON,
+                        raise self._err_at(
+                            cur, "invalid low surrogate in json string"
                         )
                     var full = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00)
                     _append_utf8_codepoint(out, full)
                 elif cp >= 0xDC00 and cp <= 0xDFFF:
-                    raise Rejection.bad_request(
-                        "unexpected low surrogate in json string",
-                        WebErrorCode.INVALID_JSON,
+                    raise self._err_at(
+                        cur, "unexpected low surrogate in json string"
                     )
                 else:
                     _append_utf8_codepoint(out, cp)
             else:
-                raise Rejection.bad_request(
-                    "invalid escape sequence in json string",
-                    WebErrorCode.INVALID_JSON,
+                raise self._err_at(
+                    cur - 1, "invalid escape sequence in json string"
                 )
-        self._pos = end_quote + 1
         return String(unsafe_from_utf8=Span(out))
+
+    def _validate_escaped_string(
+        self, start: Int, end_quote: Int
+    ) raises Rejection:
+        """Validates escape sequences & UTF-16 surrogates in-place with 0 allocs.
+        """
+        var cur = start
+        while cur < end_quote:
+            var b = self._data[cur]
+            if b != UInt8(ord("\\")):
+                cur += 1
+                continue
+            cur += 1
+            var esc = self._data[cur]
+            cur += 1
+            if (
+                esc == UInt8(ord('"'))
+                or esc == UInt8(ord("\\"))
+                or esc == UInt8(ord("/"))
+                or esc == UInt8(ord("b"))
+                or esc == UInt8(ord("f"))
+                or esc == UInt8(ord("n"))
+                or esc == UInt8(ord("r"))
+                or esc == UInt8(ord("t"))
+            ):
+                continue
+            elif esc == UInt8(ord("u")):
+                var cp = self._parse_u16_hex4_at(cur, end_quote)
+                if cp >= 0xD800 and cp <= 0xDBFF:
+                    if (
+                        cur + 2 > end_quote
+                        or self._data[cur] != UInt8(ord("\\"))
+                        or self._data[cur + 1] != UInt8(ord("u"))
+                    ):
+                        raise self._err_at(
+                            cur, "unpaired high surrogate in json string"
+                        )
+                    cur += 2
+                    var low = self._parse_u16_hex4_at(cur, end_quote)
+                    if low < 0xDC00 or low > 0xDFFF:
+                        raise self._err_at(
+                            cur, "invalid low surrogate in json string"
+                        )
+                elif cp >= 0xDC00 and cp <= 0xDFFF:
+                    raise self._err_at(
+                        cur, "unexpected low surrogate in json string"
+                    )
+            else:
+                raise self._err_at(
+                    cur - 1, "invalid escape sequence in json string"
+                )
+
+    def _skip_string(mut self) raises Rejection:
+        var start, end_q, has_escape = self._scan_string_fast()
+        if has_escape:
+            self._validate_escaped_string(start, end_q)
+
+    def read_string(mut self) raises Rejection -> String:
+        var start, end_q, has_escape = self._scan_string_fast()
+        if not has_escape:
+            var sp = self._data.unsafe_subspan(
+                offset=start, length=end_q - start
+            )
+            return String(unsafe_from_utf8=sp)
+        return self._unescape_string(start, end_q)
 
     def _scan_number_span(
         mut self,
@@ -538,15 +677,11 @@ struct JsonReader[origin: ImmOrigin](Movable):
         var n = len(self._data)
         var start = self._pos
         if self._pos >= n:
-            raise Rejection.bad_request(
-                "expected json number", WebErrorCode.INVALID_JSON
-            )
+            raise self._err("expected json number")
         if self._data[self._pos] == UInt8(ord("-")):
             self._pos += 1
         if self._pos >= n:
-            raise Rejection.bad_request(
-                "invalid json number", WebErrorCode.INVALID_JSON
-            )
+            raise self._err("invalid json number")
         var d0 = self._data[self._pos]
         if d0 == UInt8(ord("0")):
             self._pos += 1
@@ -554,9 +689,7 @@ struct JsonReader[origin: ImmOrigin](Movable):
                 self._data[self._pos] >= UInt8(ord("0"))
                 and self._data[self._pos] <= UInt8(ord("9"))
             ):
-                raise Rejection.bad_request(
-                    "leading zero in json number", WebErrorCode.INVALID_JSON
-                )
+                raise self._err("leading zero in json number")
         elif d0 >= UInt8(ord("1")) and d0 <= UInt8(ord("9")):
             self._pos += 1
             while (
@@ -566,9 +699,7 @@ struct JsonReader[origin: ImmOrigin](Movable):
             ):
                 self._pos += 1
         else:
-            raise Rejection.bad_request(
-                "invalid json number", WebErrorCode.INVALID_JSON
-            )
+            raise self._err("invalid json number")
 
         var is_float = False
         if self._pos < n and self._data[self._pos] == UInt8(ord(".")):
@@ -579,9 +710,8 @@ struct JsonReader[origin: ImmOrigin](Movable):
                 or self._data[self._pos] < UInt8(ord("0"))
                 or self._data[self._pos] > UInt8(ord("9"))
             ):
-                raise Rejection.bad_request(
-                    "expected digits after decimal point in json number",
-                    WebErrorCode.INVALID_JSON,
+                raise self._err(
+                    "expected digits after decimal point in json number"
                 )
             while (
                 self._pos < n
@@ -606,10 +736,7 @@ struct JsonReader[origin: ImmOrigin](Movable):
                 or self._data[self._pos] < UInt8(ord("0"))
                 or self._data[self._pos] > UInt8(ord("9"))
             ):
-                raise Rejection.bad_request(
-                    "expected digits in json number exponent",
-                    WebErrorCode.INVALID_JSON,
-                )
+                raise self._err("expected digits in json number exponent")
             while (
                 self._pos < n
                 and self._data[self._pos] >= UInt8(ord("0"))
@@ -623,11 +750,11 @@ struct JsonReader[origin: ImmOrigin](Movable):
         return (sp, is_float)
 
     def read_i64(mut self) raises Rejection -> Int64:
+        self.skip_ws()
+        var start = self._pos
         var sp, is_float = self._scan_number_span()
         if is_float:
-            raise Rejection.bad_request(
-                "expected integer json number", WebErrorCode.INVALID_JSON
-            )
+            raise self._err_at(start, "expected integer json number")
         var neg = sp[0] == UInt8(ord("-"))
         var i = 1 if neg else 0
         var acc: UInt64 = 0
@@ -637,9 +764,7 @@ struct JsonReader[origin: ImmOrigin](Movable):
         while i < len(sp):
             var d = UInt64(sp[i] - UInt8(ord("0")))
             if acc > (lim - d) // UInt64(10):
-                raise Rejection.bad_request(
-                    "json integer overflow", WebErrorCode.INVALID_JSON
-                )
+                raise self._err_at(start, "json integer overflow")
             acc = acc * UInt64(10) + d
             i += 1
         if neg:
@@ -649,123 +774,131 @@ struct JsonReader[origin: ImmOrigin](Movable):
         return Int64(acc)
 
     def read_u64(mut self) raises Rejection -> UInt64:
+        self.skip_ws()
+        var start = self._pos
         var sp, is_float = self._scan_number_span()
         if is_float or sp[0] == UInt8(ord("-")):
-            raise Rejection.bad_request(
-                "expected non-negative integer json number",
-                WebErrorCode.INVALID_JSON,
+            raise self._err_at(
+                start, "expected non-negative integer json number"
             )
         var acc: UInt64 = 0
         for i in range(len(sp)):
             var d = UInt64(sp[i] - UInt8(ord("0")))
             if acc > (UInt64.max - d) // UInt64(10):
-                raise Rejection.bad_request(
-                    "json unsigned integer overflow", WebErrorCode.INVALID_JSON
-                )
+                raise self._err_at(start, "json unsigned integer overflow")
             acc = acc * UInt64(10) + d
         return acc
 
     def read_f64(mut self) raises Rejection -> Float64:
+        self.skip_ws()
+        var start = self._pos
         var sp, _ = self._scan_number_span()
-        var s = String(unsafe_from_utf8=sp)
-        try:
-            var v = atof(s)
-            if not isfinite(v):
-                raise Rejection.bad_request(
-                    "json float overflow", WebErrorCode.INVALID_JSON
-                )
-            return v
-        except:
-            raise Rejection.bad_request(
-                "invalid json float", WebErrorCode.INVALID_JSON
-            )
+        guard case .some(v) = parse_f64_span(sp) else:
+            raise self._err_at(start, "json float overflow")
+        if not isfinite(v):
+            raise self._err_at(start, "json float overflow")
+        return v
 
     def skip_value(mut self, depth: Int = 0) raises Rejection:
-        if depth > self._max_depth:
-            raise Rejection.bad_request(
-                "json max depth exceeded", WebErrorCode.INVALID_JSON
-            )
-        guard case .some(c) = self.peek_non_ws() else:
-            raise Rejection.bad_request(
-                "unexpected end of json input", WebErrorCode.INVALID_JSON
-            )
-        if c == UInt8(ord('"')):
-            _ = self.read_string()
-            return
-        if c == UInt8(ord("n")):
-            self.read_null()
-            return
-        if c == UInt8(ord("t")) or c == UInt8(ord("f")):
-            _ = self.read_bool()
-            return
-        if c == UInt8(ord("-")) or (
-            c >= UInt8(ord("0")) and c <= UInt8(ord("9"))
-        ):
-            _ = self._scan_number_span()
-            return
-        if c == UInt8(ord("{")):
-            if depth + 1 > self._max_depth:
-                raise Rejection.bad_request(
-                    "json max depth exceeded", WebErrorCode.INVALID_JSON
-                )
-            self._pos += 1
-            guard case .some(next_c) = self.peek_non_ws() else:
-                raise Rejection.bad_request(
-                    "unterminated json object", WebErrorCode.INVALID_JSON
-                )
-            if next_c == UInt8(ord("}")):
+        """Iteratively validates and skips an RFC 8259 JSON value in O(1) stack.
+        """
+        var rel_depth = 0
+        var is_obj_mask: UInt64 = 0
+        var is_obj_overflow = List[Bool]()
+
+        while True:
+            if depth + rel_depth > self._max_depth:
+                raise self._err("json max depth exceeded")
+            guard case .some(c) = self.peek_non_ws() else:
+                raise self._err("unexpected end of json input")
+
+            if c == UInt8(ord('"')):
+                self._skip_string()
+            elif c == UInt8(ord("n")):
+                self.read_null()
+            elif c == UInt8(ord("t")) or c == UInt8(ord("f")):
+                _ = self.read_bool()
+            elif c == UInt8(ord("-")) or (
+                c >= UInt8(ord("0")) and c <= UInt8(ord("9"))
+            ):
+                _ = self._scan_number_span()
+            elif c == UInt8(ord("{")):
+                if depth + rel_depth + 1 > self._max_depth:
+                    raise self._err("json max depth exceeded")
                 self._pos += 1
-                return
-            while True:
-                _ = self.read_string()
-                self.consume_byte(UInt8(ord(":")))
-                self.skip_value(depth + 1)
-                guard case .some(sep) = self.peek_non_ws() else:
-                    raise Rejection.bad_request(
-                        "unterminated json object", WebErrorCode.INVALID_JSON
-                    )
-                if sep == UInt8(ord(",")):
+                guard case .some(next_c) = self.peek_non_ws() else:
+                    raise self._err("unterminated json object")
+                if next_c == UInt8(ord("}")):
                     self._pos += 1
+                else:
+                    if rel_depth < 64:
+                        is_obj_mask |= UInt64(1) << UInt64(rel_depth)
+                    else:
+                        is_obj_overflow.append(True)
+                    rel_depth += 1
+                    self._skip_string()
+                    self.consume_byte(UInt8(ord(":")))
                     continue
-                if sep == UInt8(ord("}")):
-                    self._pos += 1
-                    return
-                raise Rejection.bad_request(
-                    "expected ',' or '}' in json object",
-                    WebErrorCode.INVALID_JSON,
-                )
-        if c == UInt8(ord("[")):
-            if depth + 1 > self._max_depth:
-                raise Rejection.bad_request(
-                    "json max depth exceeded", WebErrorCode.INVALID_JSON
-                )
-            self._pos += 1
-            guard case .some(next_c) = self.peek_non_ws() else:
-                raise Rejection.bad_request(
-                    "unterminated json array", WebErrorCode.INVALID_JSON
-                )
-            if next_c == UInt8(ord("]")):
+            elif c == UInt8(ord("[")):
+                if depth + rel_depth + 1 > self._max_depth:
+                    raise self._err("json max depth exceeded")
                 self._pos += 1
-                return
-            while True:
-                self.skip_value(depth + 1)
-                guard case .some(sep) = self.peek_non_ws() else:
-                    raise Rejection.bad_request(
-                        "unterminated json array", WebErrorCode.INVALID_JSON
-                    )
-                if sep == UInt8(ord(",")):
+                guard case .some(next_c) = self.peek_non_ws() else:
+                    raise self._err("unterminated json array")
+                if next_c == UInt8(ord("]")):
                     self._pos += 1
+                else:
+                    if rel_depth < 64:
+                        is_obj_mask &= ~(UInt64(1) << UInt64(rel_depth))
+                    else:
+                        is_obj_overflow.append(False)
+                    rel_depth += 1
                     continue
-                if sep == UInt8(ord("]")):
-                    self._pos += 1
-                    return
-                raise Rejection.bad_request(
-                    "expected ',' or ']' in json array",
-                    WebErrorCode.INVALID_JSON,
-                )
-        raise Rejection.bad_request(
-            "invalid json token", WebErrorCode.INVALID_JSON
-        )
+            else:
+                raise self._err("invalid json token")
+
+            while rel_depth > 0:
+                var top_idx = rel_depth - 1
+                var in_obj: Bool
+                if top_idx < 64:
+                    in_obj = (
+                        (is_obj_mask >> UInt64(top_idx)) & UInt64(1)
+                    ) != UInt64(0)
+                else:
+                    in_obj = is_obj_overflow[top_idx - 64]
+
+                guard case .some(sep) = self.peek_non_ws() else:
+                    if in_obj:
+                        raise self._err("unterminated json object")
+                    raise self._err("unterminated json array")
+
+                if in_obj:
+                    if sep == UInt8(ord("}")):
+                        self._pos += 1
+                        if rel_depth > 64:
+                            _ = is_obj_overflow.pop()
+                        rel_depth -= 1
+                        continue
+                    if sep == UInt8(ord(",")):
+                        self._pos += 1
+                        self._skip_string()
+                        self.consume_byte(UInt8(ord(":")))
+                        break
+                    raise self._err("expected ',' or '}' in json object")
+                else:
+                    if sep == UInt8(ord("]")):
+                        self._pos += 1
+                        if rel_depth > 64:
+                            _ = is_obj_overflow.pop()
+                        rel_depth -= 1
+                        continue
+                    if sep == UInt8(ord(",")):
+                        self._pos += 1
+                        break
+                    raise self._err("expected ',' or ']' in json array")
+
+            if rel_depth == 0:
+                return
 
 
 # ===-----------------------------------------------------------------------===#
@@ -788,11 +921,69 @@ trait JsonCodec(Movable):
 
 
 def _is_optional_json_type[T: AnyType]() -> Bool:
-    return reflect[T].base_name() == "Optional"
+    comptime if reflect[T].base_name() == "Optional" and conforms_to(
+        T, IterableOwned
+    ):
+        comptime Elem = downcast[T, IterableOwned].IteratorOwnedType.Element
+        return T == Optional[Elem]
+    return False
 
 
 def _is_list_json_type[T: AnyType]() -> Bool:
-    return reflect[T].base_name() == "List"
+    comptime if reflect[T].base_name() == "List" and conforms_to(
+        T, IterableOwned
+    ):
+        comptime Elem = downcast[T, IterableOwned].IteratorOwnedType.Element
+        return T == List[Elem]
+    return False
+
+
+def _is_dict_json_type[T: AnyType]() -> Bool:
+    comptime if reflect[T].base_name() == "Dict" and conforms_to(T, Iterable):
+        comptime It = downcast[T, Iterable].IteratorType[origin_of()]
+        comptime if reflect[It].field_count() >= 1:
+            comptime EntryIt = reflect[It].FieldAt[0].T
+            comptime if conforms_to(EntryIt, Iterator):
+                comptime Entry = downcast[EntryIt, Iterator].Element
+                comptime if reflect[Entry].field_count() >= 3:
+                    comptime K = reflect[Entry].FieldAt[1].T
+                    comptime V = reflect[Entry].FieldAt[2].T
+                    comptime if K == String and conforms_to(
+                        V, Copyable
+                    ) and conforms_to(V, Deinitable):
+                        return (
+                            T
+                            == Dict[String, downcast[V, Copyable & Deinitable]]
+                        )
+    return False
+
+
+def _is_array_json_type[T: AnyType]() -> Bool:
+    comptime if reflect[T].base_name() == "Array" and conforms_to(
+        T, IterableOwned
+    ):
+        comptime Elem = downcast[T, IterableOwned].IteratorOwnedType.Element
+        comptime esz = size_of[Elem]()
+        comptime count = (size_of[T]() // esz) if esz > 0 else 0
+        return T == Array[Elem, count]
+    return False
+
+
+def _destroy_partial_struct[
+    T: Deinitable & Movable, count: Int
+](mut uninit: MaybeUninit[T], ref seen: Array[Bool, count]):
+    """Destroys only initialized struct fields when deserialization fails."""
+    comptime for idx in range(count):
+        comptime FT = reflect[T].FieldAt[idx].T
+        comptime assert conforms_to(FT, Deinitable) and conforms_to(
+            FT, Movable
+        ), "JSON struct fields must be Deinitable & Movable"
+        if seen[idx]:
+            MutPointer(
+                to=reflect[T].field_ref[idx](uninit.unsafe_ptr()[])
+            ).unsafe_bitcast[
+                downcast[FT, Deinitable & Movable]
+            ]().unsafe_deinit_pointee()
 
 
 def write_json_value[T: AnyType](ref val: T, mut w: JsonWriter):
@@ -847,6 +1038,65 @@ def write_json_value[T: AnyType](ref val: T, mut w: JsonWriter):
             for i in range(len(lst)):
                 write_json_value(lst[i], w)
             w.end_array()
+    elif _is_dict_json_type[T]():
+        comptime if conforms_to(T, Iterable):
+            comptime It = downcast[T, Iterable].IteratorType[origin_of()]
+            comptime Entry = downcast[
+                reflect[It].FieldAt[0].T, Iterator
+            ].Element
+            comptime enames = reflect[Entry].field_names()
+            comptime assert (
+                materialize[enames[1]]() == "key"
+                and materialize[enames[2]]() == "value"
+            ), "unexpected DictEntry layout"
+            comptime K = reflect[Entry].FieldAt[1].T
+            comptime V = reflect[Entry].FieldAt[2].T
+            comptime assert K == String, "JSON Dict key type must be String"
+            comptime assert conforms_to(V, Copyable) and conforms_to(
+                V, Deinitable
+            ), "JSON Dict value type must be Copyable & Deinitable"
+            ref d = Pointer(to=val).unsafe_bitcast[
+                Dict[String, downcast[V, Copyable & Deinitable]]
+            ]()[]
+            w.begin_object()
+            for item in d.items():
+                w.key_span(item.key.as_bytes())
+                write_json_value(item.value, w)
+            w.end_object()
+    elif _is_array_json_type[T]():
+        comptime if conforms_to(T, IterableOwned):
+            comptime Elem = downcast[T, IterableOwned].IteratorOwnedType.Element
+            comptime esz = size_of[Elem]()
+            comptime count = (size_of[T]() // esz) if esz > 0 else 0
+            var base = ImmPointer(to=val).unsafe_bitcast[Elem]()
+            w.begin_array()
+            for i in range(count):
+                write_json_value(base.unsafe_offset(i)[], w)
+            w.end_array()
+    elif conforms_to(T, __TupleLike):
+        comptime Elems = TypeList[
+            Trait=AnyType, downcast[T, __TupleLike].__element_types
+        ]()
+        ref tup = Pointer(to=val).unsafe_bitcast[downcast[T, __TupleLike]]()[]
+        w.begin_array()
+        comptime for idx in range(Elems.length):
+            write_json_value(tup[idx], w)
+        w.end_array()
+    elif conforms_to(T, EnumLike):
+        comptime E = downcast[T, EnumLike]
+        comptime assert E._enum_has_no_payloads and E._enum_is_exhaustive, (
+            "JSON reflection supports exhaustive fieldless __enum only;"
+            " implement JsonCodec for payload or open enums"
+        )
+        comptime case_names = ParameterList[E._enum_case_names]()
+        var disc = (
+            Pointer(to=val).unsafe_bitcast[E]()[]._get_enum_discriminant()
+        )
+        comptime for i in range(len(case_names)):
+            if disc == i:
+                w.write_static_str(StaticString(case_names[i]))
+                return
+        w.write_null()
     elif reflect[T].is_struct():
         w.begin_object()
         comptime count = reflect[T].field_count()
@@ -861,14 +1111,17 @@ def write_json_value[T: AnyType](ref val: T, mut w: JsonWriter):
 
 
 def read_json_value[
-    T: Defaultable & Deinitable & Movable,
+    T: Deinitable & Movable,
     origin: ImmOrigin,
 ](mut r: JsonReader[origin], depth: Int) raises Rejection -> T:
-    """Deserializes `T` from `r` via `JsonCodec`, scalars, or `reflect[T]`."""
+    """Deserializes `T` from `r` via `JsonCodec`, scalars, or `reflect[T]`.
+
+    Does NOT require `T: Defaultable`; structs, arrays, tuples, and fieldless
+    enums are constructed directly into `MaybeUninit[T]` with leak-free
+    partial-initialization cleanup on error.
+    """
     if depth > r._max_depth:
-        raise Rejection.bad_request(
-            "json max depth exceeded", WebErrorCode.INVALID_JSON
-        )
+        raise r._err("json max depth exceeded")
     comptime if conforms_to(T, JsonCodec):
         var res = downcast[T, JsonCodec].read_json(r, depth)
         return rebind_var[T](res^)
@@ -880,27 +1133,27 @@ def read_json_value[
         var v = r.read_i64()
         return rebind_var[T](v)
     elif T == Int32:
+        r.skip_ws()
+        var start = r._pos
         var v = r.read_i64()
         if v < Int64(Int32.min) or v > Int64(Int32.max):
-            raise Rejection.bad_request(
-                "json int32 overflow", WebErrorCode.INVALID_JSON
-            )
+            raise r._err_at(start, "json int32 overflow")
         var out = Int32(v)
         return rebind_var[T](out)
     elif T == Int16:
+        r.skip_ws()
+        var start = r._pos
         var v = r.read_i64()
         if v < Int64(Int16.min) or v > Int64(Int16.max):
-            raise Rejection.bad_request(
-                "json int16 overflow", WebErrorCode.INVALID_JSON
-            )
+            raise r._err_at(start, "json int16 overflow")
         var out = Int16(v)
         return rebind_var[T](out)
     elif T == Int8:
+        r.skip_ws()
+        var start = r._pos
         var v = r.read_i64()
         if v < Int64(Int8.min) or v > Int64(Int8.max):
-            raise Rejection.bad_request(
-                "json int8 overflow", WebErrorCode.INVALID_JSON
-            )
+            raise r._err_at(start, "json int8 overflow")
         var out = Int8(v)
         return rebind_var[T](out)
     elif T == UInt:
@@ -911,34 +1164,38 @@ def read_json_value[
         var v = r.read_u64()
         return rebind_var[T](v)
     elif T == UInt32:
+        r.skip_ws()
+        var start = r._pos
         var v = r.read_u64()
         if v > UInt64(UInt32.max):
-            raise Rejection.bad_request(
-                "json uint32 overflow", WebErrorCode.INVALID_JSON
-            )
+            raise r._err_at(start, "json uint32 overflow")
         var out = UInt32(v)
         return rebind_var[T](out)
     elif T == UInt16:
+        r.skip_ws()
+        var start = r._pos
         var v = r.read_u64()
         if v > UInt64(UInt16.max):
-            raise Rejection.bad_request(
-                "json uint16 overflow", WebErrorCode.INVALID_JSON
-            )
+            raise r._err_at(start, "json uint16 overflow")
         var out = UInt16(v)
         return rebind_var[T](out)
     elif T == UInt8:
+        r.skip_ws()
+        var start = r._pos
         var v = r.read_u64()
         if v > UInt64(UInt8.max):
-            raise Rejection.bad_request(
-                "json uint8 overflow", WebErrorCode.INVALID_JSON
-            )
+            raise r._err_at(start, "json uint8 overflow")
         var out = UInt8(v)
         return rebind_var[T](out)
     elif T == Float64:
         var v = r.read_f64()
         return rebind_var[T](v)
     elif T == Float32:
+        r.skip_ws()
+        var start = r._pos
         var v = Float32(r.read_f64())
+        if not isfinite(v):
+            raise r._err_at(start, "json float32 overflow")
         return rebind_var[T](v)
     elif T == Bool:
         var v = r.read_bool()
@@ -947,149 +1204,372 @@ def read_json_value[
         var s = r.read_string()
         return rebind_var[T](s^)
     elif T == StaticString:
-        raise Rejection.bad_request(
-            "cannot deserialize json into StaticString; use String",
-            WebErrorCode.INVALID_JSON,
-        )
+        raise r._err("cannot deserialize json into StaticString; use String")
     elif _is_optional_json_type[T]():
-        if r.try_consume_null():
-            return T()
         comptime if conforms_to(T, IterableOwned):
             comptime Elem = downcast[T, IterableOwned].IteratorOwnedType.Element
-            comptime assert (
-                conforms_to(Elem, Defaultable)
-                and conforms_to(Elem, Deinitable)
-                and conforms_to(Elem, Movable)
-            ), "Optional[V] element must be Defaultable & Deinitable & Movable"
+            comptime assert conforms_to(Elem, Deinitable) and conforms_to(
+                Elem, Movable
+            ), "Optional[V] element must be Deinitable & Movable"
+            if r.try_consume_null():
+                var none_opt = Optional[downcast[Elem, Deinitable & Movable]]()
+                return rebind_var[T](none_opt^)
             var inner = read_json_value[
-                downcast[Elem, Defaultable & Deinitable & Movable], origin
+                downcast[Elem, Deinitable & Movable], origin
             ](r, depth)
-            var opt = Optional(rebind_var[downcast[Elem, Movable]](inner^))
+            var opt = Optional[downcast[Elem, Deinitable & Movable]](inner^)
             return rebind_var[T](opt^)
-        return T()
+        raise r._err("unsupported optional json type")
     elif _is_list_json_type[T]():
         if depth + 1 > r._max_depth:
-            raise Rejection.bad_request(
-                "json max depth exceeded", WebErrorCode.INVALID_JSON
-            )
+            raise r._err("json max depth exceeded")
         r.consume_byte(UInt8(ord("[")))
-        var out_raw = T()
         comptime if conforms_to(T, IterableOwned):
             comptime Elem = downcast[T, IterableOwned].IteratorOwnedType.Element
-            comptime assert (
-                conforms_to(Elem, Defaultable)
-                and conforms_to(Elem, Deinitable)
-                and conforms_to(Elem, Movable)
-            ), "List[V] element must be Defaultable & Deinitable & Movable"
-            var list_ptr = Pointer(to=out_raw).unsafe_bitcast[
-                List[downcast[Elem, Defaultable & Deinitable & Movable]]
-            ]()
+            comptime assert conforms_to(Elem, Deinitable) and conforms_to(
+                Elem, Movable
+            ), "List[V] element must be Deinitable & Movable"
+            var out_list = List[downcast[Elem, Deinitable & Movable]]()
             guard case .some(first_c) = r.peek_non_ws() else:
-                raise Rejection.bad_request(
-                    "unterminated json array", WebErrorCode.INVALID_JSON
-                )
+                raise r._err("unterminated json array")
             if first_c == UInt8(ord("]")):
                 r._pos += 1
-                return out_raw^
+                return rebind_var[T](out_list^)
+            var idx = 0
             while True:
-                var item = read_json_value[
-                    downcast[Elem, Defaultable & Deinitable & Movable], origin
-                ](r, depth + 1)
-                list_ptr[].append(item^)
+                try:
+                    var item = read_json_value[
+                        downcast[Elem, Deinitable & Movable], origin
+                    ](r, depth + 1)
+                    out_list.append(item^)
+                except err:
+                    raise _prepend_index_path(err^, idx)
+                idx += 1
                 guard case .some(sep) = r.peek_non_ws() else:
-                    raise Rejection.bad_request(
-                        "unterminated json array", WebErrorCode.INVALID_JSON
-                    )
+                    raise r._err("unterminated json array")
                 if sep == UInt8(ord(",")):
                     r._pos += 1
                     continue
                 if sep == UInt8(ord("]")):
                     r._pos += 1
                     break
-                raise Rejection.bad_request(
-                    "expected ',' or ']' in json array",
-                    WebErrorCode.INVALID_JSON,
-                )
-        return out_raw^
-    elif reflect[T].is_struct():
+                raise r._err("expected ',' or ']' in json array")
+            return rebind_var[T](out_list^)
+        raise r._err("unsupported list json type")
+    elif _is_dict_json_type[T]():
         if depth + 1 > r._max_depth:
-            raise Rejection.bad_request(
-                "json max depth exceeded", WebErrorCode.INVALID_JSON
-            )
+            raise r._err("json max depth exceeded")
         r.consume_byte(UInt8(ord("{")))
-        var out = T()
-        comptime count = reflect[T].field_count()
-        comptime names = reflect[T].field_names()
-        var seen = Array[Bool, count](fill=False)
-
-        guard case .some(first_c) = r.peek_non_ws() else:
-            raise Rejection.bad_request(
-                "unterminated json object", WebErrorCode.INVALID_JSON
-            )
-        if first_c == UInt8(ord("}")):
-            r._pos += 1
-        else:
+        comptime if conforms_to(T, Iterable):
+            comptime It = downcast[T, Iterable].IteratorType[origin_of()]
+            comptime Entry = downcast[
+                reflect[It].FieldAt[0].T, Iterator
+            ].Element
+            comptime enames = reflect[Entry].field_names()
+            comptime assert (
+                materialize[enames[1]]() == "key"
+                and materialize[enames[2]]() == "value"
+            ), "unexpected DictEntry layout"
+            comptime K = reflect[Entry].FieldAt[1].T
+            comptime V = reflect[Entry].FieldAt[2].T
+            comptime assert K == String, "JSON Dict key type must be String"
+            comptime assert conforms_to(V, Copyable) and conforms_to(
+                V, Deinitable
+            ), "JSON Dict value type must be Copyable & Deinitable"
+            var out_dict = Dict[String, downcast[V, Copyable & Deinitable]]()
+            guard case .some(first_c) = r.peek_non_ws() else:
+                raise r._err("unterminated json object")
+            if first_c == UInt8(ord("}")):
+                r._pos += 1
+                return rebind_var[T](out_dict^)
             while True:
                 var k = r.read_string()
                 r.consume_byte(UInt8(ord(":")))
-                var matched = False
-                comptime for idx in range(count):
-                    comptime fname = materialize[names[idx]]()
-                    comptime FT = reflect[T].FieldAt[idx].T
-                    comptime assert (
-                        conforms_to(FT, Defaultable)
-                        and conforms_to(FT, Deinitable)
-                        and conforms_to(FT, Movable)
-                    ), (
-                        "JSON struct fields must be Defaultable & Deinitable &"
-                        " Movable"
-                    )
-                    if not matched and k.as_bytes() == fname.as_bytes():
-                        var parsed = read_json_value[
-                            downcast[FT, Defaultable & Deinitable & Movable],
-                            origin,
-                        ](r, depth + 1)
-                        Pointer(
-                            to=reflect[T].field_ref[idx](out)
-                        ).unsafe_bitcast[
-                            downcast[FT, Defaultable & Deinitable & Movable]
-                        ]()[] = (
-                            parsed^
-                        )
-                        seen[idx] = True
-                        matched = True
-                if not matched:
-                    r.skip_value(depth + 1)
-
+                var parsed_v: downcast[V, Deinitable & Movable]
+                try:
+                    parsed_v = read_json_value[
+                        downcast[V, Deinitable & Movable], origin
+                    ](r, depth + 1)
+                except err:
+                    raise _prepend_field_path(err^, k)
+                out_dict[k^] = rebind_var[downcast[V, Copyable & Deinitable]](
+                    parsed_v^
+                )
                 guard case .some(sep) = r.peek_non_ws() else:
-                    raise Rejection.bad_request(
-                        "unterminated json object", WebErrorCode.INVALID_JSON
-                    )
+                    raise r._err("unterminated json object")
                 if sep == UInt8(ord(",")):
                     r._pos += 1
                     continue
                 if sep == UInt8(ord("}")):
                     r._pos += 1
                     break
-                raise Rejection.bad_request(
-                    "expected ',' or '}' in json object",
-                    WebErrorCode.INVALID_JSON,
+                raise r._err("expected ',' or '}' in json object")
+            return rebind_var[T](out_dict^)
+        raise r._err("unsupported dict json type")
+    elif _is_array_json_type[T]():
+        if depth + 1 > r._max_depth:
+            raise r._err("json max depth exceeded")
+        r.consume_byte(UInt8(ord("[")))
+        comptime if conforms_to(T, IterableOwned):
+            comptime Elem = downcast[T, IterableOwned].IteratorOwnedType.Element
+            comptime assert conforms_to(Elem, Deinitable) and conforms_to(
+                Elem, Movable
+            ), "Array[E, N] element must be Deinitable & Movable"
+            comptime esz = size_of[Elem]()
+            comptime count = (size_of[T]() // esz) if esz > 0 else 0
+            var uninit = MaybeUninit[T]()
+            var base_ptr = uninit.unsafe_ptr().unsafe_bitcast[
+                downcast[Elem, Deinitable & Movable]
+            ]()
+            var init_count = 0
+            try:
+                for i in range(count):
+                    if i > 0:
+                        r.consume_byte(UInt8(ord(",")))
+                    try:
+                        var item = read_json_value[
+                            downcast[Elem, Deinitable & Movable], origin
+                        ](r, depth + 1)
+                        base_ptr.unsafe_offset(i).unsafe_write(item^)
+                        init_count = i + 1
+                    except err:
+                        raise _prepend_index_path(err^, i)
+                r.consume_byte(UInt8(ord("]")))
+            except err:
+                for j in range(init_count):
+                    base_ptr.unsafe_offset(j).unsafe_deinit_pointee()
+                forget_deinit(uninit^)
+                raise err^
+            return uninit^.unsafe_assume_init()
+        raise r._err("unsupported array json type")
+    elif conforms_to(T, __TupleLike):
+        if depth + 1 > r._max_depth:
+            raise r._err("json max depth exceeded")
+        r.consume_byte(UInt8(ord("[")))
+        comptime Elems = TypeList[
+            Trait=AnyType, downcast[T, __TupleLike].__element_types
+        ]()
+        var uninit = MaybeUninit[T]()
+        var init_count = 0
+        try:
+            comptime for idx in range(Elems.length):
+                comptime ET = Elems[idx]
+                comptime assert conforms_to(ET, Deinitable) and conforms_to(
+                    ET, Movable
+                ), "JSON Tuple elements must be Deinitable & Movable"
+                comptime if idx > 0:
+                    r.consume_byte(UInt8(ord(",")))
+                try:
+                    var elem = read_json_value[
+                        downcast[ET, Deinitable & Movable], origin
+                    ](r, depth + 1)
+                    ref slot = uninit.unsafe_ptr().unsafe_bitcast[
+                        downcast[T, __TupleLike]
+                    ]()[][idx]
+                    MutPointer(to=slot).unsafe_bitcast[
+                        downcast[ET, Deinitable & Movable]
+                    ]().unsafe_write(elem^)
+                    init_count = idx + 1
+                except err:
+                    raise _prepend_index_path(err^, idx)
+            r.consume_byte(UInt8(ord("]")))
+        except err:
+            comptime for idx in range(Elems.length):
+                comptime ET = Elems[idx]
+                comptime assert conforms_to(ET, Deinitable) and conforms_to(
+                    ET, Movable
                 )
-
-        comptime for idx in range(count):
-            comptime FT = reflect[T].FieldAt[idx].T
-            comptime if not _is_optional_json_type[FT]():
-                if not seen[idx]:
-                    raise Rejection.simple(
-                        StatusCode.UNPROCESSABLE_CONTENT,
-                        WebErrorCode.INVALID_JSON,
-                        "missing required json field",
-                    )
-        return out^
-    else:
-        raise Rejection.bad_request(
-            "unsupported json type", WebErrorCode.INVALID_JSON
+                if idx < init_count:
+                    ref slot = uninit.unsafe_ptr().unsafe_bitcast[
+                        downcast[T, __TupleLike]
+                    ]()[][idx]
+                    MutPointer(to=slot).unsafe_bitcast[
+                        downcast[ET, Deinitable & Movable]
+                    ]().unsafe_deinit_pointee()
+            forget_deinit(uninit^)
+            raise err^
+        return uninit^.unsafe_assume_init()
+    elif conforms_to(T, EnumLike):
+        comptime E = downcast[T, EnumLike]
+        comptime assert E._enum_has_no_payloads and E._enum_is_exhaustive, (
+            "JSON reflection supports exhaustive fieldless __enum only;"
+            " implement JsonCodec for payload or open enums"
         )
+        comptime case_names = ParameterList[E._enum_case_names]()
+        comptime assert (
+            len(case_names) > 0
+        ), "cannot deserialize empty fieldless __enum"
+        var start, end_q, has_escape = r._scan_string_fast()
+        var matched_disc = -1
+        if not has_escape:
+            var sp = r._data.unsafe_subspan(offset=start, length=end_q - start)
+            comptime for i in range(len(case_names)):
+                comptime cname = StaticString(case_names[i])
+                if matched_disc < 0 and sp == cname.as_bytes():
+                    matched_disc = i
+        else:
+            var s = r._unescape_string(start, end_q)
+            var sp = s.as_bytes()
+            comptime for i in range(len(case_names)):
+                comptime cname = StaticString(case_names[i])
+                if matched_disc < 0 and sp == cname.as_bytes():
+                    matched_disc = i
+        if matched_disc < 0:
+            raise r._err_at(
+                start,
+                "unknown json enum variant",
+                StatusCode.UNPROCESSABLE_CONTENT,
+            )
+        var uninit = MaybeUninit[T]()
+        comptime if size_of[T]() == 0:
+            pass
+        elif size_of[T]() == 1:
+            uninit.unsafe_ptr().unsafe_bitcast[UInt8]().unsafe_write(
+                UInt8(matched_disc)
+            )
+        elif size_of[T]() == 2:
+            uninit.unsafe_ptr().unsafe_bitcast[UInt16]().unsafe_write(
+                UInt16(matched_disc)
+            )
+        elif size_of[T]() == 4:
+            uninit.unsafe_ptr().unsafe_bitcast[UInt32]().unsafe_write(
+                UInt32(matched_disc)
+            )
+        elif size_of[T]() == 8:
+            uninit.unsafe_ptr().unsafe_bitcast[UInt64]().unsafe_write(
+                UInt64(matched_disc)
+            )
+        else:
+            comptime assert False, "unsupported fieldless __enum size"
+        return uninit^.unsafe_assume_init()
+    elif reflect[T].is_struct():
+        if depth + 1 > r._max_depth:
+            raise r._err("json max depth exceeded")
+        r.consume_byte(UInt8(ord("{")))
+        comptime count = reflect[T].field_count()
+        comptime names = reflect[T].field_names()
+        var uninit = MaybeUninit[T]()
+        var seen = Array[Bool, count](fill=False)
+
+        try:
+            guard case .some(first_c) = r.peek_non_ws() else:
+                raise r._err("unterminated json object")
+            if first_c == UInt8(ord("}")):
+                r._pos += 1
+            else:
+                while True:
+                    var k_start, k_end, k_has_esc = r._scan_string_fast()
+                    r.consume_byte(UInt8(ord(":")))
+                    var matched = False
+                    if not k_has_esc:
+                        var k_sp = r._data.unsafe_subspan(
+                            offset=k_start, length=k_end - k_start
+                        )
+                        comptime for idx in range(count):
+                            comptime fname = materialize[names[idx]]()
+                            comptime FT = reflect[T].FieldAt[idx].T
+                            comptime assert conforms_to(
+                                FT, Deinitable
+                            ) and conforms_to(
+                                FT, Movable
+                            ), "JSON struct fields must be Deinitable & Movable"
+                            if not matched and k_sp == fname.as_bytes():
+                                var parsed: downcast[FT, Deinitable & Movable]
+                                try:
+                                    parsed = read_json_value[
+                                        downcast[FT, Deinitable & Movable],
+                                        origin,
+                                    ](r, depth + 1)
+                                except err:
+                                    raise _prepend_field_path(err^, fname)
+                                var fptr = MutPointer(
+                                    to=reflect[T].field_ref[idx](
+                                        uninit.unsafe_ptr()[]
+                                    )
+                                ).unsafe_bitcast[
+                                    downcast[FT, Deinitable & Movable]
+                                ]()
+                                if seen[idx]:
+                                    fptr.unsafe_deinit_pointee()
+                                fptr.unsafe_write(parsed^)
+                                seen[idx] = True
+                                matched = True
+                    else:
+                        var k_str = r._unescape_string(k_start, k_end)
+                        var k_sp = k_str.as_bytes()
+                        comptime for idx in range(count):
+                            comptime fname = materialize[names[idx]]()
+                            comptime FT = reflect[T].FieldAt[idx].T
+                            comptime assert conforms_to(
+                                FT, Deinitable
+                            ) and conforms_to(
+                                FT, Movable
+                            ), "JSON struct fields must be Deinitable & Movable"
+                            if not matched and k_sp == fname.as_bytes():
+                                var parsed: downcast[FT, Deinitable & Movable]
+                                try:
+                                    parsed = read_json_value[
+                                        downcast[FT, Deinitable & Movable],
+                                        origin,
+                                    ](r, depth + 1)
+                                except err:
+                                    raise _prepend_field_path(err^, fname)
+                                var fptr = MutPointer(
+                                    to=reflect[T].field_ref[idx](
+                                        uninit.unsafe_ptr()[]
+                                    )
+                                ).unsafe_bitcast[
+                                    downcast[FT, Deinitable & Movable]
+                                ]()
+                                if seen[idx]:
+                                    fptr.unsafe_deinit_pointee()
+                                fptr.unsafe_write(parsed^)
+                                seen[idx] = True
+                                matched = True
+                    if not matched:
+                        r.skip_value(depth + 1)
+
+                    guard case .some(sep) = r.peek_non_ws() else:
+                        raise r._err("unterminated json object")
+                    if sep == UInt8(ord(",")):
+                        r._pos += 1
+                        continue
+                    if sep == UInt8(ord("}")):
+                        r._pos += 1
+                        break
+                    raise r._err("expected ',' or '}' in json object")
+
+            # Verify required fields and default omitted Optional[V] fields to None.
+            comptime for idx in range(count):
+                comptime FT = reflect[T].FieldAt[idx].T
+                comptime fname = materialize[names[idx]]()
+                comptime if _is_optional_json_type[FT]():
+                    if not seen[idx]:
+                        comptime OptElem = downcast[
+                            FT, IterableOwned
+                        ].IteratorOwnedType.Element
+                        var empty_opt = Optional[OptElem]()
+                        MutPointer(
+                            to=reflect[T].field_ref[idx](uninit.unsafe_ptr()[])
+                        ).unsafe_bitcast[Optional[OptElem]]().unsafe_write(
+                            empty_opt^
+                        )
+                        seen[idx] = True
+                else:
+                    if not seen[idx]:
+                        raise r._err_field(
+                            fname,
+                            "missing required json field",
+                            StatusCode.UNPROCESSABLE_CONTENT,
+                        )
+        except err:
+            _destroy_partial_struct(uninit, seen)
+            forget_deinit(uninit^)
+            raise err^
+
+        return uninit^.unsafe_assume_init()
+    else:
+        raise r._err("unsupported json type")
 
 
 # ===-----------------------------------------------------------------------===#
@@ -1151,9 +1631,9 @@ def is_json_content_type(ct: Span[UInt8, _]) -> Bool:
 # ===-----------------------------------------------------------------------===#
 
 
-struct Json[T: Defaultable & Deinitable & Movable](
+struct Json[T: Deinitable & Movable](
     Copyable where conforms_to(T, Copyable),
-    Defaultable,
+    Defaultable where conforms_to(T, Defaultable),
     Deinitable,
     FromRequest,
     IntoResponse,
@@ -1167,8 +1647,9 @@ struct Json[T: Defaultable & Deinitable & Movable](
     var value: Self.T
 
     @inline(.always)
-    def __init__(out self):
-        self.value = Self.T()
+    def __init__(out self) where conforms_to(Self.T, Defaultable):
+        var v = downcast[Self.T, Defaultable & Deinitable & Movable]()
+        self.value = rebind_var[Self.T](v^)
 
     @inline(.always)
     def __init__(out self, var value: Self.T):
@@ -1209,11 +1690,9 @@ struct Json[T: Defaultable & Deinitable & Movable](
             raise Rejection.unsupported_media_type(
                 "expected Content-Type: application/json"
             )
-        var limit = parts.body_limit
-        if limit > JSON_DEFAULT_MAX_BYTES:
-            limit = JSON_DEFAULT_MAX_BYTES
+        var limit = parts.effective_json_limit()
         var raw = check_content_length_and_collect(io, parts, body^, limit)
-        return Self.from_bytes(raw.as_span(), JSON_DEFAULT_MAX_DEPTH)
+        return Self.from_bytes(raw.as_span(), parts.limits.json_max_depth)
 
     @inline(.always)
     def write_into_buf(self, mut buf: BytesMut):

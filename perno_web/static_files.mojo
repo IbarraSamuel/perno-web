@@ -4,6 +4,7 @@ from std.collections import Array, List, Span
 from std.memory import (
     Allocation,
     ArcPointer,
+    ImmPointer,
     Layout,
     MutOpaquePointer,
     MutPointer,
@@ -31,6 +32,7 @@ from perno_http.method import Method
 from perno_http.request import Request
 from perno_http.response import Response
 from perno_http.status import StatusCode
+from perno_http.uri import Uri
 from perno_web.error import Rejection, WebError, WebErrorCode
 from perno_web.extract import (
     ShardStreamTracker,
@@ -738,6 +740,40 @@ def _is_not_modified(headers: HeaderMap, etag: Bytes, mtime_ns: Int64) -> Bool:
     return False
 
 
+def _is_weak_etag_span(sp: Span[UInt8, _]) -> Bool:
+    return (
+        len(sp) >= 2
+        and (sp[0] == UInt8(ord("W")) or sp[0] == UInt8(ord("w")))
+        and sp[1] == UInt8(ord("/"))
+    )
+
+
+def _if_range_matches(headers: HeaderMap, etag: Bytes, mtime_ns: Int64) -> Bool:
+    """Validates RFC 9110 §13.1.5 `If-Range` precondition (returns `True` if Range applies).
+    """
+    var ir_opt = headers.get_span(HeaderId.IF_RANGE)
+    if not ir_opt:
+        return True
+    var ir_sp = _trim_ows(ir_opt.value())
+    if len(ir_sp) == 0:
+        return False
+    # Entity-tag form: strong comparison ONLY; weak ETags MUST NOT match.
+    if ir_sp[0] == UInt8(ord('"')) or _is_weak_etag_span(ir_sp):
+        if _is_weak_etag_span(ir_sp):
+            return False
+        var srv_sp = etag.as_span()
+        if _is_weak_etag_span(srv_sp):
+            return False
+        return ir_sp == srv_sp
+    # HTTP-date form: exact match against Last-Modified timestamp (seconds).
+    if case .some(ir_secs) = _parse_http_date(ir_sp):
+        var file_secs = UInt64(
+            mtime_ns // Int64(1_000_000_000)
+        ) if mtime_ns > 0 else UInt64(0)
+        return file_secs == ir_secs
+    return False
+
+
 comptime _RANGE_NONE: UInt8 = 0
 comptime _RANGE_PARTIAL: UInt8 = 1
 comptime _RANGE_UNSATISFIABLE: UInt8 = 2
@@ -964,16 +1000,36 @@ def _file_stream_producer(
     var sent: Int64 = 0
     var failed = False
 
+    var chunk_sz = ctx[].chunk_size if ctx[].chunk_size >= 1024 else 65536
+    var needed_chunks = Int(
+        (ctx[].total_len + Int64(chunk_sz) - Int64(1)) // Int64(chunk_sz)
+    )
+    var ring_n = 4 if needed_chunks > 4 else needed_chunks
+    if ring_n < 1:
+        ring_n = 1
+    var slabs = List[BytesMut](capacity=ring_n)
+    for _ in range(ring_n):
+        slabs.append(BytesMut(capacity=chunk_sz))
+    var slab_idx = 0
+
     while sent < ctx[].total_len:
         if ctx[].aborted or ctx[].stop.stop_requested() or ctx[].slot[].aborted:
             break
         var rem = ctx[].total_len - sent
-        var want = (
-            Int(rem) if rem < Int64(ctx[].chunk_size) else ctx[].chunk_size
+        var want = Int(rem) if rem < Int64(chunk_sz) else chunk_sz
+        var bm_ptr = Pointer(to=slabs[slab_idx]).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        slab_idx += 1
+        if slab_idx >= ring_n:
+            slab_idx = 0
+        bm_ptr[].clear()
+        if bm_ptr[].spare_capacity() < want:
+            bm_ptr[].reserve(want)
+        bm_ptr[].set_len(want)
+        var dst_ptr = (
+            bm_ptr[].unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
         )
-        var bm = BytesMut(capacity=want)
-        bm.set_len(want)
-        var dst_ptr = bm.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](dst_ptr)
@@ -992,8 +1048,8 @@ def _file_stream_producer(
             if sent < ctx[].total_len:
                 failed = True
             break
-        bm.truncate(n)
-        var chunk = bm^.freeze()
+        bm_ptr[].truncate(n)
+        var chunk = bm_ptr[].split_to(n).freeze()
         if ctx[].aborted or ctx[].stop.stop_requested() or ctx[].slot[].aborted:
             break
         try:
@@ -1057,7 +1113,8 @@ def _serve_validated_file[
     I: Io
 ](
     mut io: I,
-    req: Request,
+    ref method: Method,
+    ref headers: HeaderMap,
     tok: StopToken,
     file_path: String,
     meta: FileMetadata,
@@ -1069,7 +1126,7 @@ def _serve_validated_file[
         MutPointer[ShardStreamTracker, MutUntrackedOrigin]
     ] = None,
 ) raises Rejection -> Response:
-    if req.method != Method.GET and req.method != Method.HEAD:
+    if method != Method.GET and method != Method.HEAD:
         return Rejection.method_not_allowed(String("GET, HEAD")).into_response()
 
     var total_len = meta.size if meta.size >= 0 else Int64(0)
@@ -1081,7 +1138,7 @@ def _serve_validated_file[
     var ctype_bytes = Bytes.copy_from(ctype_str.as_bytes())
 
     # Conditional 304 Not Modified
-    if _is_not_modified(req.headers, etag, meta.mtime_ns):
+    if _is_not_modified(headers, etag, meta.mtime_ns):
         var hdrs = HeaderMap()
         hdrs.append_validated(HeaderId.ETAG, Bytes(), etag^)
         hdrs.append_validated(HeaderId.LAST_MODIFIED, Bytes(), last_mod^)
@@ -1094,8 +1151,12 @@ def _serve_validated_file[
             status=StatusCode.NOT_MODIFIED, headers=hdrs^, body=Body.empty()
         )
 
-    # Byte Range handling
-    var range_res = _parse_byte_range(req.headers, total_len)
+    # RFC 9110 §13.1.5 If-Range precondition before Byte Range handling
+    var range_res: _RangeResult
+    if _if_range_matches(headers, etag, meta.mtime_ns):
+        range_res = _parse_byte_range(headers, total_len)
+    else:
+        range_res = _RangeResult(_RANGE_NONE, 0, 0)
     if range_res.kind == _RANGE_UNSATISFIABLE:
         var rej = Rejection.range_not_satisfiable(total_len).into_response()
         rej.headers.append_validated(
@@ -1143,7 +1204,7 @@ def _serve_validated_file[
         except:
             pass
 
-    if req.method == Method.HEAD or serve_len == 0:
+    if method == Method.HEAD or serve_len == 0:
         return Response(status=status, headers=hdrs^, body=Body.empty())
 
     var opened: File
@@ -1376,7 +1437,8 @@ struct ServeFile(Copyable, Deinitable, Movable, Send, Service):
     ](
         self,
         mut io: I,
-        req: Request,
+        ref method: Method,
+        ref headers: HeaderMap,
         tok: StopToken,
         tracker: Optional[
             MutPointer[ShardStreamTracker, MutUntrackedOrigin]
@@ -1403,7 +1465,8 @@ struct ServeFile(Copyable, Deinitable, Movable, Send, Service):
             raise Rejection.not_found()
         return _serve_validated_file(
             io,
-            req,
+            method,
+            headers,
             tok,
             self.file_path,
             meta,
@@ -1421,22 +1484,24 @@ struct ServeFile(Copyable, Deinitable, Movable, Send, Service):
     ) raises HttpError -> Response:
         req.take_body().abort()
         try:
-            return self._serve(io, req, tok, None)
+            return self._serve(io, req.method, req.headers, tok, None)
         except rej:
             return rej^.into_response()
 
     def handle_context(self, mut ctx: WebContext[WebIo]) -> Response:
         var tracker = ctx.stream_tracker()
         var tok = ctx.stop_token.copy()
-        var req = Request(
-            method=ctx.parts.method.copy(),
-            uri=ctx.parts.uri.copy(),
-            version=ctx.parts.version,
-            headers=ctx.parts.headers.copy(),
-        )
         _ = ctx.take_body().abort()
+        var method_ptr = ImmPointer(to=ctx.parts.method).unsafe_origin_cast[
+            ImmUntrackedOrigin
+        ]()
+        var hdrs_ptr = ImmPointer(to=ctx.parts.headers).unsafe_origin_cast[
+            ImmUntrackedOrigin
+        ]()
         try:
-            return self._serve(ctx.io_ref(), req, tok, tracker)
+            return self._serve(
+                ctx.io_ref(), method_ptr[], hdrs_ptr[], tok, tracker
+            )
         except rej:
             return rej^.into_response()
 
@@ -1560,14 +1625,16 @@ struct ServeDir(Copyable, Deinitable, Movable, Send, Service):
     ](
         self,
         mut io: I,
-        req: Request,
+        ref method: Method,
+        ref headers: HeaderMap,
+        ref uri: Uri,
         tok: StopToken,
         rel_override: Optional[String] = None,
         tracker: Optional[
             MutPointer[ShardStreamTracker, MutUntrackedOrigin]
         ] = None,
     ) raises Rejection -> Response:
-        if req.method != Method.GET and req.method != Method.HEAD:
+        if method != Method.GET and method != Method.HEAD:
             return Rejection.method_not_allowed(
                 String("GET, HEAD")
             ).into_response()
@@ -1576,7 +1643,7 @@ struct ServeDir(Copyable, Deinitable, Movable, Send, Service):
         if case .some(ref ov) = rel_override:
             rel_str = ov
         else:
-            var path_bytes = req.uri.path()
+            var path_bytes = uri.path()
             rel_str = self._effective_rel_path(
                 StringSpan(unsafe_from_utf8=path_bytes.as_span())
             )
@@ -1598,7 +1665,8 @@ struct ServeDir(Copyable, Deinitable, Movable, Send, Service):
         )
         return _serve_validated_file(
             io,
-            req,
+            method,
+            headers,
             tok,
             final_path,
             meta,
@@ -1616,28 +1684,41 @@ struct ServeDir(Copyable, Deinitable, Movable, Send, Service):
     ) raises HttpError -> Response:
         req.take_body().abort()
         try:
-            return self._serve(io, req, tok, None, None)
+            return self._serve(
+                io, req.method, req.headers, req.uri, tok, None, None
+            )
         except rej:
             return rej^.into_response()
 
     def handle_context(self, mut ctx: WebContext[WebIo]) -> Response:
         var tracker = ctx.stream_tracker()
         var tok = ctx.stop_token.copy()
-        var req = Request(
-            method=ctx.parts.method.copy(),
-            uri=ctx.parts.uri.copy(),
-            version=ctx.parts.version,
-            headers=ctx.parts.headers.copy(),
-        )
         _ = ctx.take_body().abort()
-        var path_bytes = req.uri.path()
+        var path_bytes = ctx.parts.uri.path()
         var ov: Optional[String] = None
         if case .some(raw_sp) = ctx.parts.path_params.get_raw_span(
             "path", path_bytes
         ):
             ov = Optional(String(unsafe_from_utf8=raw_sp))
+        var method_ptr = ImmPointer(to=ctx.parts.method).unsafe_origin_cast[
+            ImmUntrackedOrigin
+        ]()
+        var hdrs_ptr = ImmPointer(to=ctx.parts.headers).unsafe_origin_cast[
+            ImmUntrackedOrigin
+        ]()
+        var uri_ptr = ImmPointer(to=ctx.parts.uri).unsafe_origin_cast[
+            ImmUntrackedOrigin
+        ]()
         try:
-            return self._serve(ctx.io_ref(), req, tok, ov, tracker)
+            return self._serve(
+                ctx.io_ref(),
+                method_ptr[],
+                hdrs_ptr[],
+                uri_ptr[],
+                tok,
+                ov,
+                tracker,
+            )
         except rej:
             return rej^.into_response()
 
@@ -1651,16 +1732,25 @@ struct ServeDir(Copyable, Deinitable, Movable, Send, Service):
         def _h_root(mut ctx: WebContext[WebIo]) {var d_arc1} -> Response:
             var tracker = ctx.stream_tracker()
             var tok = ctx.stop_token.copy()
-            var req = Request(
-                method=ctx.parts.method.copy(),
-                uri=ctx.parts.uri.copy(),
-                version=ctx.parts.version,
-                headers=ctx.parts.headers.copy(),
-            )
             _ = ctx.take_body().abort()
+            var method_ptr = ImmPointer(to=ctx.parts.method).unsafe_origin_cast[
+                ImmUntrackedOrigin
+            ]()
+            var hdrs_ptr = ImmPointer(to=ctx.parts.headers).unsafe_origin_cast[
+                ImmUntrackedOrigin
+            ]()
+            var uri_ptr = ImmPointer(to=ctx.parts.uri).unsafe_origin_cast[
+                ImmUntrackedOrigin
+            ]()
             try:
                 return d_arc1[]._serve(
-                    ctx.io_ref(), req, tok, Optional(String("/")), tracker
+                    ctx.io_ref(),
+                    method_ptr[],
+                    hdrs_ptr[],
+                    uri_ptr[],
+                    tok,
+                    Optional(String("/")),
+                    tracker,
                 )
             except rej:
                 return rej^.into_response()

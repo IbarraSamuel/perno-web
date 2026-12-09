@@ -22,7 +22,6 @@ from perno_web.scratch import ResponseScratchPool
 # ===-----------------------------------------------------------------------===#
 
 
-@fieldwise_init
 struct WebLimitsConfig(
     Copyable, Defaultable, Movable, Send, TrivialRegisterPassable
 ):
@@ -41,17 +40,29 @@ struct WebLimitsConfig(
     var multipart_max_field_bytes: Int
 
     @inline(.always)
-    def __init__(out self):
-        self.max_body_bytes = 4 * 1024 * 1024
-        self.json_max_bytes = 2 * 1024 * 1024
-        self.json_max_depth = 64
-        self.form_max_bytes = 2 * 1024 * 1024
-        self.form_max_fields = 1024
-        self.multipart_max_bytes = 32 * 1024 * 1024
-        self.multipart_max_parts = 128
-        self.multipart_max_part_headers = 32
-        self.multipart_max_part_header_bytes = 8192
-        self.multipart_max_field_bytes = 1024 * 1024
+    def __init__(
+        out self,
+        max_body_bytes: Int = 4 * 1024 * 1024,
+        json_max_bytes: Int = 2 * 1024 * 1024,
+        json_max_depth: Int = 64,
+        form_max_bytes: Int = 2 * 1024 * 1024,
+        form_max_fields: Int = 1024,
+        multipart_max_bytes: Int = 32 * 1024 * 1024,
+        multipart_max_parts: Int = 128,
+        multipart_max_part_headers: Int = 32,
+        multipart_max_part_header_bytes: Int = 8192,
+        multipart_max_field_bytes: Int = 1024 * 1024,
+    ):
+        self.max_body_bytes = max_body_bytes
+        self.json_max_bytes = json_max_bytes
+        self.json_max_depth = json_max_depth
+        self.form_max_bytes = form_max_bytes
+        self.form_max_fields = form_max_fields
+        self.multipart_max_bytes = multipart_max_bytes
+        self.multipart_max_parts = multipart_max_parts
+        self.multipart_max_part_headers = multipart_max_part_headers
+        self.multipart_max_part_header_bytes = multipart_max_part_header_bytes
+        self.multipart_max_field_bytes = multipart_max_field_bytes
 
 
 # ===-----------------------------------------------------------------------===#

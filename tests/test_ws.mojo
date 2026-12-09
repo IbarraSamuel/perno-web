@@ -618,5 +618,63 @@ def test_ws_sim_proactor_echo_ping_close_and_split() raises:
     _ = sim_run(_entry, seed=42, strict_fds=True)
 
 
+def test_ws_simd_masking_all_lengths_and_buffer_reuse() raises:
+    var srv_codec = WsFrameCodec(WsConfig(), is_server=True)
+    var mask: Array[UInt8, 4] = [0xA5, 0x5A, 0xF0, 0x0F]
+    var lengths = [
+        0,
+        1,
+        2,
+        3,
+        4,
+        7,
+        15,
+        16,
+        17,
+        31,
+        32,
+        33,
+        63,
+        64,
+        65,
+        125,
+        126,
+        127,
+        257,
+        1024,
+    ]
+    var wire = BytesMut(capacity=2048)
+    for n in lengths:
+        var payload = List[UInt8](capacity=n)
+        for i in range(n):
+            payload.append(UInt8((i * 13 + 7) & 0xFF))
+        wire.clear()
+        WsFrameCodec.encode_frame(
+            wire, True, WS_OPCODE_BINARY, Span(payload), Optional(mask.copy())
+        )
+        srv_codec.feed(wire.as_span())
+        var msg_opt = srv_codec.next_message()
+        assert_true(Bool(msg_opt))
+        var msg = msg_opt.unsafe_take()
+        assert_true(msg.is_binary())
+        assert_equal(msg.as_bytes(), Span(payload))
+
+    # 50 steady-state repeated masked frames reusing _payload_slab
+    var msg_txt = "0123456789abcdefghijklmnopqrstuvwxyz!@#$%^&*()"
+    for _ in range(50):
+        wire.clear()
+        WsFrameCodec.encode_frame(
+            wire,
+            True,
+            WS_OPCODE_TEXT,
+            msg_txt.as_bytes(),
+            Optional(mask.copy()),
+        )
+        srv_codec.feed(wire.as_span())
+        var m_opt = srv_codec.next_message()
+        var m = m_opt.unsafe_take()
+        assert_equal(m.as_text(), msg_txt)
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

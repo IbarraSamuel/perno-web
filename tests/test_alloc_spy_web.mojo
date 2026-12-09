@@ -6,6 +6,7 @@ Asserts `count() == 0` and `thread_count() == 0` across >= 500 steady-state requ
   3. Pooled `Json[T]` responses via `PooledIntoResponse` / `ResponseScratchPool`
 """
 
+from std.collections import Array
 from std.memory import MutPointer, Pointer
 from std.testing import TestSuite, assert_equal, assert_true
 
@@ -17,7 +18,7 @@ from perno import (
     StopToken,
     TcpListener,
 )
-from perno.bytes import Bytes
+from perno.bytes import Bytes, BytesMut
 from perno.core.traits import Send
 from perno.io.traits import Io, IoGroup
 from perno.sched import RuntimeApp
@@ -34,7 +35,7 @@ from perno_http import (
     StatusCode,
     Uri,
 )
-from perno_web.extract import Path, State
+from perno_web.extract import Path, State, StateRef
 from perno_web.json import Json
 from perno_web.middleware import (
     BodyLimitLayer,
@@ -42,7 +43,8 @@ from perno_web.middleware import (
     SecurityHeadersLayer,
     TraceLayer,
 )
-from perno_web.router import App
+from perno_web.router import App, Router
+from perno_web.ws import WS_OPCODE_TEXT, WsConfig, WsFrameCodec
 from tests.support.alloc_spy_guard import AllocSpy
 
 
@@ -63,11 +65,25 @@ struct _SpyPath(Defaultable, Deinitable, Movable):
 
 
 @fieldwise_init
-struct _UserJsonOut(Defaultable, Deinitable, Movable):
+struct _UserJsonOut(Deinitable, Movable):
     var org: String
     var id: Int
+    var score: Float64
     var ok: Bool
     var tag: StaticString
+
+
+__enum _SpyRole(Copyable, Deinitable, Equatable, Movable):
+    case Admin
+    case User
+
+
+@fieldwise_init
+struct _SpyStrictIn(Deinitable, Movable):
+    var id: Int64
+    var score: Float64
+    var role: _SpyRole
+    var active: Bool
 
 
 def _health_handler() -> StaticString:
@@ -75,10 +91,16 @@ def _health_handler() -> StaticString:
 
 
 def _radix_state_json_handler(
-    var p: Path[_SpyPath], var st: State[_SpyState]
+    var p: Path[_SpyPath], var st: StateRef[_SpyState]
 ) -> Json[_UserJsonOut]:
     return Json(
-        _UserJsonOut(p.value.org.copy(), p.value.id, True, st.value.tag)
+        _UserJsonOut(
+            p.value.org.copy(),
+            p.value.id,
+            3.141592653589793,
+            True,
+            st.get().tag,
+        )
     )
 
 
@@ -91,10 +113,14 @@ def _build_hot_service() raises -> (
         | TraceLayer()
     )
 ):
+    var sub = Router()
+    sub.get("/users/{id}", _radix_state_json_handler)
+    sub.layer(SecurityHeadersLayer())
+
     var app = App()
-    app.with_state(_SpyState(1, "v1"))
+    app.with_state(_SpyState(1, "v1-long-tag-for-simd-escaping-check"))
     app.get("/health", _health_handler)
-    app.get("/orgs/{org}/users/{id}", _radix_state_json_handler)
+    app.nest("/orgs/{org}", sub^)
     return (
         app^.into_service()
         | RequestIdLayer()
@@ -411,6 +437,79 @@ def test_web_hot_path_zero_alloc() raises:
     )
     var cfg = RuntimeConfig(num_p_shards=1)
     assert_true(with_default_runtime(app, cfg))
+
+
+def test_upgraded_json_and_ws_codec_zero_alloc() raises:
+    var spy = AllocSpy()
+    var payload = (
+        '{"id":9876543210,"score":1.23456789012345e-42,"role":"Admin",'
+        '"active":true,"ignored":{"nested":[1,2,3,"skip-me-without-alloc"]}}'
+    )
+    var out_buf = BytesMut(capacity=512)
+    var ws_wire = BytesMut(capacity=512)
+    var ws_codec = WsFrameCodec(WsConfig(), is_server=True)
+    var ws_mask: Array[UInt8, 4] = [0x37, 0xFA, 0x21, 0x3D]
+    var ws_txt = "zero-alloc-simd-unmask-websocket-frame-payload-steady-state!"
+
+    # Warmup
+    for _ in range(8):
+        var j = Json[_SpyStrictIn].from_bytes(payload.as_bytes())
+        out_buf.clear()
+        j.write_into_buf(out_buf)
+        ws_wire.clear()
+        WsFrameCodec.encode_frame(
+            ws_wire,
+            True,
+            WS_OPCODE_TEXT,
+            ws_txt.as_bytes(),
+            Optional(ws_mask.copy()),
+        )
+        ws_codec.feed(ws_wire.as_span())
+        _ = ws_codec.next_message()
+
+    if spy.active:
+        spy.reset()
+
+    for _ in range(200):
+        var j = Json[_SpyStrictIn].from_bytes(payload.as_bytes())
+        assert_equal(j.value.id, Int64(9876543210))
+        out_buf.clear()
+        j.write_into_buf(out_buf)
+        ws_wire.clear()
+        WsFrameCodec.encode_frame(
+            ws_wire,
+            True,
+            WS_OPCODE_TEXT,
+            ws_txt.as_bytes(),
+            Optional(ws_mask.copy()),
+        )
+        ws_codec.feed(ws_wire.as_span())
+        var m_opt = ws_codec.next_message()
+        var m = m_opt.unsafe_take()
+        assert_equal(len(m.as_bytes()), ws_txt.byte_length())
+        _ = m^
+
+    if spy.active:
+        var cnt = spy.count()
+        var tcnt = spy.thread_count()
+        if cnt != UInt64(0) or tcnt != UInt64(0):
+            spy.dump_recent()
+        assert_equal(
+            cnt,
+            UInt64(0),
+            (
+                "Upgraded JSON serde + WS SIMD unmask steady-state must hit 0"
+                " allocs"
+            ),
+        )
+        assert_equal(
+            tcnt,
+            UInt64(0),
+            (
+                "Upgraded JSON serde + WS SIMD unmask steady-state must hit 0"
+                " thread allocs"
+            ),
+        )
 
 
 def main() raises:

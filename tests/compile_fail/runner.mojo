@@ -113,5 +113,23 @@ def test_fail_from_request_in_parts_slot() raises:
     )
 
 
+def test_fail_shard_state_factory_non_send() raises:
+    _run_compile_fail(
+        "tests/compile_fail/fail_shard_state_factory_non_send.mojo",
+        "/tmp/perno_web_cf_shard_state_factory_non_send",
+        "with_shard_state",
+        "error:",
+    )
+
+
+def test_fail_multipart_field_origin() raises:
+    _run_compile_fail(
+        "tests/compile_fail/fail_multipart_field_origin.mojo",
+        "/tmp/perno_web_cf_multipart_field_origin",
+        "error:",
+        "mp",
+    )
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

@@ -22,7 +22,7 @@ from perno_web.extract import (
     WebIo,
     _is_optional_query_type,
     _parse_scalar_field,
-    _try_assign_optional_query,
+    _try_assign_optional_scalar,
     check_content_length_and_collect,
     parse_decimal_int,
     percent_decode_span,
@@ -284,7 +284,12 @@ struct Form[T: Defaultable & Deinitable & Movable](
                                     List[String]
                                 ]()[].append(v_dec^)
                             elif _is_optional_query_type[FT]():
-                                _ = _try_assign_optional_query(v_sp, dst_ptr[])
+                                _ = _try_assign_optional_scalar(
+                                    v_sp,
+                                    True,
+                                    WebErrorCode.INVALID_FORM,
+                                    dst_ptr[],
+                                )
                             else:
                                 _parse_scalar_field(
                                     v_sp,
@@ -321,11 +326,9 @@ struct Form[T: Defaultable & Deinitable & Movable](
             raise Rejection.unsupported_media_type(
                 "expected Content-Type: application/x-www-form-urlencoded"
             )
-        var limit = parts.body_limit
-        if limit > FORM_DEFAULT_MAX_BYTES:
-            limit = FORM_DEFAULT_MAX_BYTES
+        var limit = parts.effective_form_limit()
         var raw = check_content_length_and_collect(io, parts, body^, limit)
-        return Self.from_bytes(raw.as_span(), FORM_DEFAULT_MAX_FIELDS)
+        return Self.from_bytes(raw.as_span(), parts.limits.form_max_fields)
 
 
 # ===-----------------------------------------------------------------------===#
@@ -1132,18 +1135,21 @@ struct UploadedFile(Copyable, Defaultable, Deinitable, Movable, Send):
         self.data = copy.data.copy()
 
 
-struct MultipartField(Deinitable, Movable):
+struct MultipartField[origin: MutOrigin](Deinitable, Movable):
     """Streaming view over a single multipart part (`read_chunk()`, `bytes()`, `text()`, `into_uploaded_file()`).
+
+    Bound to the owning `Multipart`'s mutable origin so the parent cannot be dropped
+    or moved while a field view is active.
     """
 
-    var _mp: MutPointer[Multipart, MutUntrackedOrigin]
+    var _mp: MutPointer[Multipart, Self.origin]
     var meta: MultipartPartMeta
     var _eof: Bool
 
     @doc_hidden
     def __init__(
         out self,
-        mp: MutPointer[Multipart, MutUntrackedOrigin],
+        mp: MutPointer[Multipart, Self.origin],
         var meta: MultipartPartMeta,
     ):
         self._mp = mp
@@ -1305,7 +1311,9 @@ struct Multipart(Deinitable, FromRequest, Movable):
             # KIND_NEED_MORE
             self._pump_feed()
 
-    def next_field(mut self) raises Rejection -> Optional[MultipartField]:
+    def next_field(
+        mut self,
+    ) raises Rejection -> Optional[MultipartField[origin_of(self)]]:
         """Advances to the next multipart field/file without buffering prior parts in memory.
         """
         if self._aborted or self._finished:
@@ -1326,10 +1334,7 @@ struct Multipart(Deinitable, FromRequest, Movable):
             if ev.kind == MultipartEvent.KIND_PART_HEADERS:
                 self._in_part = True
                 var meta = ev^.take_meta()
-                var self_ptr = Pointer(to=self).unsafe_origin_cast[
-                    MutUntrackedOrigin
-                ]()
-                return Optional(MultipartField(self_ptr, meta^))
+                return Optional(MultipartField(Pointer(to=self), meta^))
             if ev.kind == MultipartEvent.KIND_FINISHED:
                 self._finished = True
                 return None
@@ -1422,6 +1427,11 @@ struct Multipart(Deinitable, FromRequest, Movable):
     ](
         mut io: I, mut parts: RequestParts, var body: Body
     ) raises Rejection -> Self:
-        return Self.from_request_with_config(
-            io, parts, body^, MultipartConfig()
+        var cfg = MultipartConfig(
+            max_body_bytes=parts.limits.multipart_max_bytes,
+            max_parts=parts.limits.multipart_max_parts,
+            max_part_headers=parts.limits.multipart_max_part_headers,
+            max_part_header_bytes=parts.limits.multipart_max_part_header_bytes,
+            max_field_bytes=parts.limits.multipart_max_field_bytes,
         )
+        return Self.from_request_with_config(io, parts, body^, cfg)

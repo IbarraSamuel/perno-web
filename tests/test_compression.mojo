@@ -34,7 +34,11 @@ from perno_web.compression import (
 )
 from perno_web.error import WebErrorCode
 from perno_web.extract import RawBytes
-from perno_web.middleware import LayeredMakeService, WebStackLayer
+from perno_web.middleware import (
+    BodyLimitLayer,
+    LayeredMakeService,
+    WebStackLayer,
+)
 from perno_web.router import App, Router
 
 
@@ -611,6 +615,103 @@ def test_compression_and_decompression_sim_proactor() raises:
 
     var res = sim_run(_entry, seed=42, strict_fds=True)
     assert_true(res.value)
+
+
+def test_compression_vary_on_uncompressed_and_pooled_state_reuse() raises:
+    var r = Router()
+    r.get("/json", _large_json)
+    r.get("/png", _png_image)
+    var svc = r^.into_service() | CompressionLayer()
+    var io = EagerIo()
+    var tok = StopToken()
+
+    # 1. No Accept-Encoding on compressible /json -> NOT compressed, MUST still emit Vary: Accept-Encoding (RFC 9110 §12.5.5)
+    var r_plain = svc.call(io, Request.get("/json"), tok)
+    assert_equal(r_plain.status, StatusCode.OK)
+    assert_false(r_plain.headers.contains(HeaderId.CONTENT_ENCODING))
+    var vary_plain = List[Bytes]()
+    r_plain.headers.get_all_into(HeaderId.VARY, vary_plain)
+    var has_ae = False
+    for i in range(len(vary_plain)):
+        if vary_plain[i] == Bytes.from_static("Accept-Encoding"):
+            has_ae = True
+    assert_true(has_ae)
+
+    # 2. HEAD /json -> preserves Content-Length AND emits Vary: Accept-Encoding
+    var r_head = svc.call(
+        io, Request.builder().method("HEAD").uri("/json").build(), tok
+    )
+    assert_equal(r_head.status, StatusCode.OK)
+    assert_true(r_head.headers.contains(HeaderId.CONTENT_LENGTH))
+    var vary_head = List[Bytes]()
+    r_head.headers.get_all_into(HeaderId.VARY, vary_head)
+    var head_has_ae = False
+    for i in range(len(vary_head)):
+        if vary_head[i] == Bytes.from_static("Accept-Encoding"):
+            head_has_ae = True
+    assert_true(head_has_ae)
+
+    # 3. Incompressible /png with no Accept-Encoding -> NO Vary: Accept-Encoding
+    var r_png = svc.call(io, Request.get("/png"), tok)
+    assert_false(r_png.headers.contains(HeaderId.VARY))
+
+    # 4. Repeated compressions reuse pooled _DeflateEncoderState cleanly across gzip & deflate
+    for i in range(20):
+        var enc: StaticString = "gzip" if (i & 1) == 0 else "deflate"
+        var req = (
+            Request.builder()
+            .uri("/json")
+            .header(HeaderId.ACCEPT_ENCODING, enc)
+            .build()
+        )
+        var resp = svc.call(io, req^, tok)
+        assert_equal(resp.status, StatusCode.OK)
+        var body = resp.take_body().collect(io)
+        if (i & 1) == 0:
+            assert_true(len(GzipDecoder.decode(body.as_span())) > 1000)
+        else:
+            assert_true(len(ZlibDecoder.decode(body.as_span())) > 1000)
+
+
+def test_decompression_enforces_outer_body_limit_before_decompress() raises:
+    var r = Router()
+    r.post("/echo", _echo_bytes)
+    var svc = r^.into_service() | DecompressionLayer() | BodyLimitLayer(64)
+    var io = EagerIo()
+    var tok = StopToken()
+
+    # 128-byte payload compresses to < 50 bytes, but exceeds outer BodyLimitLayer(64) when decompressed -> 413!
+    var raw_128 = List[UInt8](capacity=128)
+    for _ in range(128):
+        raw_128.append(UInt8(ord("A")))
+    var gz_128 = GzipEncoder.encode(Span(raw_128))
+    assert_true(len(gz_128) < 64)
+    var req_big = (
+        Request.builder()
+        .method("POST")
+        .uri("/echo")
+        .header(HeaderId.CONTENT_ENCODING, "gzip")
+        .body(Body.full(gz_128^))
+        .build()
+    )
+    assert_equal(
+        svc.call(io, req_big^, tok).status, StatusCode.PAYLOAD_TOO_LARGE
+    )
+
+    # 32-byte payload fits within BodyLimitLayer(64) -> 200 OK
+    var raw_32 = "0123456789abcdef0123456789abcdef".as_bytes()
+    var gz_32 = GzipEncoder.encode(raw_32)
+    var req_ok = (
+        Request.builder()
+        .method("POST")
+        .uri("/echo")
+        .header(HeaderId.CONTENT_ENCODING, "gzip")
+        .body(Body.full(gz_32^))
+        .build()
+    )
+    var resp_ok = svc.call(io, req_ok^, tok)
+    assert_equal(resp_ok.status, StatusCode.OK)
+    assert_equal(resp_ok.take_body().collect(io).as_span(), raw_32)
 
 
 def main() raises:

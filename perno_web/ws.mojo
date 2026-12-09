@@ -504,6 +504,53 @@ struct WsCodecError(Copyable, Deinitable, Equatable, Movable, Send, Writable):
         writer.write("WsCodecError(", self.close_code, ", ", self.message, ")")
 
 
+@inline(.always)
+def _xor_mask_into(
+    mut dst: BytesMut,
+    src: Span[UInt8, _],
+    m0: UInt8,
+    m1: UInt8,
+    m2: UInt8,
+    m3: UInt8,
+):
+    """Portable 16-byte SIMD XOR masking/unmasking directly into `dst`."""
+    var n = len(src)
+    if n == 0:
+        return
+    dst.reserve(n)
+    var old_len = len(dst)
+    dst.set_len(old_len + n)
+    var sptr = src.unsafe_ptr()
+    var dptr = dst.unsafe_ptr().unsafe_offset(old_len)
+    var mask16 = SIMD[DType.uint8, 16](
+        m0,
+        m1,
+        m2,
+        m3,
+        m0,
+        m1,
+        m2,
+        m3,
+        m0,
+        m1,
+        m2,
+        m3,
+        m0,
+        m1,
+        m2,
+        m3,
+    )
+    var i = 0
+    while i + 16 <= n:
+        var v = sptr.unsafe_offset(i).unsafe_load[width=16]()
+        dptr.unsafe_offset(i).unsafe_store(v ^ mask16)
+        i += 16
+    var mask4: Array[UInt8, 4] = [m0, m1, m2, m3]
+    while i < n:
+        dptr.unsafe_offset(i)[] = src[i] ^ mask4[i & 3]
+        i += 1
+
+
 struct WsFrameCodec(Deinitable, Movable):
     """Sans-I/O RFC 6455 frame encoder/decoder with fragmentation, masking, UTF-8, and cap enforcement.
     """
@@ -513,6 +560,7 @@ struct WsFrameCodec(Deinitable, Movable):
     var _rx: BytesMut
     var _frag_opcode: UInt8
     var _frag_buf: BytesMut
+    var _payload_slab: BytesMut
 
     def __init__(
         out self,
@@ -524,6 +572,7 @@ struct WsFrameCodec(Deinitable, Movable):
         self._rx = BytesMut(capacity=4096)
         self._frag_opcode = 0
         self._frag_buf = BytesMut()
+        self._payload_slab = BytesMut(capacity=4096)
 
     @inline(.always)
     def buffered_len(self) -> Int:
@@ -701,19 +750,30 @@ struct WsFrameCodec(Deinitable, Movable):
                 mask2 = sp[mask_off + 2]
                 mask3 = sp[mask_off + 3]
 
-            var payload_bm = BytesMut(capacity=payload_len)
-            if payload_len > 0:
+            var payload: Bytes
+            if payload_len == 0:
+                payload = Bytes()
+            else:
+                self._payload_slab.clear()
+                if self._payload_slab.spare_capacity() < payload_len:
+                    self._payload_slab.reserve(payload_len)
+                var raw_payload = sp.unsafe_subspan(
+                    offset=hdr_len, length=payload_len
+                )
                 if not masked:
-                    payload_bm.extend(
-                        sp.unsafe_subspan(offset=hdr_len, length=payload_len)
-                    )
+                    self._payload_slab.extend(raw_payload)
                 else:
-                    var mask_arr: Array[UInt8, 4] = [mask0, mask1, mask2, mask3]
-                    for k in range(payload_len):
-                        payload_bm.push(sp[hdr_len + k] ^ mask_arr[k & 3])
+                    _xor_mask_into(
+                        self._payload_slab,
+                        raw_payload,
+                        mask0,
+                        mask1,
+                        mask2,
+                        mask3,
+                    )
+                payload = self._payload_slab.split_to(payload_len).freeze()
 
             self._rx.advance(hdr_len + payload_len)
-            var payload = payload_bm^.freeze()
 
             # Control frames (may interleave inside fragmented messages)
             if opcode == WS_OPCODE_PING:
@@ -830,8 +890,7 @@ struct WsFrameCodec(Deinitable, Movable):
             out.push(mk[1])
             out.push(mk[2])
             out.push(mk[3])
-            for i in range(plen):
-                out.push(payload[i] ^ mk[i & 3])
+            _xor_mask_into(out, payload, mk[0], mk[1], mk[2], mk[3])
         else:
             out.extend(payload)
 
@@ -927,6 +986,7 @@ struct WsReadHalf(Deinitable, Movable):
     var _codec: WsFrameCodec
     var _stop_token: StopToken
     var _closed: Bool
+    var _read_buf: List[UInt8]
 
     def __init__(
         out self,
@@ -938,20 +998,36 @@ struct WsReadHalf(Deinitable, Movable):
         self._codec = WsFrameCodec(config=config, is_server=True)
         self._stop_token = stop_token.copy()
         self._closed = False
+        self._read_buf = List[UInt8](capacity=4096)
+        self._read_buf.resize(4096, UInt8(0))
+
+    def __init__(
+        out self,
+        var half: UpgradedReadHalf,
+        config: WsConfig,
+        stop_token: StopToken,
+        var read_buf: List[UInt8],
+    ):
+        self._half = half^
+        self._codec = WsFrameCodec(config=config, is_server=True)
+        self._stop_token = stop_token.copy()
+        self._closed = False
+        self._read_buf = read_buf^
+        if len(self._read_buf) < 4096:
+            self._read_buf.resize(4096, UInt8(0))
 
     def __init__(out self, *, deinit move: Self):
         self._half = move._half^
         self._codec = move._codec^
         self._stop_token = move._stop_token^
         self._closed = move._closed
+        self._read_buf = move._read_buf^
 
     def recv[I: Io](mut self, mut io: I) raises WebError -> Optional[WsMessage]:
         """Reads and decodes the next WebSocket message from `UpgradedReadHalf`.
         """
         if self._closed:
             return None
-        var scratch = List[UInt8](capacity=4096)
-        scratch.resize(4096, UInt8(0))
         while True:
             try:
                 var msg_opt = self._codec.next_message()
@@ -970,14 +1046,16 @@ struct WsReadHalf(Deinitable, Movable):
 
             var n: Int
             try:
-                n = self._half.read(io, Span(scratch))
+                n = self._half.read(io, Span(self._read_buf))
             except err:
                 self._closed = True
                 raise WebError.from_io_error(err, "websocket read failed")
             if n <= 0:
                 self._closed = True
                 return None
-            self._codec.feed(Span(scratch).unsafe_subspan(offset=0, length=n))
+            self._codec.feed(
+                Span(self._read_buf).unsafe_subspan(offset=0, length=n)
+            )
 
     def close[I: Io](deinit self, mut io: I) raises WebError:
         try:
@@ -998,6 +1076,7 @@ struct WsWriteHalf(Deinitable, Movable):
     var _half: UpgradedWriteHalf
     var _config: WsConfig
     var _close_sent: Bool
+    var _tx_buf: BytesMut
 
     def __init__(
         out self,
@@ -1007,11 +1086,49 @@ struct WsWriteHalf(Deinitable, Movable):
         self._half = half^
         self._config = config
         self._close_sent = False
+        self._tx_buf = BytesMut(capacity=4096)
+
+    def __init__(
+        out self,
+        var half: UpgradedWriteHalf,
+        config: WsConfig,
+        var tx_buf: BytesMut,
+    ):
+        self._half = half^
+        self._config = config
+        self._close_sent = False
+        self._tx_buf = tx_buf^
 
     def __init__(out self, *, deinit move: Self):
         self._half = move._half^
         self._config = move._config
         self._close_sent = move._close_sent
+        self._tx_buf = move._tx_buf^
+
+    def _send_frame_raw[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        fin: Bool,
+        opcode: UInt8,
+        payload: Span[UInt8, _],
+        stop_token: StopToken = StopToken(),
+    ) raises WebError:
+        self._tx_buf.clear()
+        var need = 14 + len(payload)
+        if self._tx_buf.spare_capacity() < need:
+            self._tx_buf.reserve(need)
+        try:
+            WsFrameCodec.encode_frame(self._tx_buf, fin, opcode, payload, None)
+        except err:
+            raise err.to_web_error()
+        try:
+            self._half.write_all(
+                io, self._tx_buf.as_span(), stop_token=stop_token
+            )
+        except err:
+            raise WebError.from_io_error(err, "websocket write failed")
 
     def send[
         I: Io
@@ -1021,27 +1138,32 @@ struct WsWriteHalf(Deinitable, Movable):
         msg: WsMessage,
         stop_token: StopToken = StopToken(),
     ) raises WebError:
-        var buf = BytesMut(capacity=14 + len(msg.data))
+        self._tx_buf.clear()
+        var need = 14 + len(msg.data)
+        if self._tx_buf.spare_capacity() < need:
+            self._tx_buf.reserve(need)
         try:
-            WsFrameCodec.encode_message(buf, msg, None)
+            WsFrameCodec.encode_message(self._tx_buf, msg, None)
         except err:
             raise err.to_web_error()
         if msg.is_close():
             self._close_sent = True
         try:
-            self._half.write_all(io, buf.as_span(), stop_token=stop_token)
+            self._half.write_all(
+                io, self._tx_buf.as_span(), stop_token=stop_token
+            )
         except err:
             raise WebError.from_io_error(err, "websocket write failed")
 
     @inline(.always)
     def send_text[I: Io](mut self, mut io: I, text: StringSpan) raises WebError:
-        self.send(io, WsMessage.text(String(text)))
+        self._send_frame_raw(io, True, WS_OPCODE_TEXT, text.as_bytes())
 
     @inline(.always)
     def send_binary[
         I: Io
     ](mut self, mut io: I, data: Span[UInt8, _]) raises WebError:
-        self.send(io, WsMessage.binary(Bytes.copy_from(data)))
+        self._send_frame_raw(io, True, WS_OPCODE_BINARY, data)
 
     @inline(.always)
     def send_ping[
@@ -1051,7 +1173,7 @@ struct WsWriteHalf(Deinitable, Movable):
         mut io: I,
         data: Span[UInt8, _] = Span[UInt8, ImmStaticOrigin](),
     ) raises WebError:
-        self.send(io, WsMessage.ping(Bytes.copy_from(data)))
+        self._send_frame_raw(io, True, WS_OPCODE_PING, data)
 
     @inline(.always)
     def send_pong[
@@ -1061,7 +1183,7 @@ struct WsWriteHalf(Deinitable, Movable):
         mut io: I,
         data: Span[UInt8, _] = Span[UInt8, ImmStaticOrigin](),
     ) raises WebError:
-        self.send(io, WsMessage.pong(Bytes.copy_from(data)))
+        self._send_frame_raw(io, True, WS_OPCODE_PONG, data)
 
     def close_frame[
         I: Io
@@ -1097,6 +1219,8 @@ struct WebSocket(Deinitable, Movable):
     var _protocol: Optional[String]
     var _close_sent: Bool
     var _close_received: Bool
+    var _read_buf: List[UInt8]
+    var _tx_buf: BytesMut
 
     def __init__(
         out self,
@@ -1112,6 +1236,9 @@ struct WebSocket(Deinitable, Movable):
         self._protocol = protocol^
         self._close_sent = False
         self._close_received = False
+        self._read_buf = List[UInt8](capacity=4096)
+        self._read_buf.resize(4096, UInt8(0))
+        self._tx_buf = BytesMut(capacity=4096)
 
     def __init__(out self, *, deinit move: Self):
         self._stream = move._stream^
@@ -1121,6 +1248,8 @@ struct WebSocket(Deinitable, Movable):
         self._protocol = move._protocol^
         self._close_sent = move._close_sent
         self._close_received = move._close_received
+        self._read_buf = move._read_buf^
+        self._tx_buf = move._tx_buf^
 
     @inline(.always)
     def protocol(ref self) -> ref[self] Optional[String]:
@@ -1143,14 +1272,17 @@ struct WebSocket(Deinitable, Movable):
     ) raises WebError:
         if not self._stream:
             raise WebError.simple(WebErrorCode.IO, "websocket closed")
-        var buf = BytesMut(capacity=14 + len(payload))
+        self._tx_buf.clear()
+        var need = 14 + len(payload)
+        if self._tx_buf.spare_capacity() < need:
+            self._tx_buf.reserve(need)
         try:
-            WsFrameCodec.encode_frame(buf, fin, opcode, payload, None)
+            WsFrameCodec.encode_frame(self._tx_buf, fin, opcode, payload, None)
         except err:
             raise err.to_web_error()
         try:
             self._stream.value().write_all(
-                io, buf.as_span(), stop_token=self._stop_token
+                io, self._tx_buf.as_span(), stop_token=self._stop_token
             )
         except err:
             raise WebError.from_io_error(err, "websocket write failed")
@@ -1159,16 +1291,18 @@ struct WebSocket(Deinitable, Movable):
         if self._close_sent or not self._stream:
             return
         self._close_sent = True
-        var buf = BytesMut(capacity=4)
+        self._tx_buf.clear()
+        if self._tx_buf.spare_capacity() < 8:
+            self._tx_buf.reserve(8)
         try:
             var payload: Array[UInt8, 2] = [
                 UInt8((code >> 8) & 0xFF),
                 UInt8(code & 0xFF),
             ]
             WsFrameCodec.encode_frame(
-                buf, True, WS_OPCODE_CLOSE, Span(payload), None
+                self._tx_buf, True, WS_OPCODE_CLOSE, Span(payload), None
             )
-            self._stream.value().write_all(io, buf.as_span())
+            self._stream.value().write_all(io, self._tx_buf.as_span())
         except:
             pass
 
@@ -1185,8 +1319,6 @@ struct WebSocket(Deinitable, Movable):
         """
         if self._close_received or not self._stream:
             return None
-        var scratch = List[UInt8](capacity=4096)
-        scratch.resize(4096, UInt8(0))
         while True:
             var msg_opt: Optional[WsMessage]
             try:
@@ -1217,40 +1349,45 @@ struct WebSocket(Deinitable, Movable):
 
             var n: Int
             try:
-                n = self._stream.value().read(io, Span(scratch))
+                n = self._stream.value().read(io, Span(self._read_buf))
             except err:
                 raise WebError.from_io_error(err, "websocket read failed")
             if n <= 0:
                 return None
-            self._codec.feed(Span(scratch).unsafe_subspan(offset=0, length=n))
+            self._codec.feed(
+                Span(self._read_buf).unsafe_subspan(offset=0, length=n)
+            )
 
     def send[I: Io](mut self, mut io: I, msg: WsMessage) raises WebError:
         """Sends an unmasked server `WsMessage`."""
         if not self._stream:
             raise WebError.simple(WebErrorCode.IO, "websocket closed")
-        var buf = BytesMut(capacity=14 + len(msg.data))
+        self._tx_buf.clear()
+        var need = 14 + len(msg.data)
+        if self._tx_buf.spare_capacity() < need:
+            self._tx_buf.reserve(need)
         try:
-            WsFrameCodec.encode_message(buf, msg, None)
+            WsFrameCodec.encode_message(self._tx_buf, msg, None)
         except err:
             raise err.to_web_error()
         if msg.is_close():
             self._close_sent = True
         try:
             self._stream.value().write_all(
-                io, buf.as_span(), stop_token=self._stop_token
+                io, self._tx_buf.as_span(), stop_token=self._stop_token
             )
         except err:
             raise WebError.from_io_error(err, "websocket write failed")
 
     @inline(.always)
     def send_text[I: Io](mut self, mut io: I, text: StringSpan) raises WebError:
-        self.send(io, WsMessage.text(String(text)))
+        self._send_frame_raw(io, True, WS_OPCODE_TEXT, text.as_bytes())
 
     @inline(.always)
     def send_binary[
         I: Io
     ](mut self, mut io: I, data: Span[UInt8, _]) raises WebError:
-        self.send(io, WsMessage.binary(Bytes.copy_from(data)))
+        self._send_frame_raw(io, True, WS_OPCODE_BINARY, data)
 
     @inline(.always)
     def send_ping[
@@ -1260,7 +1397,7 @@ struct WebSocket(Deinitable, Movable):
         mut io: I,
         data: Span[UInt8, _] = Span[UInt8, ImmStaticOrigin](),
     ) raises WebError:
-        self.send(io, WsMessage.ping(Bytes.copy_from(data)))
+        self._send_frame_raw(io, True, WS_OPCODE_PING, data)
 
     @inline(.always)
     def send_pong[
@@ -1270,7 +1407,7 @@ struct WebSocket(Deinitable, Movable):
         mut io: I,
         data: Span[UInt8, _] = Span[UInt8, ImmStaticOrigin](),
     ) raises WebError:
-        self.send(io, WsMessage.pong(Bytes.copy_from(data)))
+        self._send_frame_raw(io, True, WS_OPCODE_PONG, data)
 
     def close[
         I: Io
@@ -1288,6 +1425,8 @@ struct WebSocket(Deinitable, Movable):
         var stop_tok = self._stop_token^
         var close_sent = self._close_sent
         var close_received = self._close_received
+        var read_buf = self._read_buf^
+        var tx_buf = self._tx_buf^
         _ = self._protocol^
 
         if not stream_opt:
@@ -1295,24 +1434,27 @@ struct WebSocket(Deinitable, Movable):
         var stream = stream_opt.unsafe_take()
 
         if not close_sent:
-            var buf = BytesMut(capacity=14 + reason.byte_length())
+            tx_buf.clear()
+            var need = 14 + reason.byte_length()
+            if tx_buf.spare_capacity() < need:
+                tx_buf.reserve(need)
             try:
                 WsFrameCodec.encode_message(
-                    buf, WsMessage.close(code, String(reason)), None
+                    tx_buf, WsMessage.close(code, String(reason)), None
                 )
             except err:
                 stream^.abort(io)
                 raise err.to_web_error()
             try:
-                stream.write_all(io, buf.as_span(), stop_token=stop_tok)
+                stream.write_all(io, tx_buf.as_span(), stop_token=stop_tok)
             except:
                 stream^.abort(io)
                 return
 
         if not close_received:
             var deadline_ns = io.io_now_ns() + cfg.close_timeout.as_ns()
-            var scratch = List[UInt8](capacity=1024)
-            scratch.resize(1024, UInt8(0))
+            if len(read_buf) < 1024:
+                read_buf.resize(1024, UInt8(0))
             var rounds = 0
             while not close_received and rounds < 32:
                 rounds += 1
@@ -1329,12 +1471,12 @@ struct WebSocket(Deinitable, Movable):
                     break
                 var n: Int
                 try:
-                    n = stream.read(io, Span(scratch))
+                    n = stream.read(io, Span(read_buf))
                 except:
                     break
                 if n <= 0:
                     break
-                codec.feed(Span(scratch).unsafe_subspan(offset=0, length=n))
+                codec.feed(Span(read_buf).unsafe_subspan(offset=0, length=n))
 
         try:
             stream^.close(io)
@@ -1365,11 +1507,13 @@ struct WebSocket(Deinitable, Movable):
                 WebErrorCode.WS_PROTOCOL_ERROR,
                 "failed to split websocket stream",
             )
-        var rh = WsReadHalf(r_up^, self._config, self._stop_token)
+        var rh = WsReadHalf(
+            r_up^, self._config, self._stop_token, self._read_buf^
+        )
         # Preserve any already-fed bytes inside _codec._rx
         if len(self._codec._rx) > 0:
             rh._codec.feed(self._codec._rx.as_span())
-        var wh = WsWriteHalf(w_up^, self._config)
+        var wh = WsWriteHalf(w_up^, self._config, self._tx_buf^)
         return (rh^, wh^)
 
 
