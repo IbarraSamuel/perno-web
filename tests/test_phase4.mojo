@@ -27,10 +27,13 @@ from perno import (
 from perno.bytes import Bytes, BytesMut
 from perno.service import LayeredMakeService, Service
 from perno.spi import (
+    CoreShard,
     EagerIo,
+    FiberExecutor,
     File,
     Io,
     OpenOptions,
+    ProactorConfig,
     Send,
     SimProactor,
     create_dir,
@@ -1001,8 +1004,13 @@ def test_tls_live_reload_ticket_rotation_and_mtls_conn_info() raises:
         _ = dc^
         return True
 
-    var res = sim_run(_entry, seed=4242, strict_fds=True)
-    assert_true(res.value)
+    var cfg = ProactorConfig(seed=4242)
+    var shard = CoreShard[SimProactor](config=cfg)
+    var exec = FiberExecutor(shard)
+    var ok = exec.run_fiber(_entry, usable_stack_bytes=256 * 1024)
+    deinit(exec^)
+    shard.proactor_ref().assert_invariants(strict_fds=True)
+    assert_true(ok)
 
 
 def main() raises:

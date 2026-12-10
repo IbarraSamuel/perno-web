@@ -23,12 +23,12 @@ from std.testing import TestSuite, assert_equal, assert_false, assert_true
 from perno import (
     Duration,
     FiberIo,
+    SimRunResult,
     SockAddr,
     StopSource,
     StopToken,
     TcpListener,
     TcpStream,
-    sim_run,
 )
 from perno.bytes import Bytes, BytesMut
 from perno.core.traits import Send
@@ -37,6 +37,7 @@ from perno.io.traits import Io, IoGroup
 from perno.proactor import SimFaultConfig, SimProactor
 from perno.resilience.io import sleep_stoppable
 from perno.service import Service
+from perno.spi import CoreShard, FiberExecutor, ProactorConfig
 from perno_tls import (
     CertKeyPair,
     RootCertStore,
@@ -103,6 +104,33 @@ from tests.support.test_certs import (
     VALID_NOT_BEFORE_SECS,
     server_chain_pem,
 )
+
+
+def _sim_run_256k[
+    R: Movable & Deinitable,
+    F: def(mut FiberIo[SimProactor]) raises -> R,
+](
+    var entry: F,
+    *,
+    seed: UInt64 = 0x9E3779B97F4A7C15,
+    faults: SimFaultConfig = SimFaultConfig(),
+    strict_fds: Bool = True,
+) raises -> SimRunResult[R]:
+    """Runs a `SimProactor` DST fiber on a 256 KiB stack (required for TLS 1.3 + HTTP/2 client frames on x86_64).
+    """
+    var cfg = ProactorConfig(seed=seed, sim_faults=faults.copy())
+    var shard = CoreShard[SimProactor](config=cfg)
+    var exec = FiberExecutor(shard)
+    var out = exec.run_fiber(entry^, usable_stack_bytes=256 * 1024)
+    deinit(exec^)
+    shard.proactor_ref().assert_invariants(strict_fds=strict_fds)
+    return SimRunResult[R](
+        value=out^,
+        seed=seed,
+        virtual_now_ns=shard.proactor_ref().virtual_now_ns,
+        open_fds=shard.proactor_ref().open_fd_count(),
+        zero_leaks=shard.proactor_ref().verify_zero_leaks(),
+    )
 
 
 def _set_sim_wall_secs(mut io: FiberIo[SimProactor], target_secs: Int64):
@@ -642,7 +670,7 @@ def _run_full_stack_dst(seed: UInt64, faults: SimFaultConfig) raises:
         _ = dc^
         return True
 
-    var res = sim_run(_entry, seed=seed, faults=faults, strict_fds=True)
+    var res = _sim_run_256k(_entry, seed=seed, faults=faults, strict_fds=True)
     assert_true(res.value)
     assert_equal(res.open_fds, 0)
     assert_true(res.zero_leaks)
@@ -946,7 +974,7 @@ def test_dst_websocket_and_sse_abort_strict_fds() raises:
         _ = dc^
         return True
 
-    var res = sim_run(
+    var res = _sim_run_256k(
         _entry,
         seed=777,
         faults=SimFaultConfig(
