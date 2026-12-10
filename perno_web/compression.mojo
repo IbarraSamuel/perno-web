@@ -2410,8 +2410,13 @@ struct CompressionService[S: Service](
             )
             return
 
+        if tok.stop_requested():
+            in_stream.abort()
+            return
         var shutdown_tok = self._tracker.stop_token()
-        var tx, out_body = BodyChannel.open(io, capacity=8, stop_token=tok)
+        # Never bind request-scoped `tok` (e.g. stack-pinned TimeoutStopGuard)
+        # into `BodyChannel` since `out_body` outlives `Service.call()`.
+        var tx, out_body = BodyChannel.open(io, capacity=8)
 
         var box_alloc = alloc(Layout[_CompStreamTaskBox].single())
         var box_ptr = box_alloc^.unsafe_leak()

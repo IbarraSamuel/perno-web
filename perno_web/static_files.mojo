@@ -1069,6 +1069,13 @@ def _serve_opened_file[
 
     # Large file -> Body.Stream via Tier-1 BodyChannel + pooled 64 KiB async chunks
     if io.supports_concurrency():
+        if tok.stop_requested():
+            _close_file_quiet(io, opened^)
+            raise Rejection(
+                status=StatusCode.REQUEST_TIMEOUT,
+                code=WebErrorCode.TIMEOUT,
+                message="request cancelled",
+            )
         var retained_tracker: Optional[ShardStreamTracker] = None
         if case .some(tp) = tracker:
             retained_tracker = Optional(tp[].copy())
@@ -1079,7 +1086,11 @@ def _serve_opened_file[
             if tr_tok.stop_possible():
                 extra_stop = tr_tok^
 
-        var tx, stream_body = BodyChannel.open(io, capacity=16, stop_token=tok)
+        # Never bind request-scoped `tok` (e.g. stack-pinned TimeoutStopGuard)
+        # into `BodyChannel` since `stream_body` outlives `Service.call()`.
+        # Peer disconnect / connection close aborts `stream_body` (tripping
+        # `peer_stop_token()`), and shard shutdown cancels via `extra_stop`.
+        var tx, stream_body = BodyChannel.open(io, capacity=16)
 
         var box_alloc = alloc(Layout[_FileStreamTaskBox].single())
         var box_ptr = box_alloc^.unsafe_leak()

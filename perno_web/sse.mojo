@@ -548,13 +548,21 @@ struct Sse(Deinitable, IntoResponse, Movable):
         capacity: Int = 16,
         usable_stack_bytes: Int = 0,
     ) raises WebError -> Self:
-        """Spawns an SSE producer fiber tied to `WebContext`'s `WebIo`, `StopToken`, and `ShardStreamTracker`.
+        """Spawns an SSE producer fiber tied to `WebContext`'s `WebIo` and `ShardStreamTracker`.
+
+        Checks `ctx.stop_token` synchronously before spawning, without binding
+        request-scoped middleware stop tokens (e.g. stack-pinned
+        `TimeoutStopGuard`) into the long-lived `BodyChannel`. Client
+        disconnect cancels via `BodyChannel`'s `peer_stop_token()`, and shard
+        shutdown cancels via `ShardStreamTracker`.
         """
+        if ctx.stop_token.stop_requested():
+            raise WebError.simple(WebErrorCode.TIMEOUT, "request cancelled")
         return Self.spawn(
             ctx.io_ref(),
             producer^,
             capacity=capacity,
-            parent_stop=ctx.stop_token,
+            parent_stop=StopToken(),
             tracker=ctx.stream_tracker(),
             usable_stack_bytes=usable_stack_bytes,
         )

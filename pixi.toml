@@ -292,7 +292,7 @@ EOF
   fi
 fi
 trap "rm -f /tmp/perno_web_asan_bin /tmp/perno_web_asan_kgen_shim.c /tmp/perno_web_asan_kgen_shim.o" EXIT
-for f in tests/test_router.mojo tests/test_extractors_json.mojo tests/test_ws.mojo tests/test_sse.mojo tests/test_compression.mojo tests/test_static_files.mojo tests/test_phase4.mojo tests/test_sanitizers_lifecycle.mojo; do
+for f in tests/test_router.mojo tests/test_extractors_json.mojo tests/test_ws.mojo tests/test_sse.mojo tests/test_compression.mojo tests/test_static_files.mojo tests/test_dst_web.mojo tests/test_phase4.mojo tests/test_sanitizers_lifecycle.mojo; do
   if [ ! -f "$f" ]; then continue; fi
   echo "=== ASan+UBSan: $f ==="
   mojo build --sanitize address -O1 -I . $ASAN_FLAGS "$f" -o /tmp/perno_web_asan_bin

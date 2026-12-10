@@ -83,6 +83,7 @@ from perno_web import (
     SseEvent,
     SseSender,
     State,
+    TimeoutLayer,
     WebContext,
     WebErrorCode,
     WebSocket,
@@ -230,6 +231,7 @@ def test_on_shard_shutdown_drains_sse_servedir_and_streaming_compression() raise
             RequestIdLayer()
             | CompressionLayer(min_compress_bytes=64)
             | SecurityHeadersLayer()
+            | TimeoutLayer(Duration.secs(5))
         )
         var mk = LayeredMakeService(app^.into_make_service(), stack^)
         var svc = mk.make_service(0)
