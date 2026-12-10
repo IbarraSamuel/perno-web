@@ -1,4 +1,4 @@
-"""Example 2: REST JSON API — `AppState`, per-shard `!Send` `ShardState`, `Path`, `Query`, `Json[T]`, `Form[T]`, & `Cookies`."""
+"""Example 2: REST JSON API — non-`Defaultable` JSON DTOs, multi-state `StateRef`, `!Send` `ShardState`, `App` parity, typed errors, `Form[T]`, `Cookies`, & `TestClient`."""
 
 from std.memory import MutPointer, Pointer
 from std.testing import assert_equal, assert_true
@@ -14,20 +14,17 @@ from perno import (
     run,
 )
 from perno.bytes import Bytes
-from perno.core.traits import Send
-from perno.proactor import DefaultProactor
-from perno.service import Service
+from perno.service import MakeService, Service
+from perno.spi import DefaultProactor, Send
 from perno_http import (
     ClientConnection,
     DateCache,
     HeaderId,
-    MakeService,
     Method,
     Request,
     Response,
     ServerConfig,
     StatusCode,
-    Uri,
 )
 from perno_tls import MaybeTlsStream
 from perno_web import (
@@ -39,16 +36,22 @@ from perno_web import (
     Json,
     Path,
     Query,
+    Rejection,
     SameSite,
     ShardState,
-    State,
+    StateRef,
 )
-from perno_web.spi import serve_listener, text_response
+from perno_web.spi import TestClient, serve_listener, text_response
 
 
 @fieldwise_init
 struct AppConfig(Copyable, Deinitable, Movable, Send):
     var service_name: StaticString
+
+
+@fieldwise_init
+struct QuotaPolicy(Copyable, Deinitable, Movable, Send):
+    var max_batch: Int
 
 
 struct ShardCounters(Deinitable, Movable):
@@ -63,6 +66,11 @@ struct ShardCounters(Deinitable, Movable):
         self.created_count = 0
 
 
+__enum ItemPriority(Copyable, Deinitable, Equatable, Movable):
+    case Low
+    case High
+
+
 @fieldwise_init
 struct OrgPath(Defaultable, Deinitable, Movable):
     var org: String
@@ -71,46 +79,76 @@ struct OrgPath(Defaultable, Deinitable, Movable):
 @fieldwise_init
 struct FilterQuery(Defaultable, Deinitable, Movable):
     var verbose: Bool
+    var limit: Optional[Int]
 
 
+# Non-Defaultable JSON DTOs (no `Defaultable` conformance required!).
 @fieldwise_init
-struct CreateItemReq(Defaultable, Deinitable, Movable):
+struct CreateItemReq(Deinitable, Movable):
     var title: String
     var count: Int
+    var priority: ItemPriority
 
 
 @fieldwise_init
-struct ItemResp(Defaultable, Deinitable, Movable):
+struct PatchItemReq(Deinitable, Movable):
+    var title: String
+
+
+@fieldwise_init
+struct ItemResp(Deinitable, Movable):
     var service: StaticString
     var org: String
     var title: String
-    var total_on_shard: Int
+    var count: Int
+    var priority: ItemPriority
     var verbose: Bool
+    var limit: Optional[Int]
 
 
 @fieldwise_init
 struct LoginForm(Defaultable, Deinitable, Movable):
     var user: String
+    var note: Optional[String]
 
 
 def _create_item(
     var org: Path[OrgPath],
     var q: Query[FilterQuery],
-    var cfg: State[AppConfig],
+    var cfg: StateRef[AppConfig],
     var payload: Json[CreateItemReq],
-) -> Tuple[StatusCode, Json[ItemResp]]:
+) raises Rejection -> Tuple[StatusCode, Json[ItemResp]]:
+    if payload.value.count <= 0:
+        raise Rejection.bad_request("count must be positive")
     return (
         StatusCode.CREATED,
         Json(
             ItemResp(
-                cfg.value.service_name,
+                cfg.get().service_name,
                 org.value.org.copy(),
                 payload.value.title.copy(),
                 payload.value.count,
+                payload.value.priority,
                 q.value.verbose,
+                q.value.limit,
             )
         ),
     )
+
+
+def _patch_item(
+    var id: Path[Int],
+    var quota: StateRef[QuotaPolicy],
+    var body: Json[PatchItemReq],
+) raises Rejection -> String:
+    if id.value > quota.get().max_batch:
+        raise Rejection.forbidden("item id exceeds configured batch quota")
+    return String("patched:", id.value, ":", body.value.title)
+
+
+def _delete_item(var id: Path[Int]) -> StatusCode:
+    _ = id^
+    return StatusCode.NO_CONTENT
 
 
 def _shard_ping(
@@ -144,7 +182,26 @@ def _shard_ping(
 
 
 def _form_login(var form: Form[LoginForm]) -> String:
-    return String("logged-in:", form.value.user)
+    var note = form.value.note.or_else("none")
+    return String("logged-in:", form.value.user, "|", note)
+
+
+def _build_api_app() raises -> App:
+    var app = App()
+    # Multi-state: distinct `Send` types stored by compile-time type key.
+    app.with_state(AppConfig("orders-api"))
+    app.with_state(QuotaPolicy(100))
+
+    def _mk_shard(sid: Int) -> ShardCounters:
+        return ShardCounters(sid)
+
+    app.with_shard_state[ShardCounters](_mk_shard)
+    app.post("/orgs/{org}/items", _create_item)
+    app.patch("/items/{id}", _patch_item)
+    app.delete("/items/{id}", _delete_item)
+    app.get("/shard-cookie", _shard_ping)
+    app.post("/login", _form_login)
+    return app^
 
 
 struct _RestSrvArg[S: Copyable & Deinitable & Service](Deinitable, Movable):
@@ -187,19 +244,21 @@ def _serve_rest[
 
 
 def main() raises:
+    # 1. Fast zero-socket verification via `TestClient` (PATCH/DELETE parity + typed errors)
+    var tc = TestClient.from_app(_build_api_app())
+    var patch_ok = tc.patch_json("/items/12", PatchItemReq("renamed"))
+    patch_ok.assert_status(StatusCode.OK)
+    assert_equal(patch_ok.text(), "patched:12:renamed")
+
+    var patch_denied = tc.patch_json("/items/999", PatchItemReq("blocked"))
+    patch_denied.assert_status(StatusCode.FORBIDDEN)
+
+    var del_ok = tc.delete("/items/12")
+    del_ok.assert_status(StatusCode.NO_CONTENT)
+
+    # 2. Live HTTP/1.1 loopback verification via `serve_listener`
     def _entry(mut io: FiberIo[DefaultProactor]) raises -> Bool:
-        var app = App()
-        app.with_state(AppConfig("orders-api"))
-
-        def _mk_shard(sid: Int) -> ShardCounters:
-            return ShardCounters(sid)
-
-        app.with_shard_state[ShardCounters](_mk_shard)
-        app.post("/orgs/{org}/items", _create_item)
-        app.get("/shard-cookie", _shard_ping)
-        app.post("/login", _form_login)
-
-        var make_svc = app^.into_make_service()
+        var make_svc = _build_api_app().into_make_service()
         var svc = make_svc.make_service(0)
         var dc = DateCache()
 
@@ -224,14 +283,14 @@ def main() raises:
             io, MaybeTlsStream[TcpStream].plain(tcp^)
         )
         with conn^.closing(io) as cli:
-            # 1. JSON POST with Path + Query + State
+            # 1. Non-Defaultable JSON POST with Path + Optional Query + StateRef
             var req1 = (
                 Request.builder()
                 .method(Method.POST)
-                .uri("/orgs/acme/items?verbose=true")
+                .uri("/orgs/acme/items?verbose=true&limit=10")
                 .header(HeaderId.HOST, "localhost")
                 .header(HeaderId.CONTENT_TYPE, "application/json")
-                .body('{"title":"widget","count":7}')
+                .body('{"title":"widget","count":7,"priority":"High"}')
                 .build()
             )
             var r1 = cli.send(io, req1^)
@@ -239,7 +298,10 @@ def main() raises:
             var b1 = r1.take_body().collect(io)
             assert_equal(
                 String(from_utf8_lossy=b1.as_span()),
-                '{"service":"orders-api","org":"acme","title":"widget","total_on_shard":7,"verbose":true}',
+                (
+                    '{"service":"orders-api","org":"acme","title":"widget",'
+                    '"count":7,"priority":"High","verbose":true,"limit":10}'
+                ),
             )
 
             # 2. ShardState + Cookies
@@ -258,7 +320,7 @@ def main() raises:
                 Bytes.from_static("shard=0,hits=1,prev=old-1"),
             )
 
-            # 3. URL-encoded Form
+            # 3. URL-encoded Form with Optional field
             var req3 = (
                 Request.builder()
                 .method(Method.POST)
@@ -267,18 +329,19 @@ def main() raises:
                 .header(
                     HeaderId.CONTENT_TYPE, "application/x-www-form-urlencoded"
                 )
-                .body("user=alice")
+                .body("user=alice&note=vip")
                 .build()
             )
             var r3 = cli.send(io, req3^)
             assert_equal(r3.status, StatusCode.OK)
             assert_equal(
                 r3.take_body().collect(io),
-                Bytes.from_static("logged-in:alice"),
+                Bytes.from_static("logged-in:alice|vip"),
             )
 
         _ = stop_src.request_stop(io.worker())
         _ = grp^.wait_all(io)
+        make_svc.on_shard_shutdown(io, svc)
         _ = svc^
         _ = make_svc^
         _ = dc^

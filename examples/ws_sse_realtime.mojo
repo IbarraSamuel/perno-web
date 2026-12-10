@@ -1,10 +1,11 @@
-"""Example 3: Real-time WebSockets (RFC 6455 over `UpgradedIo`) & Server-Sent Events (`Sse`)."""
+"""Example 3: Real-time WebSockets (preserved `req.extensions`, `WsConfig.close_timeout`, `recv_with`, `into_split(io)`) & `BodyChannel` SSE."""
 
 from std.collections import Array, List
 from std.memory import MutPointer, Pointer
 from std.testing import assert_equal, assert_true
 
 from perno import (
+    Duration,
     FiberIo,
     IoGroup,
     SockAddr,
@@ -14,9 +15,9 @@ from perno import (
     TcpStream,
     run,
 )
-from perno.bytes import Bytes, BytesMut
-from perno.proactor import DefaultProactor
-from perno_http import DateCache, Response, ServerConfig, StatusCode
+from perno.bytes import BytesMut
+from perno.spi import DefaultProactor
+from perno_http import DateCache, Response, ServerConfig
 from perno_web import (
     App,
     Sse,
@@ -40,18 +41,28 @@ from perno_web.spi import (
 
 def _ws_echo(var ws: WebSocketUpgrade) -> Response:
     def _on_ws(mut io: WebIo, var sock: WebSocket) raises:
+        # Bounded per-message receive timeout + slab-backed full-duplex split.
+        var first_opt = sock.recv_with(io, timeout=Duration.secs(2))
+        if first_opt:
+            var first = first_opt.unsafe_take()
+            if first.is_text() or first.is_binary():
+                sock.send(io, first)
+        var rx, tx = sock^.into_split(io)
         while True:
-            var msg_opt = sock.recv(io)
+            var msg_opt = rx.recv_with(io, timeout=Duration.secs(2))
             if not msg_opt:
                 break
             var msg = msg_opt.unsafe_take()
             if msg.is_text() or msg.is_binary():
-                sock.send(io, msg)
+                tx.send(io, msg)
             elif msg.is_close():
+                tx.close_frame(io, WsCloseCode.NORMAL, "bye")
                 break
-        sock^.close(io)
+        rx^.close(io)
+        tx^.close(io)
 
-    return ws^.on_upgrade(_on_ws)
+    var cfg = WsConfig(close_timeout=Duration.secs(2))
+    return ws^.with_config(cfg).on_upgrade(_on_ws)
 
 
 def _sse_stream(mut ctx: WebContext[WebIo]) raises -> Response:
@@ -123,7 +134,7 @@ def main() raises:
             usable_stack_bytes=256 * 1024,
         )
 
-        # 1. WebSocket upgrade + masked echo + close handshake
+        # 1. WebSocket upgrade + SIMD-unmasked echo (both pre-split and split) + close handshake
         var ws_tcp = TcpStream.connect(io, addr)
         with ws_tcp^.closing(io) as cli:
             var mask: Array[UInt8, 4] = [0x11, 0x22, 0x33, 0x44]
@@ -142,7 +153,14 @@ def main() raises:
                 wire,
                 True,
                 WS_OPCODE_TEXT,
-                "realtime".as_bytes(),
+                "realtime-1".as_bytes(),
+                Optional(mask.copy()),
+            )
+            WsFrameCodec.encode_frame(
+                wire,
+                True,
+                WS_OPCODE_TEXT,
+                "realtime-split".as_bytes(),
                 Optional(mask.copy()),
             )
             WsFrameCodec.encode_message(
@@ -173,13 +191,17 @@ def main() raises:
             var m1_opt = cli_codec.next_message()
             var m1 = m1_opt.unsafe_take()
             assert_true(m1.is_text())
-            assert_equal(m1.as_text(), "realtime")
+            assert_equal(m1.as_text(), "realtime-1")
             var m2_opt = cli_codec.next_message()
             var m2 = m2_opt.unsafe_take()
-            assert_true(m2.is_close())
-            assert_equal(m2.close_code, WsCloseCode.NORMAL)
+            assert_true(m2.is_text())
+            assert_equal(m2.as_text(), "realtime-split")
+            var m3_opt = cli_codec.next_message()
+            var m3 = m3_opt.unsafe_take()
+            assert_true(m3.is_close())
+            assert_equal(m3.close_code, WsCloseCode.NORMAL)
 
-        # 2. SSE stream
+        # 2. Tier-1 BodyChannel SSE stream
         var sse_tcp = TcpStream.connect(io, addr)
         with sse_tcp^.closing(io) as cli2:
             var sse_req = String(
@@ -205,6 +227,7 @@ def main() raises:
 
         _ = stop_src.request_stop(io.worker())
         _ = grp^.wait_all(io)
+        svc.on_shard_shutdown(io)
         _ = svc^
         _ = dc^
         print("ws_sse_realtime example OK")

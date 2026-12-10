@@ -1,4 +1,4 @@
-"""Example 4: Static File Serving (`ServeDir`, `ETag`, `Range`, traversal defense) & Pure-Mojo Compression."""
+"""Example 4: Async TOCTOU-Free `ServeDir` (`BodyChannel`, `ETag`, `If-Range`, `Range`, traversal defense) & Streaming Pure-Mojo Compression."""
 
 from std.memory import MutPointer, Pointer
 from std.os import remove, rmdir
@@ -16,8 +16,8 @@ from perno import (
     run,
 )
 from perno.bytes import Bytes
-from perno.spi import DefaultProactor, EagerIo, create_dir
 from perno.service import Service
+from perno.spi import DefaultProactor, EagerIo, create_dir
 from perno_http import (
     Body,
     ClientConnection,
@@ -36,7 +36,7 @@ from perno_web import (
     RawBytes,
     ServeDir,
 )
-from perno_web.spi import GzipEncoder, serve_listener
+from perno_web.spi import GzipDecoder, GzipEncoder, serve_listener
 
 
 def _echo_decompressed(var body: RawBytes) -> Bytes:
@@ -86,11 +86,13 @@ def main() raises:
     var root = String("/tmp/perno_web_example_static")
     var sample_file = String(root, "/readme.txt")
     var sample_content = String(
-        "Perno-Web static file serving with ETag, Range, path-traversal"
-        " protection, and pure-Mojo gzip compression! "
+        "Perno-Web async TOCTOU-free static file serving with BodyChannel,"
+        " ETag, If-Range, Range, and streaming pure-Mojo gzip compression! "
     )
-    # Repeat content so total >= min_compress_bytes (256)
-    var full_text = sample_content + sample_content + sample_content
+    # Repeat content so total exceeds stream_threshold (256 B) and streams via BodyChannel.
+    var full_text = (
+        sample_content + sample_content + sample_content + sample_content
+    )
 
     if not exists(root):
         var io0 = EagerIo()
@@ -100,16 +102,20 @@ def main() raises:
 
     try:
 
-        def _entry(mut io: FiberIo[DefaultProactor]) raises {imm root} -> Bool:
+        def _entry(
+            mut io: FiberIo[DefaultProactor],
+        ) raises {imm root, imm full_text} -> Bool:
             var app = App()
-            var static_dir = ServeDir(root)
+            var static_dir = ServeDir(
+                root, stream_threshold=256, chunk_size=256
+            )
             static_dir.mount(app.router, "/static")
             app.post("/echo", _echo_decompressed)
 
             var svc = (
                 app^.into_service()
                 | DecompressionLayer()
-                | CompressionLayer(min_compress_bytes=128)
+                | CompressionLayer(min_compress_bytes=64)
             )
             var dc = DateCache()
 
@@ -134,7 +140,7 @@ def main() raises:
                 io, MaybeTlsStream[TcpStream].plain(tcp^)
             )
             with conn^.closing(io) as cli:
-                # 1. Static file with ETag + gzip CompressionLayer
+                # 1. Streaming gzip over ServeDir Body.Stream + weak W/ ETag + Vary
                 var req1 = (
                     Request.builder()
                     .uri("/static/readme.txt")
@@ -148,21 +154,60 @@ def main() raises:
                     r1.header(HeaderId.CONTENT_ENCODING).value(),
                     Bytes.from_static("gzip"),
                 )
-                assert_true(Bool(r1.header(HeaderId.ETAG)))
-                _ = r1.take_body().collect(io)
+                assert_true(r1.headers.contains(HeaderId.VARY))
+                var weak_etag = r1.header(HeaderId.ETAG).value().copy()
+                assert_true(
+                    len(weak_etag) > 2 and weak_etag[0] == UInt8(ord("W"))
+                )
+                var gz_body = r1.take_body().collect(io)
+                var decoded = GzipDecoder.decode(gz_body.as_span())
+                assert_equal(
+                    String(unsafe_from_utf8=decoded.as_span()), full_text
+                )
 
-                # 2. Byte-range request -> 206 Partial Content
+                # 2. Fetch uncompressed strong ETag, then verify Range + If-Range
+                var req_etag = (
+                    Request.builder()
+                    .uri("/static/readme.txt")
+                    .header(HeaderId.HOST, "localhost")
+                    .build()
+                )
+                var r_etag = cli.send(io, req_etag^)
+                assert_equal(r_etag.status, StatusCode.OK)
+                var strong_etag = r_etag.header(HeaderId.ETAG).value().copy()
+                _ = r_etag.take_body().collect(io)
+
+                # Matching If-Range -> 206 Partial Content
                 var req2 = (
                     Request.builder()
                     .uri("/static/readme.txt")
                     .header(HeaderId.HOST, "localhost")
                     .header(HeaderId.RANGE, "bytes=0-8")
+                    .header(HeaderId.IF_RANGE, strong_etag^)
                     .build()
                 )
                 var r2 = cli.send(io, req2^)
                 assert_equal(r2.status, StatusCode.PARTIAL_CONTENT)
                 assert_equal(
                     r2.take_body().collect(io), Bytes.from_static("Perno-Web")
+                )
+
+                # Mismatched If-Range -> 200 OK full representation
+                var req_mismatch = (
+                    Request.builder()
+                    .uri("/static/readme.txt")
+                    .header(HeaderId.HOST, "localhost")
+                    .header(HeaderId.RANGE, "bytes=0-8")
+                    .header(HeaderId.IF_RANGE, '"stale-etag"')
+                    .build()
+                )
+                var r_mis = cli.send(io, req_mismatch^)
+                assert_equal(r_mis.status, StatusCode.OK)
+                assert_equal(
+                    String(
+                        unsafe_from_utf8=r_mis.take_body().collect(io).as_span()
+                    ),
+                    full_text,
                 )
 
                 # 3. Path traversal blocked -> 403/404
@@ -199,6 +244,7 @@ def main() raises:
 
             _ = stop_src.request_stop(io.worker())
             _ = grp^.wait_all(io)
+            svc.on_shard_shutdown(io)
             _ = svc^
             _ = dc^
             print("static_and_compression example OK")

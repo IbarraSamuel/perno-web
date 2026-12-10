@@ -176,7 +176,7 @@ def main() raises:
     var ex_entries = listdir("examples")
     var examples_ok = 0
     for entry in ex_entries:
-        if entry.endswith(".mojo"):
+        if entry.endswith(".mojo") and not entry.startswith("mojn_"):
             examples_ok += 1
             _compile_example(String("examples/", entry), examples_ok)
 

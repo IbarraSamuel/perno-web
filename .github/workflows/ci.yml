@@ -725,6 +725,9 @@ jobs:
       - name: Unit, DST, lint-guard & alloc_spy == 0 (perno_web_mojn)
         run: pixi run -e mojn test-mojn
 
+      - name: Runnable optional companion example (examples/mojn_companion.mojo)
+        run: pixi run -e mojn test-mojn-examples
+
       - name: Isolated .mojoc consumer & alloc_spy == 0 (perno_web_mojn)
         run: pixi run -e mojn test-mojoc-mojn
 

@@ -1,7 +1,7 @@
-"""Example 1: Hello Web — Radix routing, `Path` extraction, zero-vtable middleware & `serve_listener`."""
+"""Example 1: Hello Web — Radix routing, `Path`, `|` middleware stacking, per-route `Router.layer`, `TestClient`, & `serve_listener`."""
 
 from std.memory import MutPointer, Pointer
-from std.testing import assert_equal, assert_true
+from std.testing import assert_equal, assert_false, assert_true
 
 from perno import (
     FiberIo,
@@ -14,8 +14,8 @@ from perno import (
     run,
 )
 from perno.bytes import Bytes
-from perno.proactor import DefaultProactor
 from perno.service import Service
+from perno.spi import DefaultProactor
 from perno_http import (
     ClientConnection,
     DateCache,
@@ -30,9 +30,10 @@ from perno_web import (
     BodyLimitLayer,
     Path,
     RequestIdLayer,
+    Router,
     SecurityHeadersLayer,
 )
-from perno_web.spi import serve_listener
+from perno_web.spi import TestClient, serve_listener
 
 
 def _health() -> StaticString:
@@ -41,6 +42,23 @@ def _health() -> StaticString:
 
 def _greet(var name: Path[String]) -> String:
     return String("hello, ", name.value, "!")
+
+
+def _admin_info() -> StaticString:
+    return "admin-ok"
+
+
+def _build_app() raises -> App:
+    var admin = Router()
+    admin.get("/info", _admin_info)
+    # Per-route middleware applied only to nested `/admin/*` routes.
+    admin.layer(SecurityHeadersLayer())
+
+    var app = App()
+    app.get("/health", _health)
+    app.get("/hello/{name}", _greet)
+    app.nest("/admin", admin^)
+    return app^
 
 
 struct _SrvArgs[S: Service & Copyable & Deinitable](Deinitable, Movable):
@@ -83,15 +101,34 @@ def _serve_task[
 
 
 def main() raises:
-    def _entry(mut io: FiberIo[DefaultProactor]) raises -> Bool:
-        var app = App()
-        app.get("/health", _health)
-        app.get("/hello/{name}", _greet)
+    # 1. Zero-socket in-process verification via `TestClient` + `|` StackLayer
+    var test_svc = (
+        _build_app().into_service()
+        | RequestIdLayer()
+        | BodyLimitLayer(1024 * 1024)
+    )
+    var tc = TestClient(test_svc^)
 
+    var tr_pub = tc.get("/health")
+    tr_pub.assert_status(StatusCode.OK)
+    assert_true(Bool(tr_pub.header(HeaderId.X_REQUEST_ID)))
+    assert_false(Bool(tr_pub.header(HeaderId.X_CONTENT_TYPE_OPTIONS)))
+    assert_equal(tr_pub.text(), "ok")
+
+    var tr_adm = tc.get("/admin/info")
+    tr_adm.assert_status(StatusCode.OK)
+    assert_true(Bool(tr_adm.header(HeaderId.X_REQUEST_ID)))
+    assert_equal(
+        tr_adm.header_str(HeaderId.X_CONTENT_TYPE_OPTIONS).or_else(""),
+        "nosniff",
+    )
+    assert_equal(tr_adm.text(), "admin-ok")
+
+    # 2. Live HTTP/1.1 loopback verification via `serve_listener`
+    def _entry(mut io: FiberIo[DefaultProactor]) raises -> Bool:
         var svc = (
-            app^.into_service()
+            _build_app().into_service()
             | RequestIdLayer()
-            | SecurityHeadersLayer()
             | BodyLimitLayer(1024 * 1024)
         )
         var dc = DateCache()
@@ -119,7 +156,7 @@ def main() raises:
         with conn^.closing(io) as cli:
             var req1 = (
                 Request.builder()
-                .uri("/health")
+                .uri("/admin/info")
                 .header(HeaderId.HOST, "localhost")
                 .build()
             )
@@ -127,10 +164,12 @@ def main() raises:
             assert_equal(r1.status, StatusCode.OK)
             assert_true(Bool(r1.header(HeaderId.X_REQUEST_ID)))
             assert_equal(
-                r1.header("x-content-type-options").value(),
+                r1.header(HeaderId.X_CONTENT_TYPE_OPTIONS).value(),
                 Bytes.from_static("nosniff"),
             )
-            assert_equal(r1.take_body().collect(io), Bytes.from_static("ok"))
+            assert_equal(
+                r1.take_body().collect(io), Bytes.from_static("admin-ok")
+            )
 
             var req2 = (
                 Request.builder()
@@ -146,6 +185,7 @@ def main() raises:
 
         _ = stop_src.request_stop(io.worker())
         _ = grp^.wait_all(io)
+        svc.on_shard_shutdown(io)
         _ = svc^
         _ = dc^
         print("hello_web example OK")
