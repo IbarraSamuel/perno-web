@@ -83,7 +83,7 @@ def _ws_writer_fiber(mut wio: WebIo, var arg: _WsWriteHalfArg) raises:
 
 def _ws_iogroup_split_handler(var ws: WebSocketUpgrade) -> Response:
     def _on_ws(mut wio: WebIo, var sock: WebSocket) raises:
-        var rh, wh = sock^.into_split()
+        var rh, wh = sock^.into_split(wio)
         var wh_box = List[WsWriteHalf]()
         wh_box.append(wh^)
         var wh_ptr = Pointer(to=wh_box[0]).unsafe_origin_cast[

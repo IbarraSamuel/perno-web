@@ -24,9 +24,7 @@ Built on Perno, Perno-TLS, and Perno-HTTP (`==1.3.0.dev2026120805`).
 - **Internal (`perno_web._compat`)**: Isolated Mojo nightly shims.
 """
 
-from perno_http.request import Request
-from perno_http.response import Response
-from perno_http.status import StatusCode
+from perno_http import Request, Response, StatusCode
 from perno_web.compression import CompressionLayer, DecompressionLayer
 from perno_web.cookies import Cookie, CookieJar, Cookies, SameSite
 from perno_web.error import IntoResponse, Rejection, WebError, WebErrorCode

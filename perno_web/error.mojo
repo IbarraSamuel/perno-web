@@ -2,14 +2,18 @@
 
 from std.collections import Span
 
+from perno import IoError
 from perno.bytes import Bytes, BytesMut
-from perno.core.error import IoError
-from perno.core.traits import Send
-from perno_http.body import Body
-from perno_http.error import HttpError, HttpErrorCode
-from perno_http.headers import HeaderId, HeaderMap
-from perno_http.response import Response
-from perno_http.status import StatusCode
+from perno.spi import Send
+from perno_http import (
+    Body,
+    HeaderId,
+    HeaderMap,
+    HttpError,
+    HttpErrorCode,
+    Response,
+    StatusCode,
+)
 
 
 # ===-----------------------------------------------------------------------===#

@@ -37,7 +37,6 @@ from perno_web.extract import RawBytes
 from perno_web.middleware import (
     BodyLimitLayer,
     LayeredMakeService,
-    WebStackLayer,
 )
 from perno_web.router import App, Router
 
@@ -584,8 +583,8 @@ def test_compression_and_decompression_sim_proactor() raises:
     def _entry(mut io: FiberIo[SimProactor]) raises -> Bool:
         var app = App()
         app.post("/echo", _echo_bytes)
-        var stack = WebStackLayer(
-            DecompressionLayer(), CompressionLayer(min_compress_bytes=64)
+        var stack = DecompressionLayer() | CompressionLayer(
+            min_compress_bytes=64
         )
         var mk = LayeredMakeService(app^.into_make_service(), stack^)
         var svc = mk.make_service(0)

@@ -1,85 +1,20 @@
-"""Shard-local non-atomic reference counting (`LocalRc`) and zero-alloc `ResponseScratchPool`.
+"""Shard-local non-atomic reference counting (`LocalRc` re-export) and zero-alloc `ResponseScratchPool`.
 
 Designed exclusively for thread-per-core P-shard execution (`!Send`):
-- `LocalRc[T]` uses non-atomic reference counting (`!Send`), preventing shard-local
-  resources from crossing thread boundaries while satisfying `perno_http`'s
-  `Service: Copyable & Deinitable` contract for HTTP/2 stream cloning.
-- `ResponseScratchPool` maintains a ring of pre-allocated `BytesMut(65536)` slabs.
-  On steady-state hot paths, serialized JSON/response/request-id slices (`Bytes`)
-  are split off (`split_to(n).freeze()`) and dropped when `HttpServer` finishes
-  writing the response, returning each block's refcount to `1` so `reserve()`
-  reclaims the exact same slab in-place with zero heap allocations (`alloc_spy == 0`).
+- `LocalRc[T]` is re-exported from `perno` (non-atomic `!Send` reference counting,
+  satisfying `perno_http`'s `Service: Copyable & Deinitable` contract for HTTP/2
+  stream cloning without cross-core atomics).
+- `ResponseScratchPool` maintains a ring of pre-allocated `BytesMut(65536)` slabs
+  reclaimed in place via `BytesMut.reclaim_if_unique()` once prior responses are
+  sent and dropped (`alloc_spy == 0`).
 """
 
 from std.collections import Array
-from std.memory import Allocation, Layout, MutPointer, Pointer, alloc, dealloc
+from std.memory import MutPointer, Pointer
 
-from perno.bytes import Bytes, BytesMut
-
-
-# ===-----------------------------------------------------------------------===#
-# LocalRc[T] (!Send Non-Atomic Reference-Counted Handle)
-# ===-----------------------------------------------------------------------===#
-
-
-struct _LocalRcBox[T: Movable & Deinitable](not Movable):
-    var refcount: Int
-    var value: Self.T
-
-    def __init__(out self, var value: Self.T):
-        self.refcount = 1
-        self.value = value^
-
-
-struct LocalRc[T: Movable & Deinitable](Copyable, Deinitable, Movable):
-    """Non-atomic, explicitly `!Send` shard-local reference-counted pointer."""
-
-    var _ptr: Optional[MutPointer[_LocalRcBox[Self.T], MutUntrackedOrigin]]
-
-    def __init__(out self, var value: Self.T):
-        var a = alloc(Layout[_LocalRcBox[Self.T]].single())
-        var ptr = a^.unsafe_leak()
-        Pointer(to=ptr[].refcount).unsafe_write(1)
-        Pointer(to=ptr[].value).unsafe_write(value^)
-        self._ptr = Optional(ptr)
-
-    @inline(.always)
-    def __init__(out self, *, copy: Self):
-        if case .some(p) = copy._ptr:
-            p[].refcount += 1
-        self._ptr = copy._ptr
-
-    @inline(.always)
-    def __init__(out self, *, deinit move: Self):
-        self._ptr = move._ptr
-
-    def __deinit__(deinit self):
-        if case .some(p) = self._ptr:
-            p[].refcount -= 1
-            if p[].refcount == 0:
-                _ = Pointer(to=p[].value).unsafe_take_pointee()
-                dealloc(
-                    Allocation[_LocalRcBox[Self.T]](
-                        unsafe_owned_ptr=p,
-                        layout=Layout[_LocalRcBox[Self.T]].single(),
-                    )
-                )
-
-    @inline(.always)
-    def get(ref self) -> ref[self] Self.T:
-        return self._ptr.unsafe_value()[].value
-
-    @inline(.always)
-    def as_mut_ptr(mut self) -> MutPointer[Self.T, MutUntrackedOrigin]:
-        return Pointer(to=self._ptr.unsafe_value()[].value).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
-
-    @inline(.always)
-    def strong_count(self) -> Int:
-        if case .some(p) = self._ptr:
-            return p[].refcount
-        return 0
+from perno import LocalRc
+from perno.bytes import Bytes, BytesMut, BytesSlabPool
+from perno.spi import Io, random_u64
 
 
 # ===-----------------------------------------------------------------------===#
@@ -89,6 +24,15 @@ struct LocalRc[T: Movable & Deinitable](Copyable, Deinitable, Movable):
 
 comptime REQUEST_ID_HEX_LEN: Int = 32
 comptime _HEX_DIGITS: StaticString = "0123456789abcdef"
+
+
+def _default_epoch_salt() -> UInt64:
+    """Seeds per-pool request-ID epoch salt from OS CSPRNG (`perno.spi.random_u64`).
+    """
+    try:
+        return random_u64()
+    except:
+        return UInt64(0x5045524E4F574542)
 
 
 @inline(.always)
@@ -126,10 +70,11 @@ struct ResponseScratchPool(Defaultable, Deinitable, Movable):
     """Shard-local ring of pre-allocated `BytesMut(65536)` slabs (`alloc_spy == 0`).
 
     Each `acquire_slab(min_bytes)` selects the next slab in the ring, resets its
-    view length to 0, and calls `reserve(min_bytes)` if `spare_capacity() < min_bytes`.
-    Once prior responses from `ring_size` calls ago have been written and dropped,
-    the block refcount returns to `1` and `BytesMut.reserve()` reclaims the entire
-    64 KiB block in place with zero `malloc`/`free` calls.
+    view length to 0, reclaims unique ownership via `BytesMut.reclaim_if_unique()`,
+    and reserves `min_bytes` only if `spare_capacity() < min_bytes`. Once prior
+    responses from `ring_size` calls ago have been written and dropped, the block
+    refcount returns to `1` and the exact same 64 KiB block is reused in place
+    with zero `malloc`/`free` calls.
     """
 
     comptime DEFAULT_SLAB_SIZE: Int = 65536
@@ -141,13 +86,14 @@ struct ResponseScratchPool(Defaultable, Deinitable, Movable):
     var shard_id: Int
     var request_id_seq: UInt64
     var epoch_salt: UInt64
+    var _salt_needs_io_seed: Bool
 
     def __init__(out self):
         self = Self(
             slab_size=Self.DEFAULT_SLAB_SIZE,
             ring_size=Self.DEFAULT_RING_SIZE,
             shard_id=0,
-            epoch_salt=UInt64(0x5045524E4F574542),
+            epoch_salt=None,
         )
 
     def __init__(
@@ -156,18 +102,45 @@ struct ResponseScratchPool(Defaultable, Deinitable, Movable):
         slab_size: Int = Self.DEFAULT_SLAB_SIZE,
         ring_size: Int = Self.DEFAULT_RING_SIZE,
         shard_id: Int = 0,
-        epoch_salt: UInt64 = UInt64(0x5045524E4F574542),
+        epoch_salt: Optional[UInt64] = None,
+        defer_io_salt_seed: Bool = False,
     ):
         var sz = slab_size if slab_size >= 4096 else 4096
         var count = ring_size if ring_size >= 1 else 1
+        var pool = BytesSlabPool(slab_size=sz, max_slabs=count)
         self.slabs = List[BytesMut](capacity=count)
         for _ in range(count):
-            self.slabs.append(BytesMut(capacity=sz))
+            self.slabs.append(pool.acquire(sz))
         self.cursor = 0
         self.slab_size = sz
         self.shard_id = shard_id
         self.request_id_seq = UInt64(0)
-        self.epoch_salt = epoch_salt
+        if case .some(salt) = epoch_salt:
+            self.epoch_salt = salt
+            self._salt_needs_io_seed = False
+        elif defer_io_salt_seed:
+            self.epoch_salt = UInt64(0)
+            self._salt_needs_io_seed = True
+        else:
+            self.epoch_salt = _default_epoch_salt()
+            self._salt_needs_io_seed = False
+
+    @inline(.always)
+    def ensure_salt_seeded[I: Io](mut self, mut io: I):
+        """Seeds `epoch_salt` once via `io.io_fill_random` (deterministic under `SimProactor`, CSPRNG live).
+        """
+        if not self._salt_needs_io_seed:
+            return
+        self._salt_needs_io_seed = False
+        var raw = Array[UInt8, 8](fill=UInt8(0))
+        try:
+            io.io_fill_random(Span(raw))
+            var v: UInt64 = 0
+            for i in range(8):
+                v |= UInt64(raw[i]) << UInt64(i * 8)
+            self.epoch_salt = v
+        except:
+            self.epoch_salt = _default_epoch_salt()
 
     @inline(.always)
     def ring_len(self) -> Int:
@@ -190,6 +163,7 @@ struct ResponseScratchPool(Defaultable, Deinitable, Movable):
             origin_of(self)
         ]()
         ptr[].clear()
+        _ = ptr[].reclaim_if_unique()
         if ptr[].spare_capacity() < need:
             ptr[].reserve(need)
         return ptr

@@ -2,7 +2,7 @@
 
 from std.collections import List
 
-from perno.core.traits import Send
+from perno.spi import Send
 from perno_web.router import App, MethodFilter, RouteRecord, Router
 
 

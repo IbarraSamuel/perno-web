@@ -3,161 +3,54 @@
 from std.collections import List, Span
 
 from perno.bytes import Bytes
-from perno.core.traits import Send
-from perno_http.headers import HeaderId, HeaderMap
-from perno_http.response import Response
+from perno.spi import Send
+from perno_http import HeaderId, HeaderMap, Response
+from perno_http.spi import (
+    SameSite,
+    trim_ows,
+    validate_cookie_domain as _http_validate_cookie_domain,
+    validate_cookie_name as _http_validate_cookie_name,
+    validate_cookie_path as _http_validate_cookie_path,
+    validate_cookie_value as _http_validate_cookie_value,
+)
 from perno_web.error import Rejection, WebError, WebErrorCode
 from perno_web.extract import FromRequestParts, RequestParts
 
 
 # ===-----------------------------------------------------------------------===#
-# SameSite
+# RFC 6265 Validation Helpers (Backed by `perno_http.spi`)
 # ===-----------------------------------------------------------------------===#
-
-
-@fieldwise_init
-struct SameSite(
-    Defaultable, Equatable, Hashable, Send, TrivialRegisterPassable, Writable
-):
-    """RFC 6265bis `SameSite` cookie attribute (`Lax`, `Strict`, `None_`)."""
-
-    var code: UInt8
-
-    comptime Lax = Self(0)
-    comptime Strict = Self(1)
-    comptime None_ = Self(2)
-
-    @inline(.always)
-    def __init__(out self):
-        self.code = 0
-
-    @inline(.always)
-    def as_static_string(self) -> StaticString:
-        if self.code == 1:
-            return "Strict"
-        if self.code == 2:
-            return "None"
-        return "Lax"
-
-    def write_to(self, mut writer: Some[Writer]):
-        writer.write(self.as_static_string())
-
-
-# ===-----------------------------------------------------------------------===#
-# RFC 6265 Validation Helpers
-# ===-----------------------------------------------------------------------===#
-
-
-@inline(.always)
-def _is_tchar(b: UInt8) -> Bool:
-    if b >= UInt8(ord("a")) and b <= UInt8(ord("z")):
-        return True
-    if b >= UInt8(ord("A")) and b <= UInt8(ord("Z")):
-        return True
-    if b >= UInt8(ord("0")) and b <= UInt8(ord("9")):
-        return True
-    return (
-        b == UInt8(ord("!"))
-        or b == UInt8(ord("#"))
-        or b == UInt8(ord("$"))
-        or b == UInt8(ord("%"))
-        or b == UInt8(ord("&"))
-        or b == UInt8(ord("'"))
-        or b == UInt8(ord("*"))
-        or b == UInt8(ord("+"))
-        or b == UInt8(ord("-"))
-        or b == UInt8(ord("."))
-        or b == UInt8(ord("^"))
-        or b == UInt8(ord("_"))
-        or b == UInt8(ord("`"))
-        or b == UInt8(ord("|"))
-        or b == UInt8(ord("~"))
-    )
-
-
-@inline(.always)
-def _is_cookie_octet(b: UInt8) -> Bool:
-    """RFC 6265 Section 4.1.1 `cookie-octet`: US-ASCII visible excluding SP, DQUOTE, ',', ';', '\\'.
-    """
-    if b == 0x21:
-        return True
-    if b >= 0x23 and b <= 0x2B:
-        return True
-    if b >= 0x2D and b <= 0x3A:
-        return True
-    if b >= 0x3C and b <= 0x5B:
-        return True
-    if b >= 0x5D and b <= 0x7E:
-        return True
-    return False
 
 
 def validate_cookie_name(name: Span[UInt8, _]) raises WebError:
     """Validates a cookie name per RFC 6265 Section 4.1.1 (`1*tchar`)."""
-    if len(name) == 0:
-        raise WebError.simple(
-            WebErrorCode.INVALID_COOKIE, "cookie name cannot be empty"
-        )
-    for i in range(len(name)):
-        if not _is_tchar(name[i]):
-            raise WebError.simple(
-                WebErrorCode.INVALID_COOKIE,
-                "invalid character in cookie name",
-            )
+    try:
+        _http_validate_cookie_name(name)
+    except err:
+        raise WebError.simple(WebErrorCode.INVALID_COOKIE, err.message)
 
 
 def validate_cookie_value(val: Span[UInt8, _]) raises WebError:
     """Validates a cookie value per RFC 6265 Section 4.1.1 (`*cookie-octet` or `DQUOTE *cookie-octet DQUOTE`).
     """
-    var n = len(val)
-    if n == 0:
-        return
-    var start = 0
-    var end = n
-    if n >= 2 and val[0] == UInt8(ord('"')) and val[n - 1] == UInt8(ord('"')):
-        start = 1
-        end = n - 1
-    for i in range(start, end):
-        if not _is_cookie_octet(val[i]):
-            raise WebError.simple(
-                WebErrorCode.INVALID_COOKIE,
-                "invalid character in cookie value",
-            )
+    try:
+        _http_validate_cookie_value(val)
+    except err:
+        raise WebError.simple(WebErrorCode.INVALID_COOKIE, err.message)
 
 
 def validate_cookie_domain(domain: Span[UInt8, _]) raises WebError:
-    var n = len(domain)
-    if n == 0:
-        raise WebError.simple(
-            WebErrorCode.INVALID_COOKIE, "cookie domain cannot be empty"
-        )
-    for i in range(n):
-        var b = domain[i]
-        if (
-            b <= 0x20
-            or b >= 0x7F
-            or b == UInt8(ord(";"))
-            or b == UInt8(ord(","))
-        ):
-            raise WebError.simple(
-                WebErrorCode.INVALID_COOKIE,
-                "invalid character in cookie domain",
-            )
+    try:
+        _http_validate_cookie_domain(domain)
+    except err:
+        raise WebError.simple(WebErrorCode.INVALID_COOKIE, err.message)
 
 
 def validate_cookie_path(path: Span[UInt8, _]) raises WebError:
-    var n = len(path)
-    if n == 0:
-        raise WebError.simple(
-            WebErrorCode.INVALID_COOKIE, "cookie path cannot be empty"
-        )
-    for i in range(n):
-        var b = path[i]
-        if b < 0x20 or b >= 0x7F or b == UInt8(ord(";")):
-            raise WebError.simple(
-                WebErrorCode.INVALID_COOKIE,
-                "invalid character in cookie path",
-            )
+    try:
+        _http_validate_cookie_path(path)
+    except err:
+        raise WebError.simple(WebErrorCode.INVALID_COOKIE, err.message)
 
 
 @inline(.always)
@@ -502,19 +395,6 @@ struct CookieJar(Copyable, Defaultable, Deinitable, Movable, Send):
 # ===-----------------------------------------------------------------------===#
 
 
-@inline(.always)
-def _trim_ows[
-    mut: Bool, //, origin: Origin[mut=mut]
-](sp: Span[UInt8, origin]) -> Span[UInt8, origin]:
-    var start = 0
-    var end = len(sp)
-    while start < end and (sp[start] == 0x20 or sp[start] == 0x09):
-        start += 1
-    while end > start and (sp[end - 1] == 0x20 or sp[end - 1] == 0x09):
-        end -= 1
-    return sp.unsafe_subspan(offset=start, length=end - start)
-
-
 def _parse_cookie_header_into(
     raw: Span[UInt8, _], mut jar: CookieJar, strict: Bool
 ) raises WebError:
@@ -524,7 +404,7 @@ def _parse_cookie_header_into(
         var semi = pos
         while semi < n and raw[semi] != UInt8(ord(";")):
             semi += 1
-        var pair = _trim_ows(raw.unsafe_subspan(offset=pos, length=semi - pos))
+        var pair = trim_ows(raw.unsafe_subspan(offset=pos, length=semi - pos))
         pos = semi + 1
         if len(pair) == 0:
             if strict:
@@ -543,8 +423,8 @@ def _parse_cookie_header_into(
                     WebErrorCode.INVALID_COOKIE, "malformed cookie pair"
                 )
             continue
-        var k_sp = _trim_ows(pair.unsafe_subspan(offset=0, length=eq))
-        var v_sp = _trim_ows(
+        var k_sp = trim_ows(pair.unsafe_subspan(offset=0, length=eq))
+        var v_sp = trim_ows(
             pair.unsafe_subspan(offset=eq + 1, length=len(pair) - (eq + 1))
         )
         try:

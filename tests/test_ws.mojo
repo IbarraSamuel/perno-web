@@ -403,7 +403,7 @@ def _ws_echo_route(var ws: WebSocketUpgrade) -> Response:
 
 def _ws_split_route(var ws: WebSocketUpgrade) -> Response:
     def _on_ws(mut io: WebIo, var sock: WebSocket) raises:
-        var rh, wh = sock^.into_split()
+        var rh, wh = sock^.into_split(io)
         while True:
             var msg_opt = rh.recv(io)
             if not msg_opt:

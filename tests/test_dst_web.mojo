@@ -86,7 +86,7 @@ from perno_web import (
     WsMessage,
 )
 from perno_web.extract import ShardStreamTracker, WebIo
-from perno_web.middleware import LayeredMakeService, WebStackLayer
+from perno_web.middleware import LayeredMakeService
 from perno_web.router import RouterService
 from perno_web.server import serve_listener
 from perno_web.spi import (
@@ -301,18 +301,13 @@ def _run_full_stack_dst(seed: UInt64, faults: SimFaultConfig) raises:
             allow_credentials=True,
             max_age=Optional(600),
         )
-        var layer_stack = WebStackLayer(
-            WebStackLayer(
-                WebStackLayer(
-                    DecompressionLayer(),
-                    CompressionLayer(min_compress_bytes=64),
-                ),
-                WebStackLayer(cors^, RequestIdLayer()),
-            ),
-            WebStackLayer(
-                BodyLimitLayer(8192),
-                TimeoutLayer(Duration.ms(500)),
-            ),
+        var layer_stack = (
+            DecompressionLayer()
+            | CompressionLayer(min_compress_bytes=64)
+            | cors^
+            | RequestIdLayer()
+            | BodyLimitLayer(8192)
+            | TimeoutLayer(Duration.ms(500))
         )
         var mk = LayeredMakeService(app^.into_make_service(), layer_stack^)
         var svc = mk.make_service(0)

@@ -29,13 +29,9 @@ from std.memory import (
 from std.reflection import reflect
 from std.sys import size_of
 
-from perno.bytes import Bytes, BytesMut
-from perno.core.traits import Send
-from perno.io.traits import Io
-from perno_http.body import Body
-from perno_http.headers import HeaderId, HeaderMap
-from perno_http.response import Response
-from perno_http.status import StatusCode
+from perno.bytes import Bytes, BytesMut, validate_utf8
+from perno.spi import Io, Send
+from perno_http import Body, HeaderId, HeaderMap, Response, StatusCode
 from perno_web._json_num import (
     parse_f64_span,
     write_f64_into,
@@ -47,7 +43,6 @@ from perno_web.extract import (
     FromRequest,
     RequestParts,
     check_content_length_and_collect,
-    validate_utf8,
 )
 from perno_web.response import PooledIntoResponse
 from perno_web.scratch import ResponseScratchPool

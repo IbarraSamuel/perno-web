@@ -1,24 +1,22 @@
 """Regression tests for security-cap and protocol edge-case bugs found during adversarial probing."""
 
 from std.collections import List
-from std.os import mkdir, remove, rmdir
-from std.tempfile import mkdtemp
+from std.os import remove, rmdir
 from std.testing import TestSuite, assert_equal, assert_true
 
 from perno import StopToken
 from perno.bytes import Bytes
-from perno.io.fs import File, OpenOptions
-from perno.io.traits import EagerIo
+from perno.spi import EagerIo, File, OpenOptions, create_dir, random_u64
 from perno.service import Service
 from perno_http import (
     Body,
+    BodyChannel,
     BodyStream,
     HeaderId,
     Request,
     Response,
     StatusCode,
 )
-from perno_http.body import BodyEvent, H2BodySlot
 from perno_web import (
     App,
     BodyLimitLayer,
@@ -87,23 +85,20 @@ def test_overflowing_content_length_pre_rejected_without_reading_body() raises:
     var io = EagerIo()
     var tok = StopToken()
 
-    var slot = H2BodySlot.allocate(capacity=4)
-    _ = slot[].channel.try_send(
-        BodyEvent.data(Bytes.from_static('{"ok":true}'))
-    )
-    _ = slot[].channel.try_send(BodyEvent.end())
+    var tx, stream_body = BodyChannel.create(capacity=4)
+    _ = tx.try_send_data(Bytes.from_static('{"ok":true}'))
     var req = (
         Request.builder()
         .method("POST")
         .uri("/j")
         .header(HeaderId.CONTENT_TYPE, "application/json")
         .header(HeaderId.CONTENT_LENGTH, "99999999999999999999999999999")
-        .body(Body.stream(BodyStream.from_h2_slot(slot, retain=True)))
+        .body(stream_body^)
         .build()
     )
     var resp = svc.call(io, req^, tok)
-    var aborted = slot[].aborted
-    H2BodySlot.release(slot)
+    var aborted = tx.is_closed() and tx.peer_stop_token().stop_requested()
+    tx.close()
     assert_true(
         resp.status == StatusCode.PAYLOAD_TOO_LARGE
         or resp.status == StatusCode.BAD_REQUEST
@@ -114,9 +109,10 @@ def test_overflowing_content_length_pre_rejected_without_reading_body() raises:
 def test_if_none_match_non_wildcard_star_prefix_does_not_match() raises:
     """`If-None-Match: *extra` is not `*` and must not return `304 Not Modified`.
     """
-    var base = mkdtemp(prefix="pw_reg_inm_")
+    var io = EagerIo()
+    var base = String("/tmp/pw_reg_inm_", String(random_u64()))
+    create_dir(io, base)
     try:
-        var io = EagerIo()
         var f = File.open(io, base + "/ten.txt", OpenOptions.write_create())
         with f^.closing(io) as fh:
             _ = fh.write_all_at(io, Int64(0), "0123456789".as_bytes())

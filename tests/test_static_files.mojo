@@ -1,16 +1,21 @@
 """Unit, security, and SimProactor DST tests for `ServeDir`, `ServeFile`, `PathSecurity`, and `MimeType`."""
 
 from std.collections import List
-from std.os import mkdir, remove, rmdir, symlink
-from std.os.path import realpath as os_realpath
-from std.tempfile import mkdtemp
+from std.os import remove, rmdir, symlink
 from std.testing import TestSuite, assert_equal, assert_false, assert_true
 
 from perno import FiberIo, StopToken, sim_run
 from perno.bytes import Bytes
-from perno.io.fs import File, OpenOptions, create_dir
-from perno.io.traits import EagerIo, Io
-from perno.proactor import SimProactor
+from perno.spi import (
+    EagerIo,
+    File,
+    Io,
+    OpenOptions,
+    SimProactor,
+    canonicalize,
+    create_dir,
+    random_u64,
+)
 from perno.service import Service
 from perno_http import (
     Body,
@@ -69,12 +74,14 @@ def _cleanup_tree(base: String):
 
 
 def _setup_real_fixture() raises -> Tuple[String, String, String]:
-    var base = mkdtemp(prefix="perno_web_static_")
+    var io = EagerIo()
+    var base = String("/tmp/perno_web_static_", String(random_u64()))
+    create_dir(io, base)
     var root = base + "/root"
     var outside = base + "/outside"
-    mkdir(root)
-    mkdir(root + "/sub")
-    mkdir(outside)
+    create_dir(io, root)
+    create_dir(io, root + "/sub")
+    create_dir(io, outside)
 
     _write_real_file(root + "/index.html", "<h1>Index</h1>".as_bytes())
     _write_real_file(root + "/README.md", "ReadMeExactCase".as_bytes())
@@ -88,8 +95,8 @@ def _setup_real_fixture() raises -> Tuple[String, String, String]:
         large.append(UInt8(ord("a") + (i % 26)))
     _write_real_file(root + "/large.bin", Span(large))
 
-    var root_real = os_realpath(root)
-    var outside_real = os_realpath(outside)
+    var root_real = canonicalize(io, root)
+    var outside_real = canonicalize(io, outside)
     symlink(root_real + "/sub/hello.txt", root + "/link_inside.txt")
     symlink(outside_real + "/secret.txt", root + "/link_escape.txt")
     symlink(outside_real, root + "/dir_escape")

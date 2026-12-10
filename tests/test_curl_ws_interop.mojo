@@ -21,16 +21,16 @@ Exercises:
 from std.atomic import Atomic, Ordering
 from std.collections import List
 from std.memory import MutOpaquePointer, MutPointer, Pointer
-from std.os import mkdir, remove, rmdir
+from std.os import remove, rmdir
 from std.os.path import exists
 from std.subprocess import run
 from std.sys import CompilationTarget
-from std.tempfile import mkdtemp
 from std.testing import TestSuite, assert_equal, assert_true
 from std.time import sleep
 
 from perno import RuntimeConfig, SockAddr
 from perno.bytes import Bytes
+from perno.spi import EagerIo, create_dir, random_u64
 from perno.core.traits import Send
 from perno.sched.runtime import EpollProactor, KqueueProactor, Proactor, Runtime
 from perno.sys.thread import Thread
@@ -64,7 +64,6 @@ from perno_web.extract import WebIo
 from perno_web.middleware import (
     LayeredMakeService,
     RequestIdLayer,
-    WebStackLayer,
 )
 from perno_web.response import text_response
 from perno_web.router import AppMakeService
@@ -248,15 +247,11 @@ def _web_interop_worker[
         app.get("/ws-small", _ws_small)
         ServeDir(ctx[].static_root).mount(app.router, "/static")
 
-        var stack = WebStackLayer(
-            WebStackLayer(
-                DecompressionLayer(),
-                CompressionLayer(min_compress_bytes=64),
-            ),
-            WebStackLayer(
-                RequestIdLayer(),
-                BodyLimitLayer(4096),
-            ),
+        var stack = (
+            DecompressionLayer()
+            | CompressionLayer(min_compress_bytes=64)
+            | RequestIdLayer()
+            | BodyLimitLayer(4096)
         )
         var make_svc = LayeredMakeService(app^.into_make_service(), stack^)
 
@@ -472,7 +467,9 @@ def _write_bytes_file(path: String, data: Span[UInt8, _]) raises:
 def test_curl_h1_h2_and_python_rfc6455_ws_interop() raises:
     _assert_curl_http2()
     var py_bin = _find_python3()
-    var base = mkdtemp(prefix="perno_web_interop_")
+    var io0 = EagerIo()
+    var base = String("/tmp/perno_web_interop_", String(random_u64()))
+    create_dir(io0, base)
     var static_dir = base + "/static"
     var ca_path = base + "/ca.pem"
     var static_file = static_dir + "/hello.txt"
@@ -481,7 +478,7 @@ def test_curl_h1_h2_and_python_rfc6455_ws_interop() raises:
     var bomb_file = base + "/bomb.gz"
     var ws_script = base + "/ws_interop.py"
 
-    mkdir(static_dir)
+    create_dir(io0, static_dir)
     with open(ca_path, "w") as f:
         f.write(String(CA_CERT_PEM))
     var static_content = String(

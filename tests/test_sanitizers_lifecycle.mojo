@@ -14,11 +14,10 @@ Exercises:
 from std.atomic import Atomic, Ordering
 from std.collections import Array, List
 from std.memory import MutOpaquePointer, MutPointer, Pointer
-from std.os import mkdir, remove, rmdir
+from std.os import remove, rmdir
 from std.os.path import exists
 from std.sys import CompilationTarget
 from std.sys.defines import get_defined_bool, get_defined_int
-from std.tempfile import mkdtemp
 from std.testing import TestSuite, assert_equal, assert_true
 from std.time import sleep
 
@@ -33,7 +32,8 @@ from perno import (
 from perno.bytes import Bytes, BytesMut
 from perno.core.traits import Send, Sync
 from perno.fiber.executor import CoreShard, FiberExecutor
-from perno.io.fs import File, OpenOptions
+from perno.io.fs import File, OpenOptions, create_dir
+from perno.spi import random_u64
 from perno.io.traits import EagerIo, Io
 from perno.sched.runtime import (
     EpollProactor,
@@ -88,7 +88,7 @@ from perno_web import (
     WsMessage,
 )
 from perno_web.extract import WebIo
-from perno_web.middleware import LayeredMakeService, WebStackLayer
+from perno_web.middleware import LayeredMakeService
 from perno_web.scratch import LocalRc, ResponseScratchPool
 from perno_web.server import serve_on_runtime
 from perno_web.spi import WS_OPCODE_TEXT, WsFrameCodec
@@ -263,7 +263,7 @@ def _json_shard_route(
 
 def _ws_split_route(var ws: WebSocketUpgrade) -> Response:
     def _on_ws(mut wio: WebIo, var sock: WebSocket) raises:
-        var rh, wh = sock^.into_split()
+        var rh, wh = sock^.into_split(wio)
         while True:
             var m_opt = rh.recv(wio)
             if not m_opt:
@@ -673,9 +673,10 @@ def _run_multishard_web_lifecycle[
         app.router, "/static"
     )
 
-    var stack = WebStackLayer(
-        WebStackLayer(RequestIdLayer(), SecurityHeadersLayer()),
-        CompressionLayer(min_compress_bytes=64),
+    var stack = (
+        RequestIdLayer()
+        | SecurityHeadersLayer()
+        | CompressionLayer(min_compress_bytes=64)
     )
     var make_svc = LayeredMakeService(app^.into_make_service(), stack^)
 
@@ -730,11 +731,12 @@ def _run_multishard_web_lifecycle[
 
 
 def test_multishard_app_make_service_full_lifecycle() raises:
-    var root = mkdtemp(prefix="perno_web_san_")
+    var io = EagerIo()
+    var root = String("/tmp/perno_web_san_", String(random_u64()))
+    create_dir(io, root)
     var small_path = root + "/small.txt"
     var bin_path = root + "/asset.bin"
     try:
-        var io = EagerIo()
         var f1 = File.open(io, small_path, OpenOptions.write_create())
         with f1^.closing(io) as fh1:
             _ = fh1.write_all_at(io, Int64(0), "0123456789".as_bytes())

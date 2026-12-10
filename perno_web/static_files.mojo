@@ -1,4 +1,4 @@
-"""Static file serving (`ServeDir`, `ServeFile`, `PathSecurity`, `MimeType`) with `Body.Stream`, `ETag`, `Range`, and traversal/symlink defense."""
+"""Static file serving (`ServeDir`, `ServeFile`, `PathSecurity`, `MimeType`) with async `openat`/`fstat`/`canonicalize`, `BodyChannel`, `ETag`, `Range`, and traversal/symlink defense."""
 
 from std.collections import Array, List, Span
 from std.memory import (
@@ -6,77 +6,64 @@ from std.memory import (
     ArcPointer,
     ImmPointer,
     Layout,
+    MaybeUninit,
     MutOpaquePointer,
     MutPointer,
     Pointer,
     alloc,
     dealloc,
+    forget_deinit,
 )
-from std.os.path import realpath as os_realpath
 from std.sys import inlined_assembly
 
-from perno.bytes import Bytes, BytesMut
-from perno.core.error import IoError
-from perno.core.header import WorkerHandle
-from perno.core.stop import StopCallbackNode, StopSource, StopToken
-from perno.core.traits import Send
-from perno.core.waker import WaitNode
-from perno.io.fs import File, FileMetadata, read_dir, symlink_metadata
-from perno.io.traits import Io
+from perno import Duration, File, IoError, OpenOptions, StopToken
+from perno.bytes import Bytes, BytesMut, validate_utf8
 from perno.service import Service
-from perno_http.body import Body, BodyEvent, BodyStream, H2AbortFn, H2BodySlot
-from perno_http.date_cache import IMF_FIXDATE_LEN, format_imf_fixdate
-from perno_http.error import HttpError, HttpErrorCode
-from perno_http.headers import HeaderId, HeaderMap
-from perno_http.method import Method
-from perno_http.request import Request
-from perno_http.response import Response
-from perno_http.status import StatusCode
-from perno_http.uri import Uri
-from perno_web.error import Rejection, WebError, WebErrorCode
-from perno_web.extract import (
-    ShardStreamTracker,
-    WebIo,
-    parse_decimal_int,
-    validate_utf8,
+from perno.spi import (
+    FileMetadata,
+    Io,
+    Send,
+    WaitNode,
+    WorkerHandle,
+    canonicalize,
+    read_dir,
+    sendfile_to as perno_sendfile_to,
+    symlink_metadata,
 )
+from perno_http import (
+    Body,
+    BodyChannel,
+    BodyStream,
+    HeaderId,
+    HeaderMap,
+    HttpError,
+    HttpErrorCode,
+    Method,
+    Request,
+    Response,
+    StatusCode,
+    Uri,
+)
+from perno_http.spi import (
+    BodySender,
+    ByteRangeSpec,
+    IMF_FIXDATE_LEN,
+    ascii_eq_ignore_case,
+    format_content_range,
+    format_imf_fixdate,
+    if_none_match_matches,
+    if_range_matches,
+    parse_byte_range_from_headers,
+    parse_http_date,
+)
+from perno_web.error import Rejection, WebError, WebErrorCode
+from perno_web.extract import ShardStreamTracker, WebIo
 from perno_web.router import MethodFilter, RouteMeta, Router, WebContext
 
 
 # ===-----------------------------------------------------------------------===#
-# ASCII & Byte Helpers
+# Byte & Hex Helpers
 # ===-----------------------------------------------------------------------===#
-
-
-@inline(.always)
-def _ascii_lower(b: UInt8) -> UInt8:
-    if b >= UInt8(ord("A")) and b <= UInt8(ord("Z")):
-        return b + 32
-    return b
-
-
-@inline(.always)
-def _eq_ascii_lower(sp: Span[UInt8, _], lower: StaticString) -> Bool:
-    var lb = lower.as_bytes()
-    if len(sp) != len(lb):
-        return False
-    for i in range(len(sp)):
-        if _ascii_lower(sp[i]) != lb[i]:
-            return False
-    return True
-
-
-@inline(.always)
-def _trim_ows[origin: Origin](sp: Span[UInt8, origin]) -> Span[UInt8, origin]:
-    var s = 0
-    var e = len(sp)
-    while s < e and (sp[s] == UInt8(ord(" ")) or sp[s] == UInt8(ord("\t"))):
-        s += 1
-    while e > s and (
-        sp[e - 1] == UInt8(ord(" ")) or sp[e - 1] == UInt8(ord("\t"))
-    ):
-        e -= 1
-    return sp.unsafe_subspan(offset=s, length=e - s)
 
 
 @inline(.always)
@@ -107,6 +94,14 @@ def _u64_to_hex_bytes(val: UInt64, mut out: BytesMut):
         out.push(buf[n - 1 - i])
 
 
+@inline(.always)
+def _close_file_quiet[I: Io](mut io: I, var f: File):
+    try:
+        f^.close(io)
+    except:
+        pass
+
+
 # ===-----------------------------------------------------------------------===#
 # MimeType
 # ===-----------------------------------------------------------------------===#
@@ -122,69 +117,69 @@ struct MimeType:
             sp = sp.unsafe_subspan(offset=1, length=len(sp) - 1)
         if len(sp) == 0:
             return "application/octet-stream"
-        if _eq_ascii_lower(sp, "html") or _eq_ascii_lower(sp, "htm"):
+        if ascii_eq_ignore_case(sp, "html") or ascii_eq_ignore_case(sp, "htm"):
             return "text/html; charset=utf-8"
-        if _eq_ascii_lower(sp, "css"):
+        if ascii_eq_ignore_case(sp, "css"):
             return "text/css; charset=utf-8"
-        if _eq_ascii_lower(sp, "js") or _eq_ascii_lower(sp, "mjs"):
+        if ascii_eq_ignore_case(sp, "js") or ascii_eq_ignore_case(sp, "mjs"):
             return "application/javascript; charset=utf-8"
-        if _eq_ascii_lower(sp, "json"):
+        if ascii_eq_ignore_case(sp, "json"):
             return "application/json; charset=utf-8"
-        if _eq_ascii_lower(sp, "xml"):
+        if ascii_eq_ignore_case(sp, "xml"):
             return "application/xml; charset=utf-8"
         if (
-            _eq_ascii_lower(sp, "txt")
-            or _eq_ascii_lower(sp, "log")
-            or _eq_ascii_lower(sp, "md")
+            ascii_eq_ignore_case(sp, "txt")
+            or ascii_eq_ignore_case(sp, "log")
+            or ascii_eq_ignore_case(sp, "md")
         ):
             return "text/plain; charset=utf-8"
-        if _eq_ascii_lower(sp, "csv"):
+        if ascii_eq_ignore_case(sp, "csv"):
             return "text/csv; charset=utf-8"
-        if _eq_ascii_lower(sp, "svg"):
+        if ascii_eq_ignore_case(sp, "svg"):
             return "image/svg+xml"
-        if _eq_ascii_lower(sp, "png"):
+        if ascii_eq_ignore_case(sp, "png"):
             return "image/png"
-        if _eq_ascii_lower(sp, "jpg") or _eq_ascii_lower(sp, "jpeg"):
+        if ascii_eq_ignore_case(sp, "jpg") or ascii_eq_ignore_case(sp, "jpeg"):
             return "image/jpeg"
-        if _eq_ascii_lower(sp, "gif"):
+        if ascii_eq_ignore_case(sp, "gif"):
             return "image/gif"
-        if _eq_ascii_lower(sp, "webp"):
+        if ascii_eq_ignore_case(sp, "webp"):
             return "image/webp"
-        if _eq_ascii_lower(sp, "avif"):
+        if ascii_eq_ignore_case(sp, "avif"):
             return "image/avif"
-        if _eq_ascii_lower(sp, "ico"):
+        if ascii_eq_ignore_case(sp, "ico"):
             return "image/x-icon"
-        if _eq_ascii_lower(sp, "wasm"):
+        if ascii_eq_ignore_case(sp, "wasm"):
             return "application/wasm"
-        if _eq_ascii_lower(sp, "webmanifest"):
+        if ascii_eq_ignore_case(sp, "webmanifest"):
             return "application/manifest+json"
-        if _eq_ascii_lower(sp, "woff"):
+        if ascii_eq_ignore_case(sp, "woff"):
             return "font/woff"
-        if _eq_ascii_lower(sp, "woff2"):
+        if ascii_eq_ignore_case(sp, "woff2"):
             return "font/woff2"
-        if _eq_ascii_lower(sp, "ttf"):
+        if ascii_eq_ignore_case(sp, "ttf"):
             return "font/ttf"
-        if _eq_ascii_lower(sp, "otf"):
+        if ascii_eq_ignore_case(sp, "otf"):
             return "font/otf"
-        if _eq_ascii_lower(sp, "mp3"):
+        if ascii_eq_ignore_case(sp, "mp3"):
             return "audio/mpeg"
-        if _eq_ascii_lower(sp, "ogg"):
+        if ascii_eq_ignore_case(sp, "ogg"):
             return "audio/ogg"
-        if _eq_ascii_lower(sp, "wav"):
+        if ascii_eq_ignore_case(sp, "wav"):
             return "audio/wav"
-        if _eq_ascii_lower(sp, "mp4"):
+        if ascii_eq_ignore_case(sp, "mp4"):
             return "video/mp4"
-        if _eq_ascii_lower(sp, "webm"):
+        if ascii_eq_ignore_case(sp, "webm"):
             return "video/webm"
-        if _eq_ascii_lower(sp, "pdf"):
+        if ascii_eq_ignore_case(sp, "pdf"):
             return "application/pdf"
-        if _eq_ascii_lower(sp, "zip"):
+        if ascii_eq_ignore_case(sp, "zip"):
             return "application/zip"
-        if _eq_ascii_lower(sp, "gz"):
+        if ascii_eq_ignore_case(sp, "gz"):
             return "application/gzip"
-        if _eq_ascii_lower(sp, "tar"):
+        if ascii_eq_ignore_case(sp, "tar"):
             return "application/x-tar"
-        if _eq_ascii_lower(sp, "zst"):
+        if ascii_eq_ignore_case(sp, "zst"):
             return "application/zstd"
         return "application/octet-stream"
 
@@ -210,7 +205,7 @@ struct MimeType:
 
 
 # ===-----------------------------------------------------------------------===#
-# PathSecurity (Traversal, Percent-Encoding, Symlink, & Case Sensitivity)
+# PathSecurity (Traversal, Percent-Encoding, TOCTOU-Free openat/fstat, Symlinks)
 # ===-----------------------------------------------------------------------===#
 
 
@@ -234,16 +229,6 @@ def _contains_double_encoded_trick(decoded: Span[UInt8, _]) -> Bool:
                     return True
         i += 1
     return False
-
-
-def _lexical_normalize_dir(path: StringSpan) -> String:
-    var sp = path.as_bytes()
-    var end = len(sp)
-    while end > 1 and sp[end - 1] == UInt8(ord("/")):
-        end -= 1
-    if end == 0:
-        return String(".")
-    return String(unsafe_from_utf8=sp.unsafe_subspan(offset=0, length=end))
 
 
 def _join_path(base: String, seg: String) -> String:
@@ -287,8 +272,26 @@ def _is_within_root(resolved: String, root_real: String) -> Bool:
     return resolved.startswith(root_real + "/")
 
 
+@inline(.always)
+def _reject_symlink(hide_symlinks: Bool) -> Rejection:
+    if hide_symlinks:
+        return Rejection.not_found()
+    return Rejection.forbidden(
+        "symlinks are forbidden", WebErrorCode.PATH_TRAVERSAL
+    )
+
+
+@inline(.always)
+def _reject_symlink_escape(hide_symlinks: Bool) -> Rejection:
+    if hide_symlinks:
+        return Rejection.not_found()
+    return Rejection.forbidden(
+        "symlink escapes static root", WebErrorCode.PATH_TRAVERSAL
+    )
+
+
 struct PathSecurity:
-    """Canonical path traversal, percent-encoding, symlink-escape, and case-sensitivity defense.
+    """Canonical path traversal, percent-encoding, symlink-escape, TOCTOU, and case-sensitivity defense.
     """
 
     @staticmethod
@@ -400,11 +403,13 @@ struct PathSecurity:
     def resolve_root[
         I: Io
     ](mut io: I, root: StringSpan) raises Rejection -> String:
-        if io.io_is_simulated():
-            return _lexical_normalize_dir(root)
+        """Resolves the canonical root directory asynchronously (live off-reactor + `SimProactor`).
+        """
         try:
-            return os_realpath(String(root))
-        except:
+            return canonicalize(io, String(root))
+        except err:
+            if err == IoError.ACCES:
+                raise Rejection.forbidden()
             raise Rejection.not_found("static root not found")
 
     @staticmethod
@@ -446,6 +451,8 @@ struct PathSecurity:
         hide_symlinks: Bool = False,
         strict_case: Bool = True,
     ) raises Rejection -> Tuple[String, FileMetadata]:
+        """Validates path segments and symlink confinement asynchronously via `canonicalize(io, ...)`.
+        """
         var cur_path = root_resolved
         var cur_meta = Self._lstat_checked(io, cur_path)
 
@@ -459,30 +466,22 @@ struct PathSecurity:
             cur_meta = Self._lstat_checked(io, cur_path)
             if cur_meta.is_symlink():
                 if not follow_symlinks:
-                    if hide_symlinks:
-                        raise Rejection.not_found()
-                    raise Rejection.forbidden(
-                        "symlinks are forbidden", WebErrorCode.PATH_TRAVERSAL
-                    )
-                if not io.io_is_simulated():
-                    var target_real: String
-                    try:
-                        target_real = os_realpath(cur_path)
-                    except:
-                        raise Rejection.not_found()
-                    if not _is_within_root(target_real, root_resolved):
-                        if hide_symlinks:
-                            raise Rejection.not_found()
-                        raise Rejection.forbidden(
-                            "symlink escapes static root",
-                            WebErrorCode.PATH_TRAVERSAL,
-                        )
-                # Stat target metadata when following symlinks.
+                    raise _reject_symlink(hide_symlinks)
+                var target_real: String
                 try:
-                    var target_st = io.io_statx(cur_path, follow_symlinks=True)
+                    target_real = canonicalize(io, cur_path)
+                except:
+                    raise Rejection.not_found()
+                if not _is_within_root(target_real, root_resolved):
+                    raise _reject_symlink_escape(hide_symlinks)
+                try:
+                    var target_st = io.io_statx(
+                        target_real, follow_symlinks=True
+                    )
                     cur_meta = FileMetadata.from_proactor_stat(target_st)
                 except:
                     raise Rejection.not_found()
+                cur_path = target_real^
 
         if cur_meta.is_dir():
             if case .some(ref idx_name) = index_file:
@@ -492,56 +491,265 @@ struct PathSecurity:
                 cur_meta = Self._lstat_checked(io, cur_path)
                 if cur_meta.is_symlink():
                     if not follow_symlinks:
-                        if hide_symlinks:
-                            raise Rejection.not_found()
-                        raise Rejection.forbidden(
-                            "symlinks are forbidden",
-                            WebErrorCode.PATH_TRAVERSAL,
-                        )
-                    if not io.io_is_simulated():
-                        var target_real: String
-                        try:
-                            target_real = os_realpath(cur_path)
-                        except:
-                            raise Rejection.not_found()
-                        if not _is_within_root(target_real, root_resolved):
-                            if hide_symlinks:
-                                raise Rejection.not_found()
-                            raise Rejection.forbidden(
-                                "symlink escapes static root",
-                                WebErrorCode.PATH_TRAVERSAL,
-                            )
+                        raise _reject_symlink(hide_symlinks)
+                    var target_real: String
+                    try:
+                        target_real = canonicalize(io, cur_path)
+                    except:
+                        raise Rejection.not_found()
+                    if not _is_within_root(target_real, root_resolved):
+                        raise _reject_symlink_escape(hide_symlinks)
                     try:
                         var target_st = io.io_statx(
-                            cur_path, follow_symlinks=True
+                            target_real, follow_symlinks=True
                         )
                         cur_meta = FileMetadata.from_proactor_stat(target_st)
                     except:
                         raise Rejection.not_found()
+                    cur_path = target_real^
             else:
                 raise Rejection.not_found()
 
         if not cur_meta.is_file():
             raise Rejection.not_found()
 
-        if follow_symlinks and not io.io_is_simulated():
+        if follow_symlinks:
             var final_real: String
             try:
-                final_real = os_realpath(cur_path)
+                final_real = canonicalize(io, cur_path)
             except:
                 raise Rejection.not_found()
             if not _is_within_root(final_real, root_resolved):
-                if hide_symlinks:
-                    raise Rejection.not_found()
-                raise Rejection.forbidden(
-                    "path escapes static root", WebErrorCode.PATH_TRAVERSAL
-                )
+                raise _reject_symlink_escape(hide_symlinks)
+            return (final_real^, cur_meta)
 
         return (cur_path^, cur_meta)
 
+    @staticmethod
+    def _open_at_nofollow_checked[
+        I: Io
+    ](
+        mut io: I,
+        dirfd: Int32,
+        rel_name: String,
+        hide_symlinks: Bool,
+    ) raises Rejection -> File:
+        try:
+            return File.open_at(
+                io,
+                dirfd,
+                rel_name,
+                OpenOptions.read_only().with_no_follow(True),
+            )
+        except err:
+            if err == IoError.LOOP:
+                raise _reject_symlink(hide_symlinks)
+            if err == IoError.ACCES:
+                raise Rejection.forbidden()
+            raise Rejection.not_found()
+
+    @staticmethod
+    def open_and_validate[
+        I: Io
+    ](
+        mut io: I,
+        root_resolved: String,
+        segments: List[String],
+        index_file: Optional[String] = None,
+        follow_symlinks: Bool = False,
+        hide_symlinks: Bool = False,
+        strict_case: Bool = True,
+    ) raises Rejection -> Tuple[String, File, FileMetadata]:
+        """TOCTOU-free async directory-anchored open (`openat` + `O_DIRECTORY`/`O_NOFOLLOW` + `io_fstat`).
+        """
+        if follow_symlinks:
+            var final_path, _ = Self.walk_and_validate(
+                io,
+                root_resolved,
+                segments,
+                index_file=index_file,
+                follow_symlinks=True,
+                hide_symlinks=hide_symlinks,
+                strict_case=strict_case,
+            )
+            var opened: File
+            try:
+                opened = File.open_async(
+                    io, final_path, OpenOptions.read_only()
+                )
+            except err:
+                if err == IoError.ACCES:
+                    raise Rejection.forbidden()
+                raise Rejection.not_found()
+            var meta: FileMetadata
+            try:
+                meta = opened.metadata(io)
+            except:
+                _close_file_quiet(io, opened^)
+                raise Rejection.not_found()
+            if not meta.is_file():
+                _close_file_quiet(io, opened^)
+                raise Rejection.not_found()
+            # Re-verify canonical containment after open.
+            var post_real: String
+            try:
+                post_real = canonicalize(io, final_path)
+            except:
+                _close_file_quiet(io, opened^)
+                raise Rejection.not_found()
+            if not _is_within_root(post_real, root_resolved):
+                _close_file_quiet(io, opened^)
+                raise _reject_symlink_escape(hide_symlinks)
+            return (final_path^, opened^, meta)
+
+        # Default zero-TOCTOU mode (`follow_symlinks == False`):
+        # Walk step-by-step via dirfd `openat(..., O_DIRECTORY | O_NOFOLLOW)`
+        # and open the final file via `openat(..., O_NOFOLLOW)` + `io_fstat`.
+        var cur_dir: File
+        try:
+            cur_dir = File.open_dir(io, root_resolved, no_follow=False)
+        except err:
+            if err == IoError.ACCES:
+                raise Rejection.forbidden()
+            raise Rejection.not_found()
+
+        var cur_path = root_resolved
+        var n_segs = len(segments)
+
+        # Walk intermediate directory components (0 .. n_segs - 2).
+        if n_segs > 1:
+            for i in range(n_segs - 1):
+                var seg = segments[i]
+                if strict_case:
+                    try:
+                        Self._verify_exact_case(io, cur_path, seg)
+                    except rej:
+                        _close_file_quiet(io, cur_dir^)
+                        raise rej^
+                var next_path = _join_path(cur_path, seg)
+                var next_dir: File
+                try:
+                    next_dir = File.open_dir_at(
+                        io, cur_dir.fd, seg, no_follow=True
+                    )
+                except err:
+                    _close_file_quiet(io, cur_dir^)
+                    if err == IoError.LOOP:
+                        raise _reject_symlink(hide_symlinks)
+                    if err == IoError.NOTDIR:
+                        # Distinguish symlink-to-file (`ENOTDIR` on some macOS paths) vs regular file.
+                        var is_sym = False
+                        try:
+                            var st = symlink_metadata(io, next_path)
+                            is_sym = st.is_symlink()
+                        except:
+                            pass
+                        if is_sym:
+                            raise _reject_symlink(hide_symlinks)
+                        raise Rejection.not_found()
+                    if err == IoError.ACCES:
+                        raise Rejection.forbidden()
+                    raise Rejection.not_found()
+                _close_file_quiet(io, cur_dir^)
+                cur_dir = next_dir^
+                cur_path = next_path^
+
+        # Open final leaf component (or index_file when requesting the root directory).
+        if n_segs == 0:
+            guard case .some(ref idx_name) = index_file else:
+                _close_file_quiet(io, cur_dir^)
+                raise Rejection.not_found()
+            if strict_case:
+                try:
+                    Self._verify_exact_case(io, cur_path, idx_name)
+                except rej:
+                    _close_file_quiet(io, cur_dir^)
+                    raise rej^
+            var idx_file: File
+            try:
+                idx_file = Self._open_at_nofollow_checked(
+                    io, cur_dir.fd, idx_name, hide_symlinks
+                )
+            except rej:
+                _close_file_quiet(io, cur_dir^)
+                raise rej^
+            _close_file_quiet(io, cur_dir^)
+            var meta: FileMetadata
+            try:
+                meta = idx_file.metadata(io)
+            except:
+                _close_file_quiet(io, idx_file^)
+                raise Rejection.not_found()
+            if not meta.is_file():
+                _close_file_quiet(io, idx_file^)
+                raise Rejection.not_found()
+            return (_join_path(cur_path, idx_name), idx_file^, meta)
+
+        var last_seg = segments[n_segs - 1]
+        if strict_case:
+            try:
+                Self._verify_exact_case(io, cur_path, last_seg)
+            except rej:
+                _close_file_quiet(io, cur_dir^)
+                raise rej^
+
+        var leaf_file: File
+        try:
+            leaf_file = Self._open_at_nofollow_checked(
+                io, cur_dir.fd, last_seg, hide_symlinks
+            )
+        except rej:
+            _close_file_quiet(io, cur_dir^)
+            raise rej^
+        _close_file_quiet(io, cur_dir^)
+        cur_path = _join_path(cur_path, last_seg)
+
+        var leaf_meta: FileMetadata
+        try:
+            leaf_meta = leaf_file.metadata(io)
+        except:
+            _close_file_quiet(io, leaf_file^)
+            raise Rejection.not_found()
+
+        if leaf_meta.is_dir():
+            guard case .some(ref idx_name) = index_file else:
+                _close_file_quiet(io, leaf_file^)
+                raise Rejection.not_found()
+            if strict_case:
+                try:
+                    Self._verify_exact_case(io, cur_path, idx_name)
+                except rej:
+                    _close_file_quiet(io, leaf_file^)
+                    raise rej^
+            var idx_file: File
+            try:
+                idx_file = Self._open_at_nofollow_checked(
+                    io, leaf_file.fd, idx_name, hide_symlinks
+                )
+            except rej:
+                _close_file_quiet(io, leaf_file^)
+                raise rej^
+            _close_file_quiet(io, leaf_file^)
+            var idx_meta: FileMetadata
+            try:
+                idx_meta = idx_file.metadata(io)
+            except:
+                _close_file_quiet(io, idx_file^)
+                raise Rejection.not_found()
+            if not idx_meta.is_file():
+                _close_file_quiet(io, idx_file^)
+                raise Rejection.not_found()
+            return (_join_path(cur_path, idx_name), idx_file^, idx_meta)
+
+        if not leaf_meta.is_file():
+            _close_file_quiet(io, leaf_file^)
+            raise Rejection.not_found()
+
+        return (cur_path^, leaf_file^, leaf_meta)
+
 
 # ===-----------------------------------------------------------------------===#
-# ETag, IMF-Fixdate Parsing, Conditional Requests, & Range Parsing
+# ETag & Conditional Request Helpers (Backed by `perno_http.spi`)
 # ===-----------------------------------------------------------------------===#
 
 
@@ -565,174 +773,11 @@ def _format_last_modified(meta: FileMetadata) -> Bytes:
     return Bytes.copy_from(Span(buf))
 
 
-def _strip_weak_prefix[
-    origin: Origin
-](tag: Span[UInt8, origin]) -> Span[UInt8, origin]:
-    if (
-        len(tag) >= 2
-        and (tag[0] == UInt8(ord("W")) or tag[0] == UInt8(ord("w")))
-        and tag[1] == UInt8(ord("/"))
-    ):
-        return tag.unsafe_subspan(offset=2, length=len(tag) - 2)
-    return tag
-
-
-def _if_none_match_matches(headers: HeaderMap, server_etag: Bytes) -> Bool:
-    var vals = List[Bytes]()
-    headers.get_all_into(HeaderId.IF_NONE_MATCH, vals)
-    if len(vals) == 0:
-        return False
-    var srv_strong = _strip_weak_prefix(server_etag.as_span())
-
-    for vi in range(len(vals)):
-        var sp = vals[vi].as_span()
-        var n = len(sp)
-        var pos = 0
-        while pos < n:
-            while pos < n and (
-                sp[pos] == UInt8(ord(" "))
-                or sp[pos] == UInt8(ord("\t"))
-                or sp[pos] == UInt8(ord(","))
-            ):
-                pos += 1
-            if pos >= n:
-                break
-            var start = pos
-            var in_quote = False
-            while pos < n:
-                var c = sp[pos]
-                if c == UInt8(ord('"')):
-                    in_quote = not in_quote
-                elif c == UInt8(ord(",")) and not in_quote:
-                    break
-                pos += 1
-            var item = _trim_ows(
-                sp.unsafe_subspan(offset=start, length=pos - start)
-            )
-            if item == "*".as_bytes():
-                return True
-            if _strip_weak_prefix(item) == srv_strong:
-                return True
-            pos += 1
-    return False
-
-
-def _parse_2digit(sp: Span[UInt8, _], off: Int) -> Int:
-    if off + 2 > len(sp):
-        return -1
-    var a = sp[off]
-    var b = sp[off + 1]
-    if (
-        a < UInt8(ord("0"))
-        or a > UInt8(ord("9"))
-        or b < UInt8(ord("0"))
-        or b > UInt8(ord("9"))
-    ):
-        return -1
-    return Int(a - UInt8(ord("0"))) * 10 + Int(b - UInt8(ord("0")))
-
-
-def _parse_4digit(sp: Span[UInt8, _], off: Int) -> Int:
-    if off + 4 > len(sp):
-        return -1
-    var hi = _parse_2digit(sp, off)
-    var lo = _parse_2digit(sp, off + 2)
-    if hi < 0 or lo < 0:
-        return -1
-    return hi * 100 + lo
-
-
-def _parse_month(sp: Span[UInt8, _]) -> Int:
-    if len(sp) != 3:
-        return -1
-    if _eq_ascii_lower(sp, "jan"):
-        return 1
-    if _eq_ascii_lower(sp, "feb"):
-        return 2
-    if _eq_ascii_lower(sp, "mar"):
-        return 3
-    if _eq_ascii_lower(sp, "apr"):
-        return 4
-    if _eq_ascii_lower(sp, "may"):
-        return 5
-    if _eq_ascii_lower(sp, "jun"):
-        return 6
-    if _eq_ascii_lower(sp, "jul"):
-        return 7
-    if _eq_ascii_lower(sp, "aug"):
-        return 8
-    if _eq_ascii_lower(sp, "sep"):
-        return 9
-    if _eq_ascii_lower(sp, "oct"):
-        return 10
-    if _eq_ascii_lower(sp, "nov"):
-        return 11
-    if _eq_ascii_lower(sp, "dec"):
-        return 12
-    return -1
-
-
-def _days_from_civil(year: Int, month: Int, day: Int) -> Int64:
-    var y = Int64(year) - Int64(1 if month <= 2 else 0)
-    var era = (y if y >= 0 else y - 399) // 400
-    var yoe = y - era * 400
-    var m = Int64(month)
-    var doy = (153 * (m + Int64(-3 if m > 2 else 9)) + 2) // 5 + Int64(day) - 1
-    var doe = yoe * 365 + yoe // 4 - yoe // 100 + doy
-    return era * 146097 + doe - 719468
-
-
-def _parse_http_date(raw: Span[UInt8, _]) -> Optional[UInt64]:
-    """Parses IMF-fixdate (`Sun, 06 Nov 1994 08:49:37 GMT`) into Unix epoch seconds.
-    """
-    var sp = _trim_ows(raw)
-    var n = len(sp)
-    # IMF-fixdate is strictly 29 bytes: "Day, DD Mon YYYY HH:MM:SS GMT"
-    if n != 29 or sp[3] != UInt8(ord(",")) or sp[4] != UInt8(ord(" ")):
-        return None
-    if (
-        sp[7] != UInt8(ord(" "))
-        or sp[11] != UInt8(ord(" "))
-        or sp[16] != UInt8(ord(" "))
-        or sp[19] != UInt8(ord(":"))
-        or sp[22] != UInt8(ord(":"))
-        or sp[25] != UInt8(ord(" "))
-    ):
-        return None
-    if not _eq_ascii_lower(sp.unsafe_subspan(offset=26, length=3), "gmt"):
-        return None
-    var day = _parse_2digit(sp, 5)
-    var month = _parse_month(sp.unsafe_subspan(offset=8, length=3))
-    var year = _parse_4digit(sp, 12)
-    var hour = _parse_2digit(sp, 17)
-    var minute = _parse_2digit(sp, 20)
-    var sec = _parse_2digit(sp, 23)
-    if (
-        day < 1
-        or day > 31
-        or month < 1
-        or year < 1970
-        or hour < 0
-        or hour > 23
-        or minute < 0
-        or minute > 59
-        or sec < 0
-        or sec > 59
-    ):
-        return None
-    var days = _days_from_civil(year, month, day)
-    if days < 0:
-        return None
-    return Optional(
-        UInt64(days) * UInt64(86400) + UInt64(hour * 3600 + minute * 60 + sec)
-    )
-
-
 def _is_not_modified(headers: HeaderMap, etag: Bytes, mtime_ns: Int64) -> Bool:
     if headers.contains(HeaderId.IF_NONE_MATCH):
-        return _if_none_match_matches(headers, etag)
+        return if_none_match_matches(headers, etag.as_span())
     if case .some(ims_sp) = headers.get_span(HeaderId.IF_MODIFIED_SINCE):
-        if case .some(ims_secs) = _parse_http_date(ims_sp):
+        if case .some(ims_secs) = parse_http_date(ims_sp):
             var file_secs = UInt64(
                 mtime_ns // Int64(1_000_000_000)
             ) if mtime_ns > 0 else UInt64(0)
@@ -740,248 +785,51 @@ def _is_not_modified(headers: HeaderMap, etag: Bytes, mtime_ns: Int64) -> Bool:
     return False
 
 
-def _is_weak_etag_span(sp: Span[UInt8, _]) -> Bool:
-    return (
-        len(sp) >= 2
-        and (sp[0] == UInt8(ord("W")) or sp[0] == UInt8(ord("w")))
-        and sp[1] == UInt8(ord("/"))
-    )
+# ===-----------------------------------------------------------------------===#
+# Async `Body.Stream` File Producer (Tier-1 `BodyChannel` + Ring Slabs + Tracker)
+# ===-----------------------------------------------------------------------===#
 
 
-def _if_range_matches(headers: HeaderMap, etag: Bytes, mtime_ns: Int64) -> Bool:
-    """Validates RFC 9110 §13.1.5 `If-Range` precondition (returns `True` if Range applies).
+struct _FileStreamTaskBox(Deinitable, not Movable):
+    """Offset-0 `WaitNode` task box for async static file streaming over `BodyChannel`.
     """
-    var ir_opt = headers.get_span(HeaderId.IF_RANGE)
-    if not ir_opt:
-        return True
-    var ir_sp = _trim_ows(ir_opt.value())
-    if len(ir_sp) == 0:
-        return False
-    # Entity-tag form: strong comparison ONLY; weak ETags MUST NOT match.
-    if ir_sp[0] == UInt8(ord('"')) or _is_weak_etag_span(ir_sp):
-        if _is_weak_etag_span(ir_sp):
-            return False
-        var srv_sp = etag.as_span()
-        if _is_weak_etag_span(srv_sp):
-            return False
-        return ir_sp == srv_sp
-    # HTTP-date form: exact match against Last-Modified timestamp (seconds).
-    if case .some(ir_secs) = _parse_http_date(ir_sp):
-        var file_secs = UInt64(
-            mtime_ns // Int64(1_000_000_000)
-        ) if mtime_ns > 0 else UInt64(0)
-        return file_secs == ir_secs
-    return False
 
-
-comptime _RANGE_NONE: UInt8 = 0
-comptime _RANGE_PARTIAL: UInt8 = 1
-comptime _RANGE_UNSATISFIABLE: UInt8 = 2
-
-
-@fieldwise_init
-struct _RangeResult(Copyable, Movable, TrivialRegisterPassable):
-    var kind: UInt8
-    var start: Int64
-    var end: Int64
-
-
-def _parse_i64_digits(sp: Span[UInt8, _]) -> Optional[Int64]:
-    if len(sp) == 0:
-        return None
-    var acc: Int64 = 0
-    for i in range(len(sp)):
-        var b = sp[i]
-        if b < UInt8(ord("0")) or b > UInt8(ord("9")):
-            return None
-        var d = Int64(b - UInt8(ord("0")))
-        if acc > (Int64.max - d) // Int64(10):
-            return None
-        acc = acc * Int64(10) + d
-    return Optional(acc)
-
-
-def _parse_byte_range(headers: HeaderMap, total_len: Int64) -> _RangeResult:
-    var r_opt = headers.get_span(HeaderId.RANGE)
-    if not r_opt:
-        return _RangeResult(_RANGE_NONE, 0, 0)
-    var r_sp = _trim_ows(r_opt.value())
-    if len(r_sp) < 6:
-        return _RangeResult(_RANGE_NONE, 0, 0)
-    if not _eq_ascii_lower(r_sp.unsafe_subspan(offset=0, length=6), "bytes="):
-        return _RangeResult(_RANGE_NONE, 0, 0)
-
-    var spec = _trim_ows(r_sp.unsafe_subspan(offset=6, length=len(r_sp) - 6))
-    if len(spec) == 0:
-        return _RangeResult(_RANGE_UNSATISFIABLE, 0, 0)
-
-    # Multi-range falls back to full 200 OK per RFC 9110 §14.2 / SPEC §4.3 J.
-    for i in range(len(spec)):
-        if spec[i] == UInt8(ord(",")):
-            return _RangeResult(_RANGE_NONE, 0, 0)
-
-    var dash = -1
-    for i in range(len(spec)):
-        if spec[i] == UInt8(ord("-")):
-            dash = i
-            break
-    if dash < 0:
-        return _RangeResult(_RANGE_UNSATISFIABLE, 0, 0)
-
-    if total_len <= 0:
-        return _RangeResult(_RANGE_UNSATISFIABLE, 0, 0)
-
-    var start_sp = _trim_ows(spec.unsafe_subspan(offset=0, length=dash))
-    var end_sp = _trim_ows(
-        spec.unsafe_subspan(offset=dash + 1, length=len(spec) - (dash + 1))
-    )
-
-    if len(start_sp) == 0 and len(end_sp) == 0:
-        return _RangeResult(_RANGE_UNSATISFIABLE, 0, 0)
-
-    if len(start_sp) == 0:
-        # Suffix range: -<suffix>
-        var suf_opt = _parse_i64_digits(end_sp)
-        if not suf_opt:
-            return _RangeResult(_RANGE_UNSATISFIABLE, 0, 0)
-        var suf = suf_opt.value()
-        if suf <= 0:
-            return _RangeResult(_RANGE_UNSATISFIABLE, 0, 0)
-        var start = total_len - suf if suf < total_len else Int64(0)
-        return _RangeResult(_RANGE_PARTIAL, start, total_len - 1)
-
-    var s_opt = _parse_i64_digits(start_sp)
-    if not s_opt:
-        return _RangeResult(_RANGE_UNSATISFIABLE, 0, 0)
-    var start = s_opt.value()
-    if start >= total_len:
-        return _RangeResult(_RANGE_UNSATISFIABLE, 0, 0)
-
-    if len(end_sp) == 0:
-        return _RangeResult(_RANGE_PARTIAL, start, total_len - 1)
-
-    var e_opt = _parse_i64_digits(end_sp)
-    if not e_opt:
-        return _RangeResult(_RANGE_UNSATISFIABLE, 0, 0)
-    var end = e_opt.value()
-    if end < start:
-        return _RangeResult(_RANGE_UNSATISFIABLE, 0, 0)
-    if end >= total_len:
-        end = total_len - 1
-    return _RangeResult(_RANGE_PARTIAL, start, end)
-
-
-# ===-----------------------------------------------------------------------===#
-# Async `Body.Stream` File Producer (H2BodySlot + StopSource + Tracker)
-# ===-----------------------------------------------------------------------===#
-
-
-struct _FileStreamCtx(Deinitable, not Movable):
     var done_node: WaitNode
-    var slot: MutPointer[H2BodySlot, MutUntrackedOrigin]
-    var stop: StopSource
-    var tracker_stop_node: StopCallbackNode
-    var has_tracker_stop: Bool
-    var tracker_tok: StopToken
-    var worker: WorkerHandle
+    var has_payload: Bool
+    var sender: MaybeUninit[BodySender]
+    var file: MaybeUninit[File]
+    var extra_stop: StopToken
     var tracker: Optional[ShardStreamTracker]
-    var file: File
     var start_offset: Int64
     var total_len: Int64
     var chunk_size: Int
-    var aborted: Bool
-    var refcount: Int
 
     def __init__(
         out self,
-        slot: MutPointer[H2BodySlot, MutUntrackedOrigin],
-        worker: WorkerHandle,
-        var tracker: Optional[ShardStreamTracker],
+        var sender: BodySender,
         var file: File,
-        start_offset: Int64,
-        total_len: Int64,
-        chunk_size: Int,
-    ):
-        self.done_node = WaitNode()
-        self.slot = slot
-        self.stop = StopSource()
-        self.tracker_stop_node = StopCallbackNode()
-        self.has_tracker_stop = False
-        self.tracker_tok = StopToken()
-        self.worker = worker
-        self.tracker = tracker^
-        self.file = file^
-        self.start_offset = start_offset
-        self.total_len = total_len
-        self.chunk_size = chunk_size
-        self.aborted = False
-        self.refcount = 2  # 1 for H2BodySlot, 1 for producer fiber WaitNode
-
-    def __init__(
-        out self,
-        slot: MutPointer[H2BodySlot, MutUntrackedOrigin],
-        worker: WorkerHandle,
+        extra_stop: StopToken,
         var tracker: Optional[ShardStreamTracker],
-        fd: Int32,
         start_offset: Int64,
         total_len: Int64,
         chunk_size: Int,
     ):
         self.done_node = WaitNode()
-        self.slot = slot
-        self.stop = StopSource()
-        self.tracker_stop_node = StopCallbackNode()
-        self.has_tracker_stop = False
-        self.tracker_tok = StopToken()
-        self.worker = worker
+        self.has_payload = True
+        self.sender = MaybeUninit[BodySender](sender^)
+        self.file = MaybeUninit[File](file^)
+        self.extra_stop = extra_stop.copy()
         self.tracker = tracker^
-        self.file = File(fd)
         self.start_offset = start_offset
         self.total_len = total_len
         self.chunk_size = chunk_size
-        self.aborted = False
-        self.refcount = 2  # 1 for H2BodySlot, 1 for producer fiber WaitNode
 
-
-def _release_file_ctx(ctx: MutPointer[_FileStreamCtx, MutUntrackedOrigin]):
-    ctx[].refcount -= 1
-    if ctx[].refcount <= 0:
-        ctx.unsafe_deinit_pointee()
-        dealloc(
-            Allocation[_FileStreamCtx](
-                unsafe_owned_ptr=ctx,
-                layout=Layout[_FileStreamCtx].single(),
-            )
-        )
-
-
-def _on_abort_file_stream(raw_ctx: MutOpaquePointer[MutUntrackedOrigin]):
-    var ctx = raw_ctx.unsafe_bitcast[_FileStreamCtx]()
-    ctx[].aborted = True
-    _ = ctx[].stop.request_stop(ctx[].worker)
-    ctx[].slot[].channel.close()
-
-
-def _on_tracker_stop_file_stream(
-    raw_ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
-):
-    var ctx = raw_ctx.unsafe_bitcast[_FileStreamCtx]()
-    ctx[].aborted = True
-    _ = ctx[].stop.request_stop(worker)
-    ctx[].slot[].channel.close()
-
-
-def _on_free_file_slot(raw_slot: MutOpaquePointer[MutUntrackedOrigin]):
-    var slot = raw_slot.unsafe_bitcast[H2BodySlot]()
-    var ctx = slot[].ctx.unsafe_bitcast[_FileStreamCtx]()
-    slot.unsafe_deinit_pointee()
-    dealloc(
-        Allocation[H2BodySlot](
-            unsafe_owned_ptr=slot,
-            layout=Layout[H2BodySlot].single(),
-        )
-    )
-    _release_file_ctx(ctx)
+    def __deinit__(deinit self):
+        if self.has_payload:
+            self.sender.unsafe_ptr().unsafe_deinit_pointee()
+            self.file.unsafe_ptr().unsafe_deinit_pointee()
+        forget_deinit(self.sender^)
+        forget_deinit(self.file^)
 
 
 def _on_file_done_node(
@@ -989,20 +837,38 @@ def _on_file_done_node(
     mut worker: WorkerHandle,
 ):
     _ = worker
-    if case .some(raw_ctx) = node_ptr[].fiber_ctx:
-        _release_file_ctx(raw_ctx.unsafe_bitcast[_FileStreamCtx]())
+    var box_ptr = node_ptr.unsafe_bitcast[_FileStreamTaskBox]()
+    var tracker_opt = box_ptr[].tracker.copy()
+    box_ptr.unsafe_deinit_pointee()
+    dealloc(
+        Allocation[_FileStreamTaskBox](
+            unsafe_owned_ptr=box_ptr,
+            layout=Layout[_FileStreamTaskBox].single(),
+        )
+    )
+    if tracker_opt:
+        var tr = tracker_opt.unsafe_take()
+        tr.end_producer()
 
 
 def _file_stream_producer(
-    mut wio: WebIo, raw_ctx: MutOpaquePointer[MutUntrackedOrigin]
+    mut wio: WebIo, raw_arg: MutOpaquePointer[MutUntrackedOrigin]
 ):
-    var ctx = raw_ctx.unsafe_bitcast[_FileStreamCtx]()
+    var box = raw_arg.unsafe_bitcast[_FileStreamTaskBox]()
+    var sender = box[].sender.unsafe_ptr().unsafe_take_pointee()
+    var file = box[].file.unsafe_ptr().unsafe_take_pointee()
+    var extra_stop = box[].extra_stop.copy()
+    var start_offset = box[].start_offset
+    var total_len = box[].total_len
+    var chunk_sz = box[].chunk_size if box[].chunk_size >= 1024 else 65536
+    box[].has_payload = False
+
+    var peer_stop = sender.peer_stop_token()
     var sent: Int64 = 0
     var failed = False
 
-    var chunk_sz = ctx[].chunk_size if ctx[].chunk_size >= 1024 else 65536
     var needed_chunks = Int(
-        (ctx[].total_len + Int64(chunk_sz) - Int64(1)) // Int64(chunk_sz)
+        (total_len + Int64(chunk_sz) - Int64(1)) // Int64(chunk_sz)
     )
     var ring_n = 4 if needed_chunks > 4 else needed_chunks
     if ring_n < 1:
@@ -1012,10 +878,14 @@ def _file_stream_producer(
         slabs.append(BytesMut(capacity=chunk_sz))
     var slab_idx = 0
 
-    while sent < ctx[].total_len:
-        if ctx[].aborted or ctx[].stop.stop_requested() or ctx[].slot[].aborted:
+    while sent < total_len:
+        if (
+            sender.is_closed()
+            or peer_stop.stop_requested()
+            or extra_stop.stop_requested()
+        ):
             break
-        var rem = ctx[].total_len - sent
+        var rem = total_len - sent
         var want = Int(rem) if rem < Int64(chunk_sz) else chunk_sz
         var bm_ptr = Pointer(to=slabs[slab_idx]).unsafe_origin_cast[
             MutUntrackedOrigin
@@ -1024,20 +894,17 @@ def _file_stream_producer(
         if slab_idx >= ring_n:
             slab_idx = 0
         bm_ptr[].clear()
-        if bm_ptr[].spare_capacity() < want:
-            bm_ptr[].reserve(want)
-        bm_ptr[].set_len(want)
-        var dst_ptr = (
-            bm_ptr[].unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-        )
+        _ = bm_ptr[].reclaim_if_unique()
+        var spare = bm_ptr[].writable_spare_span(want)
+        var dst_ptr = spare.unsafe_ptr().unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](dst_ptr)
         var n: Int
         try:
-            n = ctx[].file.read_at(
-                wio, ctx[].start_offset + sent, dst_ptr, want
-            )
+            n = file.read_at(wio, start_offset + sent, dst_ptr, want)
         except:
             failed = True
             break
@@ -1045,71 +912,49 @@ def _file_stream_producer(
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
         ](dst_ptr)
         if n <= 0:
-            if sent < ctx[].total_len:
+            if sent < total_len:
                 failed = True
             break
-        bm_ptr[].truncate(n)
+        bm_ptr[].commit_written(n)
         var chunk = bm_ptr[].split_to(n).freeze()
-        if ctx[].aborted or ctx[].stop.stop_requested() or ctx[].slot[].aborted:
+        if (
+            sender.is_closed()
+            or peer_stop.stop_requested()
+            or extra_stop.stop_requested()
+        ):
             break
         try:
-            wio.async_op(ctx[].slot[].channel.send(BodyEvent.data(chunk^)))
+            sender.send_data(wio, chunk^, stop_token=extra_stop)
         except:
             break
         sent += Int64(n)
 
     if (
-        not ctx[].aborted
-        and not ctx[].stop.stop_requested()
-        and not ctx[].slot[].aborted
+        not sender.is_closed()
+        and not peer_stop.stop_requested()
+        and not extra_stop.stop_requested()
     ):
         if failed:
-            try:
-                wio.async_op(
-                    ctx[]
-                    .slot[]
-                    .channel.send(
-                        BodyEvent.err(
-                            HttpError.simple(
-                                HttpErrorCode.INTERNAL_ERROR,
-                                "static file read failed",
-                            )
-                        )
-                    )
+            sender.fail(
+                HttpError.simple(
+                    HttpErrorCode.INTERNAL_ERROR,
+                    "static file read failed",
                 )
-            except:
-                pass
+            )
         else:
-            try:
-                wio.async_op(ctx[].slot[].channel.send(BodyEvent.end()))
-            except:
-                pass
+            sender.close()
+    else:
+        sender.close()
 
-    if ctx[].has_tracker_stop:
-        ctx[].has_tracker_stop = False
-        ctx[].tracker_tok.unregister_callback(
-            Pointer(to=ctx[].tracker_stop_node).unsafe_origin_cast[
-                MutUntrackedOrigin
-            ]()
-        )
-    if not ctx[].file._closed:
-        var f = File(ctx[].file.fd)
-        ctx[].file._closed = True
-        try:
-            f^.close(wio)
-        except:
-            pass
-    if ctx[].tracker:
-        ctx[].tracker.value().end_producer()
-    H2BodySlot.release(ctx[].slot)
+    _close_file_quiet(wio, file^)
 
 
 # ===-----------------------------------------------------------------------===#
-# Shared File Serving Core
+# Shared File Serving Core (Takes Already-Opened TOCTOU-Free `File` + `FileMetadata`)
 # ===-----------------------------------------------------------------------===#
 
 
-def _serve_validated_file[
+def _serve_opened_file[
     I: Io
 ](
     mut io: I,
@@ -1117,6 +962,7 @@ def _serve_validated_file[
     ref headers: HeaderMap,
     tok: StopToken,
     file_path: String,
+    var opened: File,
     meta: FileMetadata,
     mime_override: Optional[String],
     stream_threshold: Int,
@@ -1127,11 +973,15 @@ def _serve_validated_file[
     ] = None,
 ) raises Rejection -> Response:
     if method != Method.GET and method != Method.HEAD:
+        _close_file_quiet(io, opened^)
         return Rejection.method_not_allowed(String("GET, HEAD")).into_response()
 
     var total_len = meta.size if meta.size >= 0 else Int64(0)
     var etag = _compute_etag(meta)
     var last_mod = _format_last_modified(meta)
+    var file_secs = UInt64(
+        meta.mtime_ns // Int64(1_000_000_000)
+    ) if meta.mtime_ns > 0 else UInt64(0)
     var ctype_str = mime_override.value() if mime_override else String(
         MimeType.from_path(file_path)
     )
@@ -1139,6 +989,7 @@ def _serve_validated_file[
 
     # Conditional 304 Not Modified
     if _is_not_modified(headers, etag, meta.mtime_ns):
+        _close_file_quiet(io, opened^)
         var hdrs = HeaderMap()
         hdrs.append_validated(HeaderId.ETAG, Bytes(), etag^)
         hdrs.append_validated(HeaderId.LAST_MODIFIED, Bytes(), last_mod^)
@@ -1152,23 +1003,22 @@ def _serve_validated_file[
         )
 
     # RFC 9110 §13.1.5 If-Range precondition before Byte Range handling
-    var range_res: _RangeResult
-    if _if_range_matches(headers, etag, meta.mtime_ns):
-        range_res = _parse_byte_range(headers, total_len)
+    var range_res: ByteRangeSpec
+    if if_range_matches(headers, etag.as_span(), file_secs):
+        range_res = parse_byte_range_from_headers(headers, total_len)
     else:
-        range_res = _RangeResult(_RANGE_NONE, 0, 0)
-    if range_res.kind == _RANGE_UNSATISFIABLE:
+        range_res = ByteRangeSpec(ByteRangeSpec.NONE, 0, 0)
+    if range_res.is_unsatisfiable():
+        _close_file_quiet(io, opened^)
         var rej = Rejection.range_not_satisfiable(total_len).into_response()
         rej.headers.append_validated(
             HeaderId.ACCEPT_RANGES, Bytes(), Bytes.from_static("bytes")
         )
         return rej^
 
-    var is_partial = range_res.kind == _RANGE_PARTIAL
+    var is_partial = range_res.is_partial()
     var start_off = range_res.start if is_partial else Int64(0)
-    var serve_len = (
-        range_res.end - range_res.start + 1
-    ) if is_partial else total_len
+    var serve_len = range_res.content_length() if is_partial else total_len
     var status = StatusCode.PARTIAL_CONTENT if is_partial else StatusCode.OK
 
     var hdrs = HeaderMap()
@@ -1185,18 +1035,10 @@ def _serve_validated_file[
         Bytes.copy_from(String(serve_len).as_bytes()),
     )
     if is_partial:
-        var cr_str = (
-            "bytes "
-            + String(range_res.start)
-            + "-"
-            + String(range_res.end)
-            + "/"
-            + String(total_len)
-        )
         hdrs.append_validated(
             HeaderId.CONTENT_RANGE,
             Bytes(),
-            Bytes.copy_from(cr_str.as_bytes()),
+            format_content_range(range_res.start, range_res.end, total_len),
         )
     if case .some(ref cc) = cache_control:
         try:
@@ -1205,143 +1047,115 @@ def _serve_validated_file[
             pass
 
     if method == Method.HEAD or serve_len == 0:
+        _close_file_quiet(io, opened^)
         return Response(status=status, headers=hdrs^, body=Body.empty())
 
-    var opened: File
-    try:
-        opened = File.open_read(io, file_path)
-    except err:
-        if err == IoError.ACCES:
-            raise Rejection.forbidden()
-        raise Rejection.not_found()
-
     if serve_len <= Int64(stream_threshold):
-        var bm = BytesMut(capacity=Int(serve_len))
-        bm.set_len(Int(serve_len))
+        var need = Int(serve_len)
+        var bm = BytesMut(capacity=need)
+        var spare = bm.writable_spare_span(need)
         var read_ok = True
         with opened^.closing(io) as f:
             try:
-                f.read_exact_at(
-                    io,
-                    start_off,
-                    bm.as_mut_span(),
-                )
+                f.read_exact_at(io, start_off, spare)
             except:
                 read_ok = False
         if not read_ok:
             raise Rejection.internal("failed to read static file")
+        bm.commit_written(need)
         return Response(
             status=status, headers=hdrs^, body=Body.full(bm^.freeze())
         )
 
-    # Large file -> Body.Stream via H2BodySlot + 64 KiB async chunks
+    # Large file -> Body.Stream via Tier-1 BodyChannel + pooled 64 KiB async chunks
     if io.supports_concurrency():
-        var slot = H2BodySlot.allocate(capacity=16)
-        var ctx_alloc = alloc(Layout[_FileStreamCtx].single())
-        var ctx_ptr = ctx_alloc^.unsafe_leak()
-        var worker = io.worker()
-        var opened_fd = opened.fd
-        opened._closed = True
-        _ = opened^
+        var retained_tracker: Optional[ShardStreamTracker] = None
+        if case .some(tp) = tracker:
+            retained_tracker = Optional(tp[].copy())
 
-        def _mk_ctx() {
-            slot, worker, opened_fd, start_off, serve_len, chunk_size
-        } -> _FileStreamCtx:
-            return _FileStreamCtx(
-                slot,
-                worker,
-                None,
-                opened_fd,
+        var extra_stop = StopToken()
+        if case .some(ref tr) = retained_tracker:
+            var tr_tok = Pointer(to=tr).unsafe_mut_cast[True]()[].stop_token()
+            if tr_tok.stop_possible():
+                extra_stop = tr_tok^
+
+        var tx, stream_body = BodyChannel.open(io, capacity=16, stop_token=tok)
+
+        var box_alloc = alloc(Layout[_FileStreamTaskBox].single())
+        var box_ptr = box_alloc^.unsafe_leak()
+
+        var s_holder = MaybeUninit[BodySender](tx^)
+        var f_holder = MaybeUninit[File](opened^)
+        var t_holder = MaybeUninit[Optional[ShardStreamTracker]](
+            retained_tracker.copy()
+        )
+        var sp = s_holder.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        var fp = f_holder.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        var tp_m = t_holder.unsafe_ptr().unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+
+        def _mk_box() {
+            imm sp,
+            imm fp,
+            imm tp_m,
+            extra_stop,
+            start_off,
+            serve_len,
+            chunk_size,
+        } -> _FileStreamTaskBox:
+            return _FileStreamTaskBox(
+                sp.unsafe_take_pointee(),
+                fp.unsafe_take_pointee(),
+                extra_stop,
+                tp_m.unsafe_take_pointee(),
                 start_off,
                 serve_len,
                 chunk_size,
             )
 
-        ctx_ptr.unsafe_write(init_with=_mk_ctx)
-        if case .some(tp) = tracker:
-            ctx_ptr[].tracker = Optional(tp[].copy())
-        ctx_ptr[].done_node.reset(
-            _on_file_done_node,
-            Optional(ctx_ptr.unsafe_bitcast[NoneType]()),
-        )
-        slot[].ctx = ctx_ptr.unsafe_bitcast[NoneType]()
-        slot[].on_abort_fn = Optional[H2AbortFn](_on_abort_file_stream)
-        slot[].free_slot_fn = Optional[H2AbortFn](_on_free_file_slot)
-        # Retain 1 extra ref for the producer fiber (BodyStream takes initial refcount=1).
-        H2BodySlot.retain(slot)
+        box_ptr.unsafe_write(init_with=_mk_box)
+        forget_deinit(s_holder^)
+        forget_deinit(f_holder^)
+        forget_deinit(t_holder^)
 
-        if ctx_ptr[].tracker:
-            ctx_ptr[].tracker.value().begin_producer()
-            var tt = ctx_ptr[].tracker.value().stop_token()
-            if tt.stop_possible():
-                ctx_ptr[].tracker_tok = tt.copy()
-                ctx_ptr[].tracker_stop_node.reset(
-                    _on_tracker_stop_file_stream,
-                    ctx_ptr.unsafe_bitcast[NoneType](),
-                )
-                if tt.register_callback(
-                    Pointer(to=ctx_ptr[].tracker_stop_node).unsafe_origin_cast[
-                        MutUntrackedOrigin
-                    ](),
-                    worker,
-                ):
-                    ctx_ptr[].has_tracker_stop = True
-                else:
-                    ctx_ptr[].aborted = True
-        elif tok.stop_possible():
-            ctx_ptr[].tracker_tok = tok.copy()
-            ctx_ptr[].tracker_stop_node.reset(
-                _on_tracker_stop_file_stream,
-                ctx_ptr.unsafe_bitcast[NoneType](),
-            )
-            if tok.register_callback(
-                Pointer(to=ctx_ptr[].tracker_stop_node).unsafe_origin_cast[
-                    MutUntrackedOrigin
-                ](),
-                worker,
-            ):
-                ctx_ptr[].has_tracker_stop = True
-            else:
-                ctx_ptr[].aborted = True
-
-        var wio = WebIo.from_io(io)
-        var dn_ptr = Pointer(to=ctx_ptr[].done_node).unsafe_origin_cast[
+        box_ptr[].done_node.reset(resume_fn=_on_file_done_node)
+        var dn_ptr = Pointer(to=box_ptr[].done_node).unsafe_origin_cast[
             MutUntrackedOrigin
         ]()
+        if case .some(ref tr) = retained_tracker:
+            Pointer(to=tr).unsafe_mut_cast[True]()[].begin_producer()
+
+        var wio = WebIo.from_io(io)
         try:
-            wio.spawn_web_task(
+            wio.spawn_task(
                 _file_stream_producer,
-                ctx_ptr.unsafe_bitcast[NoneType](),
+                box_ptr.unsafe_bitcast[NoneType](),
                 dn_ptr,
             )
         except:
-            if ctx_ptr[].has_tracker_stop:
-                ctx_ptr[].has_tracker_stop = False
-                ctx_ptr[].tracker_tok.unregister_callback(
-                    Pointer(to=ctx_ptr[].tracker_stop_node).unsafe_origin_cast[
-                        MutUntrackedOrigin
-                    ]()
+            if case .some(ref tr) = retained_tracker:
+                Pointer(to=tr).unsafe_mut_cast[True]()[].end_producer()
+            if box_ptr[].has_payload:
+                var f_drop = box_ptr[].file.unsafe_ptr().unsafe_take_pointee()
+                var s_drop = box_ptr[].sender.unsafe_ptr().unsafe_take_pointee()
+                box_ptr[].has_payload = False
+                s_drop.close()
+                _close_file_quiet(io, f_drop^)
+            box_ptr.unsafe_deinit_pointee()
+            dealloc(
+                Allocation[_FileStreamTaskBox](
+                    unsafe_owned_ptr=box_ptr,
+                    layout=Layout[_FileStreamTaskBox].single(),
                 )
-            if not ctx_ptr[].file._closed:
-                var f = File(ctx_ptr[].file.fd)
-                ctx_ptr[].file._closed = True
-                try:
-                    f^.close(io)
-                except:
-                    pass
-            if ctx_ptr[].tracker:
-                ctx_ptr[].tracker.value().end_producer()
-            # Release both consumer & producer slot refs -> triggers _on_free_file_slot -> -1 ctx ref
-            H2BodySlot.release(slot)
-            H2BodySlot.release(slot)
-            # Release fiber's ctx ref
-            _release_file_ctx(ctx_ptr)
+            )
+            stream_body^.abort()
             raise Rejection.internal("failed to spawn static file stream task")
 
         return Response(
             status=status,
             headers=hdrs^,
-            body=Body.stream(BodyStream.from_h2_slot(slot, retain=False)),
+            body=stream_body^,
         )
 
     # Synchronous `EagerIo` fallback: read chunked into `BodyStream.from_chunks`
@@ -1353,21 +1167,17 @@ def _serve_validated_file[
             var rem = serve_len - sent
             var want = Int(rem) if rem < Int64(chunk_size) else chunk_size
             var bm = BytesMut(capacity=want)
-            bm.set_len(want)
+            var spare = bm.writable_spare_span(want)
             var n: Int
             try:
-                n = f.read_at(
-                    io,
-                    start_off + sent,
-                    bm.as_mut_span(),
-                )
+                n = f.read_at(io, start_off + sent, spare)
             except:
                 read_ok = False
                 break
             if n <= 0:
                 read_ok = False
                 break
-            bm.truncate(n)
+            bm.commit_written(n)
             chunks.append(bm^.freeze())
             sent += Int64(n)
     if not read_ok:
@@ -1380,12 +1190,12 @@ def _serve_validated_file[
 
 
 # ===-----------------------------------------------------------------------===#
-# ServeFile (Single-File Service & Router Helper)
+# ServeFile (Single-File Service, TOCTOU-Free Open, & Zero-Copy `sendfile_to`)
 # ===-----------------------------------------------------------------------===#
 
 
 struct ServeFile(Copyable, Deinitable, Movable, Send, Service):
-    """Static single-file HTTP `Service` with `ETag`, `Range`, `HEAD`, and `Body.Stream`.
+    """Static single-file HTTP `Service` with TOCTOU-free `openat`/`fstat`, `ETag`, `Range`, `HEAD`, `BodyChannel`, and `sendfile_to`.
     """
 
     comptime Request = Request
@@ -1432,6 +1242,99 @@ struct ServeFile(Copyable, Deinitable, Movable, Send, Service):
         self.strict_case = copy.strict_case
         self.cache_control = copy.cache_control.copy()
 
+    def _open_validated[
+        I: Io
+    ](self, mut io: I) raises Rejection -> Tuple[File, FileMetadata]:
+        var parent, base = _parent_and_base(self.file_path)
+        var parent_resolved = PathSecurity.resolve_root(io, parent)
+        if self.strict_case:
+            PathSecurity._verify_exact_case(io, parent_resolved, base)
+
+        var opened: File
+        if not self.follow_symlinks:
+            var dir_f: File
+            try:
+                dir_f = File.open_dir(io, parent_resolved, no_follow=False)
+            except err:
+                if err == IoError.ACCES:
+                    raise Rejection.forbidden()
+                raise Rejection.not_found()
+            try:
+                opened = PathSecurity._open_at_nofollow_checked(
+                    io, dir_f.fd, base, self.hide_symlinks
+                )
+            except rej:
+                _close_file_quiet(io, dir_f^)
+                raise rej^
+            _close_file_quiet(io, dir_f^)
+        else:
+            try:
+                opened = File.open_async(
+                    io, self.file_path, OpenOptions.read_only()
+                )
+            except err:
+                if err == IoError.ACCES:
+                    raise Rejection.forbidden()
+                raise Rejection.not_found()
+
+        var meta: FileMetadata
+        try:
+            meta = opened.metadata(io)
+        except:
+            _close_file_quiet(io, opened^)
+            raise Rejection.not_found()
+        if not meta.is_file():
+            _close_file_quiet(io, opened^)
+            raise Rejection.not_found()
+        return (opened^, meta)
+
+    def sendfile_to[
+        I: Io
+    ](
+        self,
+        mut io: I,
+        out_fd: Int32,
+        offset: Int64 = 0,
+        count: Int = -1,
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises WebError -> Int:
+        """Zero-copy transfers validated file bytes to `out_fd` via `perno.spi.sendfile_to` with `timeout` & `stop_token`.
+        """
+        var opened: File
+        var meta: FileMetadata
+        try:
+            opened, meta = self._open_validated(io)
+        except rej:
+            raise WebError(
+                code=rej.code, status=Optional(rej.status), message=rej.message
+            )
+        var total = meta.size if meta.size >= 0 else Int64(0)
+        if offset < 0 or offset > total:
+            _close_file_quiet(io, opened^)
+            raise WebError.simple(
+                WebErrorCode.RANGE_NOT_SATISFIABLE,
+                "sendfile offset out of range",
+            )
+        var rem = Int(total - offset)
+        var to_send = rem if count < 0 or count > rem else count
+        var sent: Int
+        try:
+            sent = perno_sendfile_to(
+                io,
+                opened,
+                out_fd,
+                offset,
+                to_send,
+                timeout=timeout,
+                stop_token=stop_token,
+            )
+        except err:
+            _close_file_quiet(io, opened^)
+            raise WebError.from_io_error(err, "sendfile_to failed")
+        _close_file_quiet(io, opened^)
+        return sent
+
     def _serve[
         I: Io
     ](
@@ -1444,31 +1347,14 @@ struct ServeFile(Copyable, Deinitable, Movable, Send, Service):
             MutPointer[ShardStreamTracker, MutUntrackedOrigin]
         ] = None,
     ) raises Rejection -> Response:
-        var parent, base = _parent_and_base(self.file_path)
-        if self.strict_case:
-            var parent_resolved = PathSecurity.resolve_root(io, parent)
-            PathSecurity._verify_exact_case(io, parent_resolved, base)
-        var meta = PathSecurity._lstat_checked(io, self.file_path)
-        if meta.is_symlink():
-            if not self.follow_symlinks:
-                if self.hide_symlinks:
-                    raise Rejection.not_found()
-                raise Rejection.forbidden(
-                    "symlinks are forbidden", WebErrorCode.PATH_TRAVERSAL
-                )
-            try:
-                var st = io.io_statx(self.file_path, follow_symlinks=True)
-                meta = FileMetadata.from_proactor_stat(st)
-            except:
-                raise Rejection.not_found()
-        if not meta.is_file():
-            raise Rejection.not_found()
-        return _serve_validated_file(
+        var opened, meta = self._open_validated(io)
+        return _serve_opened_file(
             io,
             method,
             headers,
             tok,
             self.file_path,
+            opened^,
             meta,
             self.mime_type,
             self.stream_threshold,
@@ -1527,7 +1413,7 @@ struct ServeFile(Copyable, Deinitable, Movable, Send, Service):
 
 
 struct ServeDir(Copyable, Deinitable, Movable, Send, Service):
-    """Directory static file `Service` with traversal/symlink defense, `ETag`, `Range`, and `Body.Stream`.
+    """Directory static file `Service` with TOCTOU-free `openat`/`fstat`/`canonicalize`, `ETag`, `Range`, and `BodyChannel`.
     """
 
     comptime Request = Request
@@ -1643,9 +1529,8 @@ struct ServeDir(Copyable, Deinitable, Movable, Send, Service):
         if case .some(ref ov) = rel_override:
             rel_str = ov
         else:
-            var path_bytes = uri.path()
             rel_str = self._effective_rel_path(
-                StringSpan(unsafe_from_utf8=path_bytes.as_span())
+                StringSpan(unsafe_from_utf8=uri.path_span())
             )
 
         var segments, _ = PathSecurity.decode_and_validate_relative(
@@ -1654,7 +1539,7 @@ struct ServeDir(Copyable, Deinitable, Movable, Send, Service):
             hide_dotfiles=self.hide_dotfiles,
         )
         var root_resolved = PathSecurity.resolve_root(io, self.root)
-        var final_path, meta = PathSecurity.walk_and_validate(
+        var final_path, opened, meta = PathSecurity.open_and_validate(
             io,
             root_resolved,
             segments,
@@ -1663,12 +1548,13 @@ struct ServeDir(Copyable, Deinitable, Movable, Send, Service):
             hide_symlinks=self.hide_symlinks,
             strict_case=self.strict_case,
         )
-        return _serve_validated_file(
+        return _serve_opened_file(
             io,
             method,
             headers,
             tok,
             final_path,
+            opened^,
             meta,
             None,
             self.stream_threshold,
@@ -1694,10 +1580,9 @@ struct ServeDir(Copyable, Deinitable, Movable, Send, Service):
         var tracker = ctx.stream_tracker()
         var tok = ctx.stop_token.copy()
         _ = ctx.take_body().abort()
-        var path_bytes = ctx.parts.uri.path()
         var ov: Optional[String] = None
         if case .some(raw_sp) = ctx.parts.path_params.get_raw_span(
-            "path", path_bytes
+            "path", ctx.parts.uri.path_span()
         ):
             ov = Optional(String(unsafe_from_utf8=raw_sp))
         var method_ptr = ImmPointer(to=ctx.parts.method).unsafe_origin_cast[

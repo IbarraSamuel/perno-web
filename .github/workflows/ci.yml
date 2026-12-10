@@ -524,7 +524,7 @@ jobs:
         run: |
           rm -rf "$RUNNER_TEMP/_perno" dist-conda
           git clone https://github.com/IbarraSamuel/perno.git "$RUNNER_TEMP/_perno"
-          git -C "$RUNNER_TEMP/_perno" checkout 7b0374142c1a7d0bf10e8ba499be10255121609c
+          git -C "$RUNNER_TEMP/_perno" checkout 6a7602876f91839944de0cf213e66b7d03b66d2f
           bash "$RUNNER_TEMP/ci-run.sh" error "package/${{ matrix.os }}/perno" \
             pixi exec rattler-build build \
               --recipe "$RUNNER_TEMP/_perno/conda.recipe/recipe.yaml" \
@@ -536,7 +536,7 @@ jobs:
         run: |
           rm -rf "$RUNNER_TEMP/_perno_tls"
           git clone https://github.com/IbarraSamuel/perno-tls.git "$RUNNER_TEMP/_perno_tls"
-          git -C "$RUNNER_TEMP/_perno_tls" checkout 13a161b5caffe2fdbd5b0392b475b45c5890d1da
+          git -C "$RUNNER_TEMP/_perno_tls" checkout 120513f343a4ad521a07f4e10907510b23179f83
           bash "$RUNNER_TEMP/ci-run.sh" error "package/${{ matrix.os }}/perno-tls" \
             pixi exec rattler-build build \
               --recipe "$RUNNER_TEMP/_perno_tls/conda.recipe/recipe.yaml" \
@@ -549,7 +549,7 @@ jobs:
         run: |
           rm -rf "$RUNNER_TEMP/_perno_http"
           git clone https://github.com/IbarraSamuel/perno-http.git "$RUNNER_TEMP/_perno_http"
-          git -C "$RUNNER_TEMP/_perno_http" checkout e0cb86cd050f8d22a1efb2c41af2febdab191bf5
+          git -C "$RUNNER_TEMP/_perno_http" checkout 41347af2ba6754e33bddb348e4842d3b9912bd85
           bash "$RUNNER_TEMP/ci-run.sh" error "package/${{ matrix.os }}/perno-http" \
             pixi exec rattler-build build \
               --recipe "$RUNNER_TEMP/_perno_http/conda.recipe/recipe.yaml" \
@@ -595,10 +595,10 @@ jobs:
           assert any(d == "perno" or d.startswith("perno ") for d in deps), f"missing perno in {deps}"
           assert any(d == "perno-tls" or d.startswith("perno-tls ") for d in deps), f"missing perno-tls in {deps}"
           assert any(d == "perno-http" or d.startswith("perno-http ") for d in deps), f"missing perno-http in {deps}"
-          forbidden_bench = ("go", "rust", "fastapi", "granian", "wrk", "libnghttp2")
+          forbidden_optional = ("go", "rust", "fastapi", "granian", "wrk", "libnghttp2", "mojn", "perno-web-mojn")
           for dep in deps:
               pkg_name = dep.split()[0]
-              assert pkg_name not in forbidden_bench, f"bench dependency leaked into conda package: {dep}"
+              assert pkg_name not in forbidden_optional, f"optional/bench dependency leaked into core perno-web conda package: {dep}"
           print("Verified runtime dependencies:", deps)
           PY
 
@@ -671,6 +671,8 @@ jobs:
           test -f "$CONSUMER_DIR/.pixi/envs/default/lib/mojo/perno_http.mojoc"
           test -f "$CONSUMER_DIR/.pixi/envs/default/lib/mojo/perno_tls.mojoc"
           test -f "$CONSUMER_DIR/.pixi/envs/default/lib/mojo/perno.mojoc"
+          test ! -f "$CONSUMER_DIR/.pixi/envs/default/lib/mojo/mojn.mojoc"
+          test ! -f "$CONSUMER_DIR/.pixi/envs/default/lib/mojo/perno_web_mojn.mojoc"
           if [ "$(uname -s)" = "Darwin" ]; then
             test -f "$CONSUMER_DIR/.pixi/envs/default/lib/libssl.3.dylib"
             test -f "$CONSUMER_DIR/.pixi/envs/default/lib/libcrypto.3.dylib"
@@ -683,6 +685,59 @@ jobs:
           pixi run mojo run --Werror main.mojo
           pixi run mojo build --Werror -O3 main.mojo -o "$CONSUMER_DIR/consumer_bin"
           "$CONSUMER_DIR/consumer_bin"
+
+  mojn-companion:
+    name: Optional Mojn Companion (${{ matrix.label }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macOS ARM64 (Sequoia 15)
+            os: macos-15
+          - label: Linux x86_64 (Ubuntu 24.04)
+            os: ubuntu-24.04
+          - label: Linux ARM64 (Ubuntu 24.04)
+            os: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Ensure clang & python3 are installed (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          pkgs=""
+          command -v clang >/dev/null 2>&1 || pkgs="$pkgs clang"
+          command -v python3 >/dev/null 2>&1 || pkgs="$pkgs python3"
+          if [ -n "$pkgs" ]; then
+            sudo apt-get update
+            sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends $pkgs
+          fi
+
+      - uses: prefix-dev/setup-pixi@v0.11.3
+        with:
+          pixi-version: latest
+          environments: mojn
+          cache: true
+          cache-key: pixi-mojn-
+          cache-write: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Unit, DST, lint-guard & alloc_spy == 0 (perno_web_mojn)
+        run: pixi run -e mojn test-mojn
+
+      - name: Isolated .mojoc consumer & alloc_spy == 0 (perno_web_mojn)
+        run: pixi run -e mojn test-mojoc-mojn
+
+      - name: External local consumer package test (perno-web-mojn pixi-build-mojo)
+        run: pixi run -e mojn test-mojn-pixi-build
+
+      - name: AddressSanitizer & LeakSanitizer (perno_web_mojn)
+        if: matrix.os != 'ubuntu-24.04-arm'
+        run: pixi run -e mojn test-mojn-asan
+
+      - name: ThreadSanitizer (perno_web_mojn)
+        if: matrix.os != 'ubuntu-24.04-arm'
+        run: pixi run -e mojn test-mojn-tsan
 
   tested-mojo-version:
     name: Weekly Tested Mojo Version

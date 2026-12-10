@@ -32,7 +32,6 @@ from perno_web.middleware import (
     SecurityHeadersLayer,
     TimeoutLayer,
     TraceLayer,
-    WebStackLayer,
 )
 from perno_web.router import App, Router, WebContext, WebIo
 
@@ -263,7 +262,7 @@ def test_timeout_layer_under_sim_proactor() raises:
 def test_layered_make_service() raises:
     var app = App()
     app.get("/ok", _ok)
-    var stacked = WebStackLayer(RequestIdLayer(), SecurityHeadersLayer())
+    var stacked = RequestIdLayer() | SecurityHeadersLayer()
     var mk = LayeredMakeService(app^.into_make_service(), stacked^)
     var svc = mk.make_service(0)
     var io = EagerIo()

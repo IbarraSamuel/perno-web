@@ -3,20 +3,22 @@
 from std.builtin.rebind import rebind_var
 from std.collections import Span
 
-from perno.bytes import Bytes, BytesMut
-from perno.core.stop import StopToken
-from perno.io.traits import EagerIo
+from perno import StopToken
+from perno.bytes import Bytes, BytesMut, validate_utf8
 from perno.service import Service
-from perno_http.body import Body
-from perno_http.error import HttpError
-from perno_http.headers import HeaderId, HeaderMap
-from perno_http.method import Method
-from perno_http.request import Request
-from perno_http.response import Response
-from perno_http.status import StatusCode
-from perno_http.uri import Uri
+from perno.spi import EagerIo
+from perno_http import (
+    Body,
+    HeaderId,
+    HeaderMap,
+    HttpError,
+    Method,
+    Request,
+    Response,
+    StatusCode,
+    Uri,
+)
 from perno_web.error import Rejection, WebErrorCode
-from perno_web.extract import validate_utf8
 from perno_web.json import Json, JsonWriter, write_json_value
 from perno_web.router import App, Router, RouterService
 

@@ -25,20 +25,20 @@ extra-args = ["--Werror"]
 
 [package.host-dependencies]
 mojo-compiler = "==1.3.0.dev2026120805"
-perno = { git = "https://github.com/IbarraSamuel/perno", rev = "7b0374142c1a7d0bf10e8ba499be10255121609c" }
-perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", rev = "13a161b5caffe2fdbd5b0392b475b45c5890d1da" }
-perno-http = { git = "https://github.com/IbarraSamuel/perno-http", rev = "e0cb86cd050f8d22a1efb2c41af2febdab191bf5" }
+perno = { git = "https://github.com/IbarraSamuel/perno", rev = "6a7602876f91839944de0cf213e66b7d03b66d2f" }
+perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", rev = "120513f343a4ad521a07f4e10907510b23179f83" }
+perno-http = { git = "https://github.com/IbarraSamuel/perno-http", rev = "41347af2ba6754e33bddb348e4842d3b9912bd85" }
 
 [package.run-dependencies]
-perno = { git = "https://github.com/IbarraSamuel/perno", rev = "7b0374142c1a7d0bf10e8ba499be10255121609c" }
-perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", rev = "13a161b5caffe2fdbd5b0392b475b45c5890d1da" }
-perno-http = { git = "https://github.com/IbarraSamuel/perno-http", rev = "e0cb86cd050f8d22a1efb2c41af2febdab191bf5" }
+perno = { git = "https://github.com/IbarraSamuel/perno", rev = "6a7602876f91839944de0cf213e66b7d03b66d2f" }
+perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", rev = "120513f343a4ad521a07f4e10907510b23179f83" }
+perno-http = { git = "https://github.com/IbarraSamuel/perno-http", rev = "41347af2ba6754e33bddb348e4842d3b9912bd85" }
 
 [dependencies]
 mojo = "==1.3.0.dev2026120805"
-perno = { git = "https://github.com/IbarraSamuel/perno", rev = "7b0374142c1a7d0bf10e8ba499be10255121609c" }
-perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", rev = "13a161b5caffe2fdbd5b0392b475b45c5890d1da" }
-perno-http = { git = "https://github.com/IbarraSamuel/perno-http", rev = "e0cb86cd050f8d22a1efb2c41af2febdab191bf5" }
+perno = { git = "https://github.com/IbarraSamuel/perno", rev = "6a7602876f91839944de0cf213e66b7d03b66d2f" }
+perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", rev = "120513f343a4ad521a07f4e10907510b23179f83" }
+perno-http = { git = "https://github.com/IbarraSamuel/perno-http", rev = "41347af2ba6754e33bddb348e4842d3b9912bd85" }
 
 [feature.bench.dependencies]
 go = ">=1.23"
@@ -59,12 +59,153 @@ bench-w3 = "sh -c 'bash bench/run_benchmarks.sh w3'"
 bench-w4 = "sh -c 'bash bench/run_benchmarks.sh w4'"
 bench-w5 = "sh -c 'bash bench/run_benchmarks.sh w5'"
 
+[feature.mojn.dependencies]
+mojn = { git = "https://github.com/IbarraSamuel/mojn", rev = "b9a3fe647d0677ddf455a9ab76d43bced5428f0a" }
+
+[feature.mojn.tasks]
+build-mojn-package = { cmd = "sh -c 'mkdir -p package && mojo precompile --Werror -I package perno_web_mojn/perno_web_mojn -o package/perno_web_mojn.mojoc'", depends-on = ["build-package"] }
+test-mojn = { cmd = "sh -c 'set -e; mojo run --Werror -I . -I perno_web_mojn tests/test_perno_web_mojn.mojo; mojo build --Werror -O2 -I . -I perno_web_mojn tests/test_perno_web_mojn.mojo -o /tmp/perno_web_test_mojn && if [ \"$(uname -s)\" = \"Darwin\" ]; then PERNO_REQUIRE_ALLOC_SPY=1 DYLD_INSERT_LIBRARIES=/tmp/libperno_web_alloc_spy.dylib /tmp/perno_web_test_mojn; else PERNO_REQUIRE_ALLOC_SPY=1 LD_PRELOAD=/tmp/libperno_web_alloc_spy.so /tmp/perno_web_test_mojn; fi && rm -f /tmp/perno_web_test_mojn'", depends-on = ["build-alloc-spy"] }
+test-mojoc-mojn = { cmd = "sh -c 'set -e; REPO_DIR=\"$(pwd)\"; TMP_DIR=\"/tmp/perno_web_mojn_mojoc_user_test\"; rm -rf \"$TMP_DIR\"; mkdir -p \"$TMP_DIR/package\"; cp \"$REPO_DIR/package/perno_web_mojn.mojoc\" \"$TMP_DIR/package/perno_web_mojn.mojoc\"; cp \"$REPO_DIR/package/perno_web.mojoc\" \"$TMP_DIR/package/perno_web.mojoc\"; cp \"$REPO_DIR/.pixi/envs/mojn/lib/mojo/mojn.mojoc\" \"$TMP_DIR/package/mojn.mojoc\"; cp \"$REPO_DIR/.pixi/envs/mojn/lib/mojo/perno_http.mojoc\" \"$TMP_DIR/package/perno_http.mojoc\"; cp \"$REPO_DIR/.pixi/envs/mojn/lib/mojo/perno_tls.mojoc\" \"$TMP_DIR/package/perno_tls.mojoc\"; cp \"$REPO_DIR/.pixi/envs/mojn/lib/mojo/perno.mojoc\" \"$TMP_DIR/package/perno.mojoc\"; cp \"$REPO_DIR/tests/test_mojoc_mojn_consumer.mojo\" \"$TMP_DIR/consumer.mojo\"; cd \"$TMP_DIR\"; mojo run --Werror -I \"$TMP_DIR/package\" \"$TMP_DIR/consumer.mojo\"; mojo build --Werror -O3 -I \"$TMP_DIR/package\" \"$TMP_DIR/consumer.mojo\" -o \"$TMP_DIR/consumer_bin\"; if [ \"$(uname -s)\" = \"Darwin\" ]; then PERNO_REQUIRE_ALLOC_SPY=1 DYLD_INSERT_LIBRARIES=/tmp/libperno_web_alloc_spy.dylib \"$TMP_DIR/consumer_bin\"; else PERNO_REQUIRE_ALLOC_SPY=1 LD_PRELOAD=/tmp/libperno_web_alloc_spy.so \"$TMP_DIR/consumer_bin\"; fi; rm -rf \"$TMP_DIR\"'", depends-on = ["build-mojn-package", "build-alloc-spy"] }
+test-mojn-pixi-build = """sh -eu -c '
+REPO_DIR="$(pwd)"
+PIXI_BIN="${PIXI_EXE:-$(command -v pixi)}"
+TMP_DIR="$(mktemp -d /tmp/perno_web_mojn_pixi_build_consumer.XXXXXX)"
+trap "rm -rf \\"$TMP_DIR\\"" EXIT
+
+cat <<EOF > "$TMP_DIR/pixi.toml"
+[workspace]
+name = "perno-web-mojn-pixi-build-consumer"
+version = "0.1.0"
+channels = ["https://conda.modular.com/max-nightly/", "conda-forge"]
+platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
+preview = ["pixi-build"]
+
+[dependencies]
+mojo = "==1.3.0.dev2026120805"
+perno-web-mojn = { path = "$REPO_DIR/perno_web_mojn" }
+EOF
+
+cp "$REPO_DIR/tests/test_mojoc_mojn_consumer.mojo" "$TMP_DIR/main.mojo"
+
+PATH="${PATH#$REPO_DIR/.pixi/envs/mojn/bin:}"
+PATH="${PATH#$REPO_DIR/.pixi/envs/default/bin:}"
+export PATH
+unset PIXI_PROJECT_MANIFEST PIXI_PROJECT_NAME PIXI_PROJECT_ROOT PIXI_PROJECT_VERSION \
+      PIXI_WORKSPACE_MANIFEST PIXI_WORKSPACE_NAME PIXI_WORKSPACE_ROOT PIXI_WORKSPACE_VERSION \
+      PIXI_ENVIRONMENT_NAME PIXI_ENVIRONMENT_PLATFORMS PIXI_IN_SHELL PIXI_PROMPT \
+      CONDA_DEFAULT_ENV CONDA_PREFIX CONDA_SHLVL MODULAR_HOME
+
+cd "$TMP_DIR"
+"$PIXI_BIN" install
+test -f "$TMP_DIR/.pixi/envs/default/lib/mojo/perno_web_mojn.mojoc"
+test -f "$TMP_DIR/.pixi/envs/default/lib/mojo/perno_web.mojoc"
+test -f "$TMP_DIR/.pixi/envs/default/lib/mojo/mojn.mojoc"
+test -f "$TMP_DIR/.pixi/envs/default/lib/mojo/perno_http.mojoc"
+test -f "$TMP_DIR/.pixi/envs/default/lib/mojo/perno_tls.mojoc"
+test -f "$TMP_DIR/.pixi/envs/default/lib/mojo/perno.mojoc"
+"$PIXI_BIN" run mojo run --Werror main.mojo
+"$PIXI_BIN" run mojo build --Werror -O3 main.mojo -o "$TMP_DIR/consumer_bin"
+"$TMP_DIR/consumer_bin"
+'"""
+test-mojn-asan = """sh -c '
+set -e
+ASAN_FLAGS=""
+if [ "$(uname -s)" = "Darwin" ]; then
+  cat << "EOF" > /tmp/perno_web_mojn_asan_kgen_shim.c
+#include <stdlib.h>
+#include <sys/types.h>
+void *KGEN_CompilerRT_AlignedAlloc(ssize_t alignment, ssize_t size) {
+    size_t align = alignment < (ssize_t)sizeof(void *) ? sizeof(void *) : (size_t)alignment;
+    if ((align & (align - 1)) != 0) {
+        size_t p2 = sizeof(void *);
+        while (p2 < align) p2 <<= 1;
+        align = p2;
+    }
+    void *p = NULL;
+    size_t sz = size <= 0 ? 1 : (size_t)size;
+    if (posix_memalign(&p, align, sz) != 0) return NULL;
+    return p;
+}
+void KGEN_CompilerRT_AlignedFree(void *ptr) {
+    free(ptr);
+}
+EOF
+  clang -c -O1 -fsanitize=address /tmp/perno_web_mojn_asan_kgen_shim.c -o /tmp/perno_web_mojn_asan_kgen_shim.o
+  ASAN_FLAGS="-Xlinker /tmp/perno_web_mojn_asan_kgen_shim.o"
+  ASAN_RT="$(clang -print-file-name=libclang_rt.asan_osx_dynamic.dylib)"
+  ASAN_SYM="$(nm -gU "$ASAN_RT" | awk "/___asan_version_mismatch_check/{print \\$3; exit}")"
+  if [ -n "$ASAN_SYM" ]; then
+    ASAN_FLAGS="$ASAN_FLAGS -Xlinker -alias -Xlinker $ASAN_SYM -Xlinker ___asan_version_mismatch_check_v8"
+  fi
+fi
+trap "rm -f /tmp/perno_web_mojn_asan_bin /tmp/perno_web_mojn_asan_kgen_shim.c /tmp/perno_web_mojn_asan_kgen_shim.o" EXIT
+echo "=== ASan+LSan (mojn): tests/test_perno_web_mojn.mojo ==="
+mojo build --sanitize address -O1 -I . -I perno_web_mojn $ASAN_FLAGS tests/test_perno_web_mojn.mojo -o /tmp/perno_web_mojn_asan_bin
+if [ "$(uname -s)" = "Linux" ]; then
+  ASAN_SO="$(ldd /tmp/perno_web_mojn_asan_bin | grep -oE "/[^[:space:]]*asan[^[:space:]]*" | head -n 1 || true)"
+  if [ -n "$ASAN_SO" ] && [ -f "$ASAN_SO" ]; then
+    LD_PRELOAD="$ASAN_SO" ASAN_OPTIONS="detect_leaks=1" /tmp/perno_web_mojn_asan_bin
+  else
+    ASAN_OPTIONS="detect_leaks=1" /tmp/perno_web_mojn_asan_bin
+  fi
+else
+  ASAN_OPTIONS=detect_leaks=0 /tmp/perno_web_mojn_asan_bin
+fi
+rm -f /tmp/perno_web_mojn_asan_bin
+'"""
+test-mojn-tsan = """sh -c '
+set -e
+TSAN_FLAGS=""
+if [ "$(uname -s)" = "Darwin" ]; then
+  cat << "EOF" > /tmp/perno_web_mojn_tsan_kgen_shim.c
+#include <stdlib.h>
+#include <sys/types.h>
+void *KGEN_CompilerRT_AlignedAlloc(ssize_t alignment, ssize_t size) {
+    size_t align = alignment < (ssize_t)sizeof(void *) ? sizeof(void *) : (size_t)alignment;
+    if ((align & (align - 1)) != 0) {
+        size_t p2 = sizeof(void *);
+        while (p2 < align) p2 <<= 1;
+        align = p2;
+    }
+    void *p = NULL;
+    size_t sz = size <= 0 ? 1 : (size_t)size;
+    if (posix_memalign(&p, align, sz) != 0) return NULL;
+    return p;
+}
+void KGEN_CompilerRT_AlignedFree(void *ptr) {
+    free(ptr);
+}
+EOF
+  clang -c -O1 -fsanitize=thread /tmp/perno_web_mojn_tsan_kgen_shim.c -o /tmp/perno_web_mojn_tsan_kgen_shim.o
+  TSAN_FLAGS="-Xlinker /tmp/perno_web_mojn_tsan_kgen_shim.o"
+fi
+trap "rm -f /tmp/perno_web_mojn_tsan_bin /tmp/perno_web_mojn_tsan_kgen_shim.c /tmp/perno_web_mojn_tsan_kgen_shim.o" EXIT
+echo "=== TSan (mojn): tests/test_perno_web_mojn.mojo ==="
+mojo build --sanitize thread -O1 -D PERNO_SANITIZE_THREAD=1 -I . -I perno_web_mojn $TSAN_FLAGS tests/test_perno_web_mojn.mojo -o /tmp/perno_web_mojn_tsan_bin
+if [ "$(uname -s)" = "Linux" ]; then
+  TSAN_SO="$(ldd /tmp/perno_web_mojn_tsan_bin | grep -oE "/[^[:space:]]*tsan[^[:space:]]*" | head -n 1 || true)"
+  TSAN_PREFIX=""
+  if command -v setarch >/dev/null 2>&1 && setarch "$(uname -m)" -R true 2>/dev/null; then
+    TSAN_PREFIX="setarch $(uname -m) -R"
+  fi
+  if [ -n "$TSAN_SO" ] && [ -f "$TSAN_SO" ]; then
+    LD_PRELOAD="$TSAN_SO" TSAN_OPTIONS="halt_on_error=1:second_deadlock_stack=1" $TSAN_PREFIX /tmp/perno_web_mojn_tsan_bin
+  else
+    TSAN_OPTIONS="halt_on_error=1:second_deadlock_stack=1" $TSAN_PREFIX /tmp/perno_web_mojn_tsan_bin
+  fi
+else
+  TSAN_OPTIONS="halt_on_error=1:second_deadlock_stack=1" /tmp/perno_web_mojn_tsan_bin
+fi
+rm -f /tmp/perno_web_mojn_tsan_bin
+'"""
+
 [environments]
 default = { solve-group = "default" }
 bench = { features = ["bench"], solve-group = "bench" }
+mojn = { features = ["mojn"], solve-group = "mojn" }
 
 [tasks]
-format = "sh -c 'set -e; dirs=\"\"; for d in perno_web tests examples bench; do if [ -d \"$d\" ]; then dirs=\"$dirs $d\"; fi; done; mojo format $dirs'"
+format = "sh -c 'set -e; dirs=\"\"; for d in perno_web perno_web_mojn/perno_web_mojn tests examples bench; do if [ -d \"$d\" ]; then dirs=\"$dirs $d\"; fi; done; mojo format $dirs'"
 build-alloc-spy = "sh -c 'set -e; if [ \"$(uname -s)\" = \"Darwin\" ]; then clang -O2 -Wall -Wextra -Werror -shared -undefined dynamic_lookup tests/support/alloc_spy.c -o /tmp/libperno_web_alloc_spy.dylib; else clang -O2 -Wall -Wextra -Werror -shared -fPIC tests/support/alloc_spy.c -o /tmp/libperno_web_alloc_spy.so -ldl; fi'"
 build-package = "sh -c 'mkdir -p package && mojo precompile --Werror perno_web -o package/perno_web.mojoc'"
 test-router = "mojo run --Werror -I . tests/test_router.mojo"
@@ -81,7 +222,8 @@ test-alloc-spy = { cmd = "sh -c 'set -e; mojo build --Werror -O2 -I . tests/test
 test-interop = "mojo run --Werror -I . tests/test_curl_ws_interop.mojo"
 test-sanitizers-lifecycle = "mojo run --Werror -I . tests/test_sanitizers_lifecycle.mojo"
 test-regressions = "sh -c 'set -e; mojo run --Werror -I . tests/test_adversarial_regressions.mojo && mojo run --Werror -I . tests/test_webio_iogroup_regression.mojo'"
-test = { depends-on = ["test-router", "test-extractors-json", "test-middleware", "test-ws", "test-sse", "test-cookies", "test-form-multipart", "test-static-files", "test-compression", "test-dst", "test-alloc-spy", "test-sanitizers-lifecycle", "test-regressions", "test-interop"] }
+test-phase4 = "mojo run --Werror -I . tests/test_phase4.mojo"
+test = { depends-on = ["test-router", "test-extractors-json", "test-middleware", "test-ws", "test-sse", "test-cookies", "test-form-multipart", "test-static-files", "test-compression", "test-dst", "test-alloc-spy", "test-sanitizers-lifecycle", "test-regressions", "test-phase4", "test-interop"] }
 test-compile-fail = "mojo run --Werror -I . tests/compile_fail/runner.mojo"
 test-cross = "mojo run --Werror -I . tests/test_cross_compile.mojo"
 test-docs = "mojo run --Werror -I . tests/test_docs.mojo"
@@ -150,7 +292,7 @@ EOF
   fi
 fi
 trap "rm -f /tmp/perno_web_asan_bin /tmp/perno_web_asan_kgen_shim.c /tmp/perno_web_asan_kgen_shim.o" EXIT
-for f in tests/test_router.mojo tests/test_extractors_json.mojo tests/test_ws.mojo tests/test_sse.mojo tests/test_compression.mojo tests/test_static_files.mojo tests/test_sanitizers_lifecycle.mojo; do
+for f in tests/test_router.mojo tests/test_extractors_json.mojo tests/test_ws.mojo tests/test_sse.mojo tests/test_compression.mojo tests/test_static_files.mojo tests/test_phase4.mojo tests/test_sanitizers_lifecycle.mojo; do
   if [ ! -f "$f" ]; then continue; fi
   echo "=== ASan+UBSan: $f ==="
   mojo build --sanitize address -O1 -I . $ASAN_FLAGS "$f" -o /tmp/perno_web_asan_bin
@@ -254,6 +396,8 @@ test -f "$TMP_DIR/.pixi/envs/default/lib/mojo/perno_web.mojoc"
 test -f "$TMP_DIR/.pixi/envs/default/lib/mojo/perno_http.mojoc"
 test -f "$TMP_DIR/.pixi/envs/default/lib/mojo/perno_tls.mojoc"
 test -f "$TMP_DIR/.pixi/envs/default/lib/mojo/perno.mojoc"
+test ! -f "$TMP_DIR/.pixi/envs/default/lib/mojo/mojn.mojoc"
+test ! -f "$TMP_DIR/.pixi/envs/default/lib/mojo/perno_web_mojn.mojoc"
 if [ "$(uname -s)" = "Darwin" ]; then
   test -f "$TMP_DIR/.pixi/envs/default/lib/libssl.3.dylib"
 else

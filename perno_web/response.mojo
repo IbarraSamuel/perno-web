@@ -3,16 +3,19 @@
 from std.builtin.rebind import downcast, rebind_var
 from std.collections import Span
 
+from perno import StopToken
 from perno.bytes import Bytes, BytesMut
-from perno.core.stop import StopToken
-from perno.core.traits import Send
-from perno.io.traits import Io
-from perno_http.body import Body
-from perno_http.error import HttpError
-from perno_http.headers import HeaderId, HeaderMap, validate_header_value
-from perno_http.request import Request
-from perno_http.response import Response
-from perno_http.status import StatusCode
+from perno.spi import Io, Send
+from perno_http import (
+    Body,
+    HeaderId,
+    HeaderMap,
+    HttpError,
+    Request,
+    Response,
+    StatusCode,
+)
+from perno_http.spi import validate_header_value
 from perno_web.error import IntoResponse, Rejection, WebError, WebErrorCode
 from perno_web.scratch import ResponseScratchPool
 
@@ -127,14 +130,9 @@ struct Html(Copyable, Defaultable, Deinitable, IntoResponse, Movable, Send):
 
     @inline(.always)
     def __init__(out self, *, copy: Self):
-        if copy._body.is_static():
-            self._body = Body(
-                _kind=copy._body._kind,
-                _bytes=copy._body._bytes.copy(),
-                _stream=None,
-            )
-        elif copy._body.is_full():
-            self._body = Body.full(copy._body._bytes.copy())
+        var cloned = copy._body.try_clone()
+        if cloned:
+            self._body = cloned.unsafe_take()
         else:
             self._body = Body.empty()
 
@@ -182,7 +180,7 @@ struct Redirect(Copyable, Deinitable, IntoResponse, Movable, Send):
 
     @staticmethod
     def _validated(
-        status: StatusCode, uri: Span[UInt8, _], is_static: Bool = False
+        status: StatusCode, uri: Span[UInt8, _]
     ) raises WebError -> Self:
         if len(uri) == 0:
             raise WebError.simple(
@@ -192,17 +190,6 @@ struct Redirect(Copyable, Deinitable, IntoResponse, Movable, Send):
             validate_header_value(uri)
         except err:
             raise WebError.from_http_error(err)
-        if is_static:
-            return Self(
-                status,
-                Bytes(
-                    _block=0,
-                    _ptr=uri.unsafe_ptr()
-                    .unsafe_mut_cast[True]()
-                    .unsafe_origin_cast[MutUntrackedOrigin](),
-                    _len=len(uri),
-                ),
-            )
         return Self(status, Bytes.copy_from(uri))
 
     @staticmethod
@@ -213,9 +200,16 @@ struct Redirect(Copyable, Deinitable, IntoResponse, Movable, Send):
     @staticmethod
     def to_static(uri: StaticString) raises WebError -> Self:
         """Zero-alloc 303 See Other redirect to a static URI."""
-        return Self._validated(
-            StatusCode.SEE_OTHER, uri.as_bytes(), is_static=True
-        )
+        var sp = uri.as_bytes()
+        if len(sp) == 0:
+            raise WebError.simple(
+                WebErrorCode.BAD_REQUEST, "redirect location cannot be empty"
+            )
+        try:
+            validate_header_value(sp)
+        except err:
+            raise WebError.from_http_error(err)
+        return Self(StatusCode.SEE_OTHER, Bytes.from_static(uri))
 
     @staticmethod
     def temporary(uri: StringSpan) raises WebError -> Self:

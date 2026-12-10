@@ -1,15 +1,12 @@
-"""Request extractors (`FromRequestParts`, `FromRequest`), `RequestParts`, `PathParams`, `WebIo`, and `ShardStreamTracker`."""
+"""Request extractors (`FromRequestParts`, `FromRequest`), `RequestParts`, `PathParams`, `WebIo` (`AnyIo`), and `ShardStreamTracker`."""
 
-from std.builtin.globals import global_constant
 from std.builtin.rebind import downcast, rebind_var
 from std.collections import Array, List, Span
-from std.ffi import c_int
 from std.memory import (
     Allocation,
-    ImmOpaquePointer,
+    ArcPointer,
     ImmPointer,
     Layout,
-    MaybeUninit,
     MutOpaquePointer,
     MutPointer,
     Pointer,
@@ -18,37 +15,37 @@ from std.memory import (
     forget_deinit,
 )
 from std.reflection import reflect
-from std.sys import inlined_assembly
 
-from perno.bytes import Bytes, BytesMut
-from perno.core.duration import Duration
-from perno.core.error import IoError
-from perno.core.header import WorkerHandle
-from perno.core.linear import BufLease
-from perno.core.stop import StopSource, StopToken
-from perno.core.traits import BufferRecycler, Receiver, Send, Sender
-from perno.core.waker import WaitNode
-from perno.io.traits import Io, IoSpawnEntryFn
-from perno.mem.slab import SlabAllocator
-from perno.proactor.traits import BlockingWorkFn, ProactorFileStat
-from perno.sync.primitives import LocalNotify
-from perno.sys.posix import stat_t
-from perno.sys.socket import iovec, sockaddr_storage
-from perno_http.body import Body
-from perno_http.connection_info import ArcConnectionInfo
-from perno_http.error import HttpError
-from perno_http.extensions import Extensions
-from perno_http.headers import HeaderId, HeaderMap
-from perno_http.method import Method
-from perno_http.request import Request
-from perno_http.response import Response
-from perno_http.status import StatusCode
-from perno_http.upgrade import UpgradedIo
-from perno_http.uri import Uri
-from perno_http.version import Version
-from perno_web.error import IntoResponse, Rejection, WebError, WebErrorCode
+from perno import SockAddr, StopSource, StopToken
+from perno.bytes import Bytes, BytesMut, validate_utf8
+from perno.spi import AnyIo, Io, LocalNotify, Send, WorkerHandle
+from perno_tls import TlsConnectionInfo, TlsVersion
+from perno_http import (
+    ArcConnectionInfo,
+    Body,
+    Extensions,
+    HeaderId,
+    HeaderMap,
+    Method,
+    Request,
+    Response,
+    UpgradedIo,
+    Uri,
+    Version,
+)
+from perno_http.spi import QueryPairIter, percent_decode_into
+from perno_web.error import IntoResponse, Rejection, WebErrorCode
 from perno_web.response import WebLimitsConfig
 from perno_web.scratch import ResponseScratchPool
+
+
+# ===-----------------------------------------------------------------------===#
+# WebIo (Canonical Alias to `perno.spi.AnyIo`)
+# ===-----------------------------------------------------------------------===#
+
+
+comptime WebIo = AnyIo
+"""Compact (16 B) type-erased `Io` capability for dynamic-dispatch web boundaries."""
 
 
 # ===-----------------------------------------------------------------------===#
@@ -66,1105 +63,7 @@ def _type_fnv1a_64(s: StaticString) -> UInt64:
 
 
 # ===-----------------------------------------------------------------------===#
-# Strict RFC 3629 UTF-8 Validator
-# ===-----------------------------------------------------------------------===#
-
-
-def validate_utf8(data: Span[UInt8, _]) -> Bool:
-    """Validates strict RFC 3629 UTF-8 (rejects overlongs, surrogates, >U+10FFFF).
-
-    Uses a portable 16-byte SIMD ASCII fast-skip loop before scalar RFC 3629
-    multibyte validation (zero private compiler intrinsics).
-    """
-    var n = len(data)
-    var ptr = data.unsafe_ptr()
-    var i = 0
-    while i < n:
-        while i + 16 <= n:
-            var chunk = ptr.unsafe_offset(i).unsafe_load[width=16]()
-            if (chunk & SIMD[DType.uint8, 16](0x80)).eq(0).reduce_and():
-                i += 16
-            else:
-                break
-        if i >= n:
-            break
-        var b0 = data[i]
-        if b0 < 0x80:
-            i += 1
-            continue
-        if b0 >= 0xC2 and b0 <= 0xDF:
-            if i + 1 >= n:
-                return False
-            var b1 = data[i + 1]
-            if (b1 & 0xC0) != 0x80:
-                return False
-            i += 2
-            continue
-        if b0 >= 0xE0 and b0 <= 0xEF:
-            if i + 2 >= n:
-                return False
-            var b1 = data[i + 1]
-            var b2 = data[i + 2]
-            if (b1 & 0xC0) != 0x80 or (b2 & 0xC0) != 0x80:
-                return False
-            if b0 == 0xE0 and b1 < 0xA0:
-                return False
-            if b0 == 0xED and b1 > 0x9F:
-                return False
-            i += 3
-            continue
-        if b0 >= 0xF0 and b0 <= 0xF4:
-            if i + 3 >= n:
-                return False
-            var b1 = data[i + 1]
-            var b2 = data[i + 2]
-            var b3 = data[i + 3]
-            if (
-                (b1 & 0xC0) != 0x80
-                or (b2 & 0xC0) != 0x80
-                or (b3 & 0xC0) != 0x80
-            ):
-                return False
-            if b0 == 0xF0 and b1 < 0x90:
-                return False
-            if b0 == 0xF4 and b1 > 0x8F:
-                return False
-            i += 4
-            continue
-        return False
-    return True
-
-
-# ===-----------------------------------------------------------------------===#
-# WebIo (Zero-Alloc Erased Io Bridge for Stored Route Handlers & M3 Streams)
-# ===-----------------------------------------------------------------------===#
-
-
-comptime _IoWorkerFn = def(
-    MutOpaquePointer[MutUntrackedOrigin]
-) thin -> MutPointer[WorkerHandle, MutUntrackedOrigin]
-comptime _IoBoolFn = def(MutOpaquePointer[MutUntrackedOrigin]) thin -> Bool
-comptime _IoU64Fn = def(MutOpaquePointer[MutUntrackedOrigin]) thin -> UInt64
-comptime _IoSlabPtrFn = def(
-    MutOpaquePointer[MutUntrackedOrigin]
-) thin -> Optional[MutPointer[SlabAllocator[], MutUntrackedOrigin]]
-comptime _IoSpawnRawFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
-    MutOpaquePointer[MutUntrackedOrigin],
-    IoSpawnEntryFn,
-    MutOpaquePointer[MutUntrackedOrigin],
-    MutPointer[WaitNode, MutUntrackedOrigin],
-) thin raises IoError -> None
-comptime _IoSpawnRawStackFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
-    MutOpaquePointer[MutUntrackedOrigin],
-    IoSpawnEntryFn,
-    MutOpaquePointer[MutUntrackedOrigin],
-    MutPointer[WaitNode, MutUntrackedOrigin],
-    Int,
-) thin raises IoError -> None
-comptime _IoAwaitWaitNodeFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
-    MutPointer[WaitNode, MutUntrackedOrigin],
-) thin raises IoError -> None
-comptime _IoVoidErrFn = def(
-    MutOpaquePointer[MutUntrackedOrigin]
-) thin raises IoError -> None
-comptime _IoSleepNsFn = def(
-    MutOpaquePointer[MutUntrackedOrigin], UInt64
-) thin raises IoError -> None
-comptime _IoRecvFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
-    Int32,
-    MutPointer[UInt8, MutUntrackedOrigin],
-    Int,
-) thin raises IoError -> Int
-comptime _IoSendFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
-    Int32,
-    ImmPointer[UInt8, ImmUntrackedOrigin],
-    Int,
-) thin raises IoError -> Int
-comptime _IoRecvTimeoutFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
-    Int32,
-    MutPointer[UInt8, MutUntrackedOrigin],
-    Int,
-    UInt64,
-) thin raises IoError -> Int
-comptime _IoSendTimeoutFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
-    Int32,
-    ImmPointer[UInt8, ImmUntrackedOrigin],
-    Int,
-    UInt64,
-) thin raises IoError -> Int
-comptime _IoRecvStoppableFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
-    Int32,
-    MutPointer[UInt8, MutUntrackedOrigin],
-    Int,
-    StopToken,
-) thin raises IoError -> Int
-comptime _IoSendStoppableFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
-    Int32,
-    ImmPointer[UInt8, ImmUntrackedOrigin],
-    Int,
-    StopToken,
-) thin raises IoError -> Int
-comptime _IoWritevFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
-    Int32,
-    ImmPointer[iovec, ImmUntrackedOrigin],
-    Int,
-) thin raises IoError -> Int
-comptime _IoReadvFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
-    Int32,
-    MutPointer[iovec, MutUntrackedOrigin],
-    Int,
-) thin raises IoError -> Int
-comptime _IoCloseFn = def(
-    MutOpaquePointer[MutUntrackedOrigin], Int32
-) thin raises IoError -> None
-comptime _IoFileOpenFn = def(
-    MutOpaquePointer[MutUntrackedOrigin], String, c_int, c_int
-) thin raises IoError -> Int32
-comptime _IoFileReadFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
-    Int32,
-    MutPointer[UInt8, MutUntrackedOrigin],
-    Int,
-    Int64,
-) thin raises IoError -> Int
-comptime _IoFileWriteFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
-    Int32,
-    ImmPointer[UInt8, ImmUntrackedOrigin],
-    Int,
-    Int64,
-) thin raises IoError -> Int
-comptime _IoFsyncFn = def(
-    MutOpaquePointer[MutUntrackedOrigin], Int32, Bool
-) thin raises IoError -> None
-comptime _IoStatxFn = def(
-    MutOpaquePointer[MutUntrackedOrigin], String, Bool
-) thin raises IoError -> ProactorFileStat
-comptime _IoReadDirFn = def(
-    MutOpaquePointer[MutUntrackedOrigin], String
-) thin raises IoError -> List[String]
-comptime _IoRecycleBufFn = def(
-    MutOpaquePointer[MutUntrackedOrigin], UInt16, UInt16, UInt32
-) thin -> None
-comptime _IoSpawnWebTaskFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
-    MutOpaquePointer[MutUntrackedOrigin],
-    def(mut WebIo, MutOpaquePointer[MutUntrackedOrigin]) thin -> None,
-    MutOpaquePointer[MutUntrackedOrigin],
-    MutPointer[WaitNode, MutUntrackedOrigin],
-    Int,
-) thin raises IoError -> None
-
-
-@fieldwise_init
-struct _WebIoOps(Copyable, Movable, TrivialRegisterPassable):
-    var worker_fn: _IoWorkerFn
-    var supports_concurrency_fn: _IoBoolFn
-    var is_simulated_fn: _IoBoolFn
-    var now_ns_fn: _IoU64Fn
-    var shard_slab_ptr_fn: _IoSlabPtrFn
-    var spawn_raw_fn: _IoSpawnRawFn
-    var spawn_raw_stack_fn: _IoSpawnRawStackFn
-    var await_wait_node_fn: _IoAwaitWaitNodeFn
-    var yield_fn: _IoVoidErrFn
-    var sleep_ns_fn: _IoSleepNsFn
-    var recv_fn: _IoRecvFn
-    var send_fn: _IoSendFn
-    var recv_timeout_fn: _IoRecvTimeoutFn
-    var send_timeout_fn: _IoSendTimeoutFn
-    var recv_stoppable_fn: _IoRecvStoppableFn
-    var send_stoppable_fn: _IoSendStoppableFn
-    var writev_fn: _IoWritevFn
-    var readv_fn: _IoReadvFn
-    var close_fn: _IoCloseFn
-    var file_open_fn: _IoFileOpenFn
-    var openat_fn: _IoFileOpenFn
-    var file_read_fn: _IoFileReadFn
-    var file_write_fn: _IoFileWriteFn
-    var fsync_fn: _IoFsyncFn
-    var statx_fn: _IoStatxFn
-    var read_dir_fn: _IoReadDirFn
-    var recycle_buf_fn: _IoRecycleBufFn
-    var spawn_web_task_fn: _IoSpawnWebTaskFn
-
-
-def _wio_worker[
-    I: Io
-](p: MutOpaquePointer[MutUntrackedOrigin]) -> MutPointer[
-    WorkerHandle, MutUntrackedOrigin
-]:
-    return Pointer(to=p.unsafe_bitcast[I]()[].worker()).unsafe_origin_cast[
-        MutUntrackedOrigin
-    ]()
-
-
-def _wio_supports_concurrency[
-    I: Io
-](p: MutOpaquePointer[MutUntrackedOrigin]) -> Bool:
-    return p.unsafe_bitcast[I]()[].supports_concurrency()
-
-
-def _wio_is_simulated[I: Io](p: MutOpaquePointer[MutUntrackedOrigin]) -> Bool:
-    return p.unsafe_bitcast[I]()[].io_is_simulated()
-
-
-def _wio_now_ns[I: Io](p: MutOpaquePointer[MutUntrackedOrigin]) -> UInt64:
-    return p.unsafe_bitcast[I]()[].io_now_ns()
-
-
-def _wio_shard_slab_ptr[
-    I: Io
-](p: MutOpaquePointer[MutUntrackedOrigin]) -> Optional[
-    MutPointer[SlabAllocator[], MutUntrackedOrigin]
-]:
-    return p.unsafe_bitcast[I]()[].io_shard_slab_ptr()
-
-
-struct _WebSpawnRawBox(Deinitable, Movable):
-    var ops: ImmPointer[_WebIoOps, ImmStaticOrigin]
-    var entry: IoSpawnEntryFn
-    var user_arg: MutOpaquePointer[MutUntrackedOrigin]
-
-    def __init__(
-        out self,
-        ops: ImmPointer[_WebIoOps, ImmStaticOrigin],
-        entry: IoSpawnEntryFn,
-        user_arg: MutOpaquePointer[MutUntrackedOrigin],
-    ):
-        self.ops = ops
-        self.entry = entry
-        self.user_arg = user_arg
-
-
-def _web_spawn_raw_child_trampoline(
-    io_opaque: MutOpaquePointer[MutUntrackedOrigin],
-    box_opaque: MutOpaquePointer[MutUntrackedOrigin],
-):
-    var box_ptr = box_opaque.unsafe_bitcast[_WebSpawnRawBox]()
-    var child_wio = WebIo(io_opaque, box_ptr[].ops)
-    var entry = box_ptr[].entry
-    var uarg = box_ptr[].user_arg
-    _ = box_ptr.unsafe_take_pointee()
-    dealloc(
-        Allocation[_WebSpawnRawBox](
-            unsafe_owned_ptr=box_ptr,
-            layout=Layout[_WebSpawnRawBox].single(),
-        )
-    )
-    var wio_opaque = (
-        Pointer(to=child_wio)
-        .unsafe_bitcast[NoneType]()
-        .unsafe_origin_cast[MutUntrackedOrigin]()
-    )
-    inlined_assembly[
-        "", NoneType, constraints="r,~{memory}", has_side_effect=True
-    ](wio_opaque)
-    entry(wio_opaque, uarg)
-    inlined_assembly[
-        "", NoneType, constraints="r,~{memory}", has_side_effect=True
-    ](wio_opaque)
-    _ = child_wio^
-
-
-def _wio_spawn_raw[
-    I: Io
-](
-    p: MutOpaquePointer[MutUntrackedOrigin],
-    ops_opaque: MutOpaquePointer[MutUntrackedOrigin],
-    entry: IoSpawnEntryFn,
-    arg: MutOpaquePointer[MutUntrackedOrigin],
-    done_node: MutPointer[WaitNode, MutUntrackedOrigin],
-) raises IoError:
-    var ops_ptr = (
-        ops_opaque.unsafe_bitcast[_WebIoOps]()
-        .unsafe_mut_cast[False]()
-        .unsafe_origin_cast[ImmStaticOrigin]()
-    )
-    var box_alloc = alloc(Layout[_WebSpawnRawBox].single())
-    var box_ptr = box_alloc^.unsafe_leak()
-    box_ptr.unsafe_write(_WebSpawnRawBox(ops_ptr, entry, arg))
-    var raw_box = box_ptr.unsafe_bitcast[NoneType]()
-    try:
-        p.unsafe_bitcast[I]()[].io_spawn_raw(
-            _web_spawn_raw_child_trampoline, raw_box, done_node
-        )
-    except err:
-        _ = box_ptr.unsafe_take_pointee()
-        dealloc(
-            Allocation[_WebSpawnRawBox](
-                unsafe_owned_ptr=box_ptr,
-                layout=Layout[_WebSpawnRawBox].single(),
-            )
-        )
-        raise err
-
-
-def _wio_spawn_raw_stack[
-    I: Io
-](
-    p: MutOpaquePointer[MutUntrackedOrigin],
-    ops_opaque: MutOpaquePointer[MutUntrackedOrigin],
-    entry: IoSpawnEntryFn,
-    arg: MutOpaquePointer[MutUntrackedOrigin],
-    done_node: MutPointer[WaitNode, MutUntrackedOrigin],
-    stack_bytes: Int,
-) raises IoError:
-    var ops_ptr = (
-        ops_opaque.unsafe_bitcast[_WebIoOps]()
-        .unsafe_mut_cast[False]()
-        .unsafe_origin_cast[ImmStaticOrigin]()
-    )
-    var box_alloc = alloc(Layout[_WebSpawnRawBox].single())
-    var box_ptr = box_alloc^.unsafe_leak()
-    box_ptr.unsafe_write(_WebSpawnRawBox(ops_ptr, entry, arg))
-    var raw_box = box_ptr.unsafe_bitcast[NoneType]()
-    try:
-        p.unsafe_bitcast[I]()[].io_spawn_raw_with_stack(
-            _web_spawn_raw_child_trampoline, raw_box, done_node, stack_bytes
-        )
-    except err:
-        _ = box_ptr.unsafe_take_pointee()
-        dealloc(
-            Allocation[_WebSpawnRawBox](
-                unsafe_owned_ptr=box_ptr,
-                layout=Layout[_WebSpawnRawBox].single(),
-            )
-        )
-        raise err
-
-
-def _wio_await_wait_node[
-    I: Io
-](
-    p: MutOpaquePointer[MutUntrackedOrigin],
-    node: MutPointer[WaitNode, MutUntrackedOrigin],
-) raises IoError:
-    p.unsafe_bitcast[I]()[].io_await_wait_node(node)
-
-
-def _wio_yield[I: Io](p: MutOpaquePointer[MutUntrackedOrigin]) raises IoError:
-    p.unsafe_bitcast[I]()[].io_yield()
-
-
-def _wio_sleep_ns[
-    I: Io
-](p: MutOpaquePointer[MutUntrackedOrigin], ns: UInt64) raises IoError:
-    p.unsafe_bitcast[I]()[].io_sleep_ns(ns)
-
-
-def _wio_recv[
-    I: Io
-](
-    p: MutOpaquePointer[MutUntrackedOrigin],
-    fd: Int32,
-    buf: MutPointer[UInt8, MutUntrackedOrigin],
-    length: Int,
-) raises IoError -> Int:
-    return p.unsafe_bitcast[I]()[].io_recv(fd, buf, length)
-
-
-def _wio_send[
-    I: Io
-](
-    p: MutOpaquePointer[MutUntrackedOrigin],
-    fd: Int32,
-    buf: ImmPointer[UInt8, ImmUntrackedOrigin],
-    length: Int,
-) raises IoError -> Int:
-    return p.unsafe_bitcast[I]()[].io_send(fd, buf, length)
-
-
-def _wio_recv_timeout[
-    I: Io
-](
-    p: MutOpaquePointer[MutUntrackedOrigin],
-    fd: Int32,
-    buf: MutPointer[UInt8, MutUntrackedOrigin],
-    length: Int,
-    timeout_ns: UInt64,
-) raises IoError -> Int:
-    return p.unsafe_bitcast[I]()[].io_recv_timeout(fd, buf, length, timeout_ns)
-
-
-def _wio_send_timeout[
-    I: Io
-](
-    p: MutOpaquePointer[MutUntrackedOrigin],
-    fd: Int32,
-    buf: ImmPointer[UInt8, ImmUntrackedOrigin],
-    length: Int,
-    timeout_ns: UInt64,
-) raises IoError -> Int:
-    return p.unsafe_bitcast[I]()[].io_send_timeout(fd, buf, length, timeout_ns)
-
-
-def _wio_recv_stoppable[
-    I: Io
-](
-    p: MutOpaquePointer[MutUntrackedOrigin],
-    fd: Int32,
-    buf: MutPointer[UInt8, MutUntrackedOrigin],
-    length: Int,
-    stop_token: StopToken,
-) raises IoError -> Int:
-    return p.unsafe_bitcast[I]()[].io_recv_stoppable(
-        fd, buf, length, stop_token
-    )
-
-
-def _wio_send_stoppable[
-    I: Io
-](
-    p: MutOpaquePointer[MutUntrackedOrigin],
-    fd: Int32,
-    buf: ImmPointer[UInt8, ImmUntrackedOrigin],
-    length: Int,
-    stop_token: StopToken,
-) raises IoError -> Int:
-    return p.unsafe_bitcast[I]()[].io_send_stoppable(
-        fd, buf, length, stop_token
-    )
-
-
-def _wio_writev[
-    I: Io
-](
-    p: MutOpaquePointer[MutUntrackedOrigin],
-    fd: Int32,
-    iov: ImmPointer[iovec, ImmUntrackedOrigin],
-    iovcnt: Int,
-) raises IoError -> Int:
-    return p.unsafe_bitcast[I]()[].io_writev(fd, iov, iovcnt)
-
-
-def _wio_readv[
-    I: Io
-](
-    p: MutOpaquePointer[MutUntrackedOrigin],
-    fd: Int32,
-    iov: MutPointer[iovec, MutUntrackedOrigin],
-    iovcnt: Int,
-) raises IoError -> Int:
-    return p.unsafe_bitcast[I]()[].io_readv(fd, iov, iovcnt)
-
-
-def _wio_close[
-    I: Io
-](p: MutOpaquePointer[MutUntrackedOrigin], fd: Int32) raises IoError:
-    p.unsafe_bitcast[I]()[].io_close(fd)
-
-
-def _wio_file_open[
-    I: Io
-](
-    p: MutOpaquePointer[MutUntrackedOrigin],
-    path: String,
-    flags: c_int,
-    mode: c_int,
-) raises IoError -> Int32:
-    return p.unsafe_bitcast[I]()[].io_file_open(path, flags, mode)
-
-
-def _wio_openat[
-    I: Io
-](
-    p: MutOpaquePointer[MutUntrackedOrigin],
-    path: String,
-    flags: c_int,
-    mode: c_int,
-) raises IoError -> Int32:
-    return p.unsafe_bitcast[I]()[].io_openat(path, flags, mode)
-
-
-def _wio_file_read[
-    I: Io
-](
-    p: MutOpaquePointer[MutUntrackedOrigin],
-    fd: Int32,
-    buf: MutPointer[UInt8, MutUntrackedOrigin],
-    length: Int,
-    offset: Int64,
-) raises IoError -> Int:
-    return p.unsafe_bitcast[I]()[].io_file_read(fd, buf, length, offset)
-
-
-def _wio_file_write[
-    I: Io
-](
-    p: MutOpaquePointer[MutUntrackedOrigin],
-    fd: Int32,
-    buf: ImmPointer[UInt8, ImmUntrackedOrigin],
-    length: Int,
-    offset: Int64,
-) raises IoError -> Int:
-    return p.unsafe_bitcast[I]()[].io_file_write(fd, buf, length, offset)
-
-
-def _wio_fsync[
-    I: Io
-](
-    p: MutOpaquePointer[MutUntrackedOrigin], fd: Int32, full_sync: Bool
-) raises IoError:
-    p.unsafe_bitcast[I]()[].io_fsync(fd, full_sync)
-
-
-def _wio_statx[
-    I: Io
-](
-    p: MutOpaquePointer[MutUntrackedOrigin], path: String, follow_symlinks: Bool
-) raises IoError -> ProactorFileStat:
-    return p.unsafe_bitcast[I]()[].io_statx(path, follow_symlinks)
-
-
-def _wio_read_dir[
-    I: Io
-](p: MutOpaquePointer[MutUntrackedOrigin], path: String) raises IoError -> List[
-    String
-]:
-    return p.unsafe_bitcast[I]()[].io_read_dir(path)
-
-
-def _wio_recycle_buf[
-    I: Io
-](
-    p: MutOpaquePointer[MutUntrackedOrigin],
-    bgid: UInt16,
-    bid: UInt16,
-    flags: UInt32,
-):
-    p.unsafe_bitcast[I]()[].io_recycle_buf(bgid, bid, flags)
-
-
-struct _WebSpawnTaskBox(Deinitable, Movable):
-    var ops: ImmPointer[_WebIoOps, ImmStaticOrigin]
-    var fn_ptr: def(
-        mut WebIo, MutOpaquePointer[MutUntrackedOrigin]
-    ) thin -> None
-    var user_arg: MutOpaquePointer[MutUntrackedOrigin]
-
-    def __init__(
-        out self,
-        ops: ImmPointer[_WebIoOps, ImmStaticOrigin],
-        fn_ptr: def(
-            mut WebIo, MutOpaquePointer[MutUntrackedOrigin]
-        ) thin -> None,
-        user_arg: MutOpaquePointer[MutUntrackedOrigin],
-    ):
-        self.ops = ops
-        self.fn_ptr = fn_ptr
-        self.user_arg = user_arg
-
-
-def _web_spawn_child_trampoline(
-    io_opaque: MutOpaquePointer[MutUntrackedOrigin],
-    box_opaque: MutOpaquePointer[MutUntrackedOrigin],
-):
-    var box_ptr = box_opaque.unsafe_bitcast[_WebSpawnTaskBox]()
-    var child_wio = WebIo(io_opaque, box_ptr[].ops)
-    var f = box_ptr[].fn_ptr
-    var uarg = box_ptr[].user_arg
-    _ = box_ptr.unsafe_take_pointee()
-    dealloc(
-        Allocation[_WebSpawnTaskBox](
-            unsafe_owned_ptr=box_ptr,
-            layout=Layout[_WebSpawnTaskBox].single(),
-        )
-    )
-    f(child_wio, uarg)
-
-
-def _wio_spawn_web_task[
-    I: Io
-](
-    p: MutOpaquePointer[MutUntrackedOrigin],
-    ops_opaque: MutOpaquePointer[MutUntrackedOrigin],
-    fn_ptr: def(mut WebIo, MutOpaquePointer[MutUntrackedOrigin]) thin -> None,
-    user_arg: MutOpaquePointer[MutUntrackedOrigin],
-    done_node: MutPointer[WaitNode, MutUntrackedOrigin],
-    stack_bytes: Int,
-) raises IoError:
-    var ops_ptr = (
-        ops_opaque.unsafe_bitcast[_WebIoOps]()
-        .unsafe_mut_cast[False]()
-        .unsafe_origin_cast[ImmStaticOrigin]()
-    )
-    var box_alloc = alloc(Layout[_WebSpawnTaskBox].single())
-    var box_ptr = box_alloc^.unsafe_leak()
-    box_ptr.unsafe_write(_WebSpawnTaskBox(ops_ptr, fn_ptr, user_arg))
-    var raw_box = box_ptr.unsafe_bitcast[NoneType]()
-    try:
-        if stack_bytes <= 0:
-            p.unsafe_bitcast[I]()[].io_spawn_raw(
-                _web_spawn_child_trampoline, raw_box, done_node
-            )
-        else:
-            p.unsafe_bitcast[I]()[].io_spawn_raw_with_stack(
-                _web_spawn_child_trampoline, raw_box, done_node, stack_bytes
-            )
-    except err:
-        _ = box_ptr.unsafe_take_pointee()
-        dealloc(
-            Allocation[_WebSpawnTaskBox](
-                unsafe_owned_ptr=box_ptr,
-                layout=Layout[_WebSpawnTaskBox].single(),
-            )
-        )
-        raise err
-
-
-def _make_web_io_ops[I: Io]() -> _WebIoOps:
-    return _WebIoOps(
-        worker_fn=_wio_worker[I],
-        supports_concurrency_fn=_wio_supports_concurrency[I],
-        is_simulated_fn=_wio_is_simulated[I],
-        now_ns_fn=_wio_now_ns[I],
-        shard_slab_ptr_fn=_wio_shard_slab_ptr[I],
-        spawn_raw_fn=_wio_spawn_raw[I],
-        spawn_raw_stack_fn=_wio_spawn_raw_stack[I],
-        await_wait_node_fn=_wio_await_wait_node[I],
-        yield_fn=_wio_yield[I],
-        sleep_ns_fn=_wio_sleep_ns[I],
-        recv_fn=_wio_recv[I],
-        send_fn=_wio_send[I],
-        recv_timeout_fn=_wio_recv_timeout[I],
-        send_timeout_fn=_wio_send_timeout[I],
-        recv_stoppable_fn=_wio_recv_stoppable[I],
-        send_stoppable_fn=_wio_send_stoppable[I],
-        writev_fn=_wio_writev[I],
-        readv_fn=_wio_readv[I],
-        close_fn=_wio_close[I],
-        file_open_fn=_wio_file_open[I],
-        openat_fn=_wio_openat[I],
-        file_read_fn=_wio_file_read[I],
-        file_write_fn=_wio_file_write[I],
-        fsync_fn=_wio_fsync[I],
-        statx_fn=_wio_statx[I],
-        read_dir_fn=_wio_read_dir[I],
-        recycle_buf_fn=_wio_recycle_buf[I],
-        spawn_web_task_fn=_wio_spawn_web_task[I],
-    )
-
-
-struct _WebWaitState[V: Movable, E: Movable & Deinitable](not Movable):
-    var wait_node: WaitNode
-    var value: MaybeUninit[Self.V]
-    var err: MaybeUninit[Self.E]
-    var has_value: Bool
-    var has_err: Bool
-    var stopped: Bool
-
-    def __init__(out self):
-        self.wait_node = WaitNode()
-        self.value = MaybeUninit[Self.V]()
-        self.err = MaybeUninit[Self.E]()
-        self.has_value = False
-        self.has_err = False
-        self.stopped = False
-
-    def take_or_raise(mut self) raises IoError -> Self.V:
-        if self.has_err:
-            self.has_err = False
-            var err_val = self.err.unsafe_ptr().unsafe_take_pointee()
-            comptime if Self.E == IoError:
-                var io_err = (
-                    Pointer(to=err_val)
-                    .unsafe_bitcast[IoError]()
-                    .unsafe_take_pointee()
-                )
-                forget_deinit(err_val^)
-                raise io_err
-            else:
-                raise IoError.IO
-        if self.stopped:
-            raise IoError.STOPPED
-        self.has_value = False
-        return self.value.unsafe_ptr().unsafe_take_pointee()
-
-    def __deinit__(deinit self):
-        if self.has_value:
-            comptime if conforms_to(Self.V, Deinitable):
-                self.value.unsafe_ptr().unsafe_bitcast[
-                    downcast[Self.V, Deinitable]
-                ]().unsafe_deinit_pointee()
-        if self.has_err:
-            self.err.unsafe_ptr().unsafe_deinit_pointee()
-        forget_deinit(self.value^)
-        forget_deinit(self.err^)
-
-
-struct _WebWaitReceiver[V: Movable, E: Movable & Deinitable](Receiver):
-    var state: MutPointer[_WebWaitState[Self.V, Self.E], MutUntrackedOrigin]
-
-    def __init__(
-        out self,
-        state: MutPointer[_WebWaitState[Self.V, Self.E], MutUntrackedOrigin],
-    ):
-        self.state = state
-
-    def set_value[
-        T: Movable
-    ](deinit self, mut worker: WorkerHandle, var value: T):
-        comptime if Self.V == NoneType and T == type_of(None):
-            forget_deinit(value^)
-            self.state[].value.unsafe_ptr().unsafe_write(
-                rebind_var[Self.V](NoneType())
-            )
-        else:
-            comptime assert T == Self.V, "WebWaitReceiver value type mismatch"
-            self.state[].value.unsafe_ptr().unsafe_write(
-                rebind_var[Self.V](value^)
-            )
-        self.state[].has_value = True
-        self.state[].wait_node.notify_done(worker, Int64(0), Int32(0))
-
-    def set_error[
-        ErrT: Movable & Deinitable
-    ](deinit self, mut worker: WorkerHandle, var err: ErrT):
-        comptime assert ErrT == Self.E, "WebWaitReceiver error type mismatch"
-        self.state[].err.unsafe_ptr().unsafe_write(rebind_var[Self.E](err^))
-        self.state[].has_err = True
-        self.state[].wait_node.notify_done(worker, Int64(0), Int32(-1))
-
-    def set_stopped(deinit self, mut worker: WorkerHandle):
-        self.state[].stopped = True
-        self.state[].wait_node.notify_done(
-            worker, Int64(0), IoError.STOPPED.code
-        )
-
-
-struct WebIo(BufferRecycler, Copyable, Io, Movable):
-    """Compact (24 B) zero-alloc `Io` wrapper passed to stored route handlers and M3 streams.
-    """
-
-    var _io_ptr: MutOpaquePointer[MutUntrackedOrigin]
-    var _ops: ImmPointer[_WebIoOps, ImmStaticOrigin]
-    var _dispatch_ctx: Optional[MutOpaquePointer[MutUntrackedOrigin]]
-
-    @doc_hidden
-    @inline(.always)
-    def __init__(
-        out self,
-        io_ptr: MutOpaquePointer[MutUntrackedOrigin],
-        ops: ImmPointer[_WebIoOps, ImmStaticOrigin],
-        dispatch_ctx: Optional[MutOpaquePointer[MutUntrackedOrigin]] = None,
-    ):
-        self._io_ptr = io_ptr
-        self._ops = ops
-        self._dispatch_ctx = dispatch_ctx
-
-    @staticmethod
-    @inline(.always)
-    def from_io[I: Io](mut io: I) -> Self:
-        comptime if I == WebIo:
-            return rebind[WebIo](io).copy()
-        comptime static_ops = _make_web_io_ops[I]()
-        return Self(
-            Pointer(to=io)
-            .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin](),
-            Pointer(to=global_constant[static_ops]()),
-        )
-
-    @inline(.always)
-    def worker[origin: MutOrigin](ref[origin] self) -> ref[origin] WorkerHandle:
-        return (
-            self._ops[].worker_fn(self._io_ptr).unsafe_origin_cast[origin]()[]
-        )
-
-    @inline(.always)
-    def supports_concurrency(self) -> Bool:
-        return self._ops[].supports_concurrency_fn(self._io_ptr)
-
-    @inline(.always)
-    def io_is_simulated(self) -> Bool:
-        return self._ops[].is_simulated_fn(self._io_ptr)
-
-    @inline(.always)
-    def io_now_ns(mut self) -> UInt64:
-        return self._ops[].now_ns_fn(self._io_ptr)
-
-    @inline(.always)
-    def io_shard_slab_ptr(
-        mut self,
-    ) -> Optional[MutPointer[SlabAllocator[], MutUntrackedOrigin]]:
-        return self._ops[].shard_slab_ptr_fn(self._io_ptr)
-
-    def async_op[S: Sender](mut self, var sender: S) raises IoError -> S.Value:
-        var state = _WebWaitState[S.Value, S.Error]()
-        var state_ptr = Pointer(to=state).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
-        var wn_ptr = Pointer(to=state.wait_node).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
-        var op = sender^.connect(_WebWaitReceiver[S.Value, S.Error](state_ptr))
-        op.start(self.worker())
-        self.io_await_wait_node(wn_ptr)
-        var res = state.take_or_raise()
-        deinit(op^)
-        deinit(state^)
-        return res^
-
-    def async_run[F: def(mut Self) -> None](mut self, var f: F):
-        f(self)
-
-    def async_run[
-        F: def(mut Self) raises IoError -> None
-    ](mut self, var f: F) raises IoError:
-        f(self)
-
-    def concurrent[F: def(mut Self) -> None](mut self, var f: F) raises IoError:
-        f(self)
-
-    def concurrent[
-        F: def(mut Self) raises IoError -> None
-    ](mut self, var f: F) raises IoError:
-        f(self)
-
-    def io_spawn_raw(
-        mut self,
-        entry: IoSpawnEntryFn,
-        arg: MutOpaquePointer[MutUntrackedOrigin],
-        done_node: MutPointer[WaitNode, MutUntrackedOrigin],
-    ) raises IoError:
-        var ops_ptr = (
-            self._ops.unsafe_mut_cast[True]()
-            .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
-        )
-        self._ops[].spawn_raw_fn(self._io_ptr, ops_ptr, entry, arg, done_node)
-
-    def io_spawn_raw_with_stack(
-        mut self,
-        entry: IoSpawnEntryFn,
-        arg: MutOpaquePointer[MutUntrackedOrigin],
-        done_node: MutPointer[WaitNode, MutUntrackedOrigin],
-        usable_stack_bytes: Int,
-    ) raises IoError:
-        var ops_ptr = (
-            self._ops.unsafe_mut_cast[True]()
-            .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
-        )
-        self._ops[].spawn_raw_stack_fn(
-            self._io_ptr, ops_ptr, entry, arg, done_node, usable_stack_bytes
-        )
-
-    def spawn_web_task(
-        mut self,
-        fn_ptr: def(
-            mut WebIo, MutOpaquePointer[MutUntrackedOrigin]
-        ) thin -> None,
-        user_arg: MutOpaquePointer[MutUntrackedOrigin],
-        done_node: MutPointer[WaitNode, MutUntrackedOrigin],
-        usable_stack_bytes: Int = 0,
-    ) raises IoError:
-        """Spawns a fiber task receiving a valid child `WebIo` bound to the spawned fiber's `Io`.
-        """
-        var ops_ptr = (
-            self._ops.unsafe_mut_cast[True]()
-            .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
-        )
-        self._ops[].spawn_web_task_fn(
-            self._io_ptr,
-            ops_ptr,
-            fn_ptr,
-            user_arg,
-            done_node,
-            usable_stack_bytes,
-        )
-
-    def io_await_wait_node(
-        mut self, node: MutPointer[WaitNode, MutUntrackedOrigin]
-    ) raises IoError:
-        self._ops[].await_wait_node_fn(self._io_ptr, node)
-
-    def io_yield(mut self) raises IoError:
-        self._ops[].yield_fn(self._io_ptr)
-
-    def io_accept(mut self, listen_fd: Int32) raises IoError -> Int32:
-        _ = listen_fd
-        raise IoError.NOT_SUPPORTED
-
-    def io_connect(
-        mut self,
-        fd: Int32,
-        addr_ptr: ImmOpaquePointer[_],
-        addr_len: UInt32,
-    ) raises IoError:
-        _ = fd
-        _ = addr_ptr
-        _ = addr_len
-        raise IoError.NOT_SUPPORTED
-
-    def io_recv(
-        mut self,
-        fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
-        length: Int,
-    ) raises IoError -> Int:
-        return self._ops[].recv_fn(self._io_ptr, fd, buf, length)
-
-    def io_recv_buffered(
-        mut self, fd: Int32, bgid: UInt16
-    ) raises IoError -> BufLease:
-        _ = fd
-        _ = bgid
-        raise IoError.NOT_SUPPORTED
-
-    def io_send(
-        mut self,
-        fd: Int32,
-        buf: ImmPointer[UInt8, _],
-        length: Int,
-    ) raises IoError -> Int:
-        return self._ops[].send_fn(
-            self._io_ptr,
-            fd,
-            buf.unsafe_origin_cast[ImmUntrackedOrigin](),
-            length,
-        )
-
-    def io_recv_timeout(
-        mut self,
-        fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
-        length: Int,
-        timeout_ns: UInt64,
-    ) raises IoError -> Int:
-        return self._ops[].recv_timeout_fn(
-            self._io_ptr, fd, buf, length, timeout_ns
-        )
-
-    def io_send_timeout(
-        mut self,
-        fd: Int32,
-        buf: ImmPointer[UInt8, _],
-        length: Int,
-        timeout_ns: UInt64,
-    ) raises IoError -> Int:
-        return self._ops[].send_timeout_fn(
-            self._io_ptr,
-            fd,
-            buf.unsafe_origin_cast[ImmUntrackedOrigin](),
-            length,
-            timeout_ns,
-        )
-
-    def io_recv_stoppable(
-        mut self,
-        fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
-        length: Int,
-        stop_token: StopToken,
-    ) raises IoError -> Int:
-        return self._ops[].recv_stoppable_fn(
-            self._io_ptr, fd, buf, length, stop_token
-        )
-
-    def io_send_stoppable(
-        mut self,
-        fd: Int32,
-        buf: ImmPointer[UInt8, _],
-        length: Int,
-        stop_token: StopToken,
-    ) raises IoError -> Int:
-        return self._ops[].send_stoppable_fn(
-            self._io_ptr,
-            fd,
-            buf.unsafe_origin_cast[ImmUntrackedOrigin](),
-            length,
-            stop_token,
-        )
-
-    def io_writev(
-        mut self,
-        fd: Int32,
-        iov: ImmPointer[iovec, ImmUntrackedOrigin],
-        iovcnt: Int,
-    ) raises IoError -> Int:
-        return self._ops[].writev_fn(self._io_ptr, fd, iov, iovcnt)
-
-    def io_readv(
-        mut self,
-        fd: Int32,
-        iov: MutPointer[iovec, MutUntrackedOrigin],
-        iovcnt: Int,
-    ) raises IoError -> Int:
-        return self._ops[].readv_fn(self._io_ptr, fd, iov, iovcnt)
-
-    def io_recycle_buf(mut self, bgid: UInt16, bid: UInt16, flags: UInt32):
-        self._ops[].recycle_buf_fn(self._io_ptr, bgid, bid, flags)
-
-    def recycle_buf(mut self, bgid: UInt16, bid: UInt16, flags: UInt32):
-        self._ops[].recycle_buf_fn(self._io_ptr, bgid, bid, flags)
-
-    def io_file_open(
-        mut self, path: String, flags: c_int, mode: c_int = 0o644
-    ) raises IoError -> Int32:
-        return self._ops[].file_open_fn(self._io_ptr, path, flags, mode)
-
-    def io_openat(
-        mut self, path: String, flags: c_int, mode: c_int = 0o644
-    ) raises IoError -> Int32:
-        return self._ops[].openat_fn(self._io_ptr, path, flags, mode)
-
-    def io_file_read(
-        mut self,
-        fd: Int32,
-        buf: MutPointer[UInt8, MutUntrackedOrigin],
-        length: Int,
-        offset: Int64,
-    ) raises IoError -> Int:
-        return self._ops[].file_read_fn(self._io_ptr, fd, buf, length, offset)
-
-    def io_file_write(
-        mut self,
-        fd: Int32,
-        buf: ImmPointer[UInt8, _],
-        length: Int,
-        offset: Int64,
-    ) raises IoError -> Int:
-        return self._ops[].file_write_fn(
-            self._io_ptr,
-            fd,
-            buf.unsafe_origin_cast[ImmUntrackedOrigin](),
-            length,
-            offset,
-        )
-
-    def io_fsync(mut self, fd: Int32, full_sync: Bool) raises IoError:
-        self._ops[].fsync_fn(self._io_ptr, fd, full_sync)
-
-    def io_close(mut self, fd: Int32) raises IoError:
-        self._ops[].close_fn(self._io_ptr, fd)
-
-    def io_statx(
-        mut self, path: String, follow_symlinks: Bool = True
-    ) raises IoError -> ProactorFileStat:
-        return self._ops[].statx_fn(self._io_ptr, path, follow_symlinks)
-
-    def io_read_dir(mut self, path: String) raises IoError -> List[String]:
-        return self._ops[].read_dir_fn(self._io_ptr, path)
-
-    def io_sleep_ns(mut self, delay_ns: UInt64) raises IoError:
-        self._ops[].sleep_ns_fn(self._io_ptr, delay_ns)
-
-
-# ===-----------------------------------------------------------------------===#
-# ShardStreamTracker & WebUpgradePayload (Hooks for M3 SSE, ServeDir, WS)
+# ShardStreamTracker & WebUpgradePayload / WebUpgradeSlot
 # ===-----------------------------------------------------------------------===#
 
 
@@ -1275,7 +174,7 @@ comptime WebUpgradeDropFn = def(
 
 
 struct WebUpgradePayload(Deinitable, Movable, Send):
-    """`Send + Deinitable` upgrade handoff stored in `resp.extensions` for `WebUpgradeHandler`.
+    """`Send + Deinitable` upgrade handoff stored in `req.extensions` for `WebUpgradeHandler`.
     """
 
     var ctx: MutOpaquePointer[MutUntrackedOrigin]
@@ -1317,6 +216,46 @@ struct WebUpgradePayload(Deinitable, Movable, Send):
         f(c, wio, upgraded^, req^, resp^, stop_token)
 
 
+struct _WebUpgradeSlotInner(Defaultable, Deinitable, Movable, Send):
+    var payload: Optional[WebUpgradePayload]
+
+    def __init__(out self):
+        self.payload = None
+
+    def __init__(out self, *, deinit move: Self):
+        self.payload = move.payload^
+
+
+struct WebUpgradeSlot(Copyable, Defaultable, Deinitable, Movable, Send):
+    """Shared `req.extensions` slot populated by `WebSocketUpgrade.on_upgrade(...)`.
+
+    Because `perno-http` preserves `req.headers` and `req.extensions` across
+    HTTP/1.1 `101 Switching Protocols` handoffs, inserting `WebUpgradeSlot` into
+    `parts.extensions` during extraction lets `WebSocketUpgrade.on_upgrade` attach
+    its upgrade callback directly to `req.extensions` with zero `resp.extensions`
+    smuggling and deterministic cleanup if the response is rejected.
+    """
+
+    var _inner: ArcPointer[_WebUpgradeSlotInner]
+
+    def __init__(out self):
+        self._inner = ArcPointer(_WebUpgradeSlotInner())
+
+    @inline(.always)
+    def __init__(out self, *, copy: Self):
+        self._inner = copy._inner
+
+    @inline(.always)
+    def set(self, var payload: WebUpgradePayload):
+        self._inner[].payload = Optional(payload^)
+
+    @inline(.always)
+    def take(self) -> Optional[WebUpgradePayload]:
+        if self._inner[].payload:
+            return self._inner[].payload.unsafe_take()
+        return None
+
+
 # ===-----------------------------------------------------------------------===#
 # PathParams (8 Inline Slots -> Zero Heap Allocs for <= 8 Params)
 # ===-----------------------------------------------------------------------===#
@@ -1326,7 +265,7 @@ struct WebUpgradePayload(Deinitable, Movable, Send):
 struct PathParamSlot(
     Copyable, Defaultable, Movable, Send, TrivialRegisterPassable
 ):
-    """Inline path parameter slice `(name, start, length)` into `req.uri.path()`.
+    """Inline path parameter slice `(name, start, length)` into `req.uri.path_span()`.
     """
 
     var name: StaticString
@@ -1418,6 +357,26 @@ struct PathParams(Copyable, Defaultable, Deinitable, Movable, Send, Sized):
                 )
         return None
 
+    def get_raw_span[
+        mut: Bool, //, origin: Origin[mut=mut]
+    ](self, name: StringSpan, path_sp: Span[UInt8, origin]) -> Optional[
+        Span[UInt8, ImmOrigin(origin)]
+    ]:
+        if case .some(slot) = self.get_slot(name):
+            var s = Int(slot.start)
+            var n = Int(slot.length)
+            if s >= 0 and s + n <= len(path_sp):
+                return Optional(
+                    Span[UInt8, ImmOrigin(origin)](
+                        unsafe_ptr=path_sp.unsafe_ptr()
+                        .unsafe_offset(s)
+                        .unsafe_mut_cast[False]()
+                        .unsafe_origin_cast[ImmOrigin(origin)](),
+                        length=n,
+                    )
+                )
+        return None
+
     def get(self, name: StringSpan, path_bytes: Bytes) -> Optional[Bytes]:
         """Returns the slice for `name` (zero-copy when no `%` encoding is present).
         """
@@ -1435,18 +394,14 @@ struct PathParams(Copyable, Defaultable, Deinitable, Movable, Send, Sized):
             if not has_pct:
                 return Optional(path_bytes.slice(s, s + n))
             var bm = BytesMut(capacity=n)
-            var i = 0
-            while i < n:
-                if sp[i] == UInt8(ord("%")) and i + 2 < n:
-                    var hi = _hex_val(sp[i + 1])
-                    var lo = _hex_val(sp[i + 2])
-                    if hi >= 0 and lo >= 0:
-                        bm.push(UInt8((hi << 4) | lo))
-                        i += 3
-                        continue
-                bm.push(sp[i])
-                i += 1
-            return Optional(bm^.freeze())
+            try:
+                percent_decode_into(sp, bm, plus_as_space=False)
+                return Optional(bm^.freeze())
+            except:
+                # Preserve lenient fallback for callers querying raw path bytes.
+                var raw_bm = BytesMut(capacity=n)
+                raw_bm.extend(sp)
+                return Optional(raw_bm^.freeze())
         return None
 
 
@@ -1743,19 +698,8 @@ trait FromRequestParts(FromRequest):
 
 
 # ===-----------------------------------------------------------------------===#
-# Percent Decoding & Scalar Parsing Helpers (Zero Alloc Fast Paths)
+# Percent Decoding & Scalar Parsing Helpers (Backed by `perno_http.spi`)
 # ===-----------------------------------------------------------------------===#
-
-
-@inline(.always)
-def _hex_val(b: UInt8) -> Int:
-    if b >= UInt8(ord("0")) and b <= UInt8(ord("9")):
-        return Int(b - UInt8(ord("0")))
-    if b >= UInt8(ord("a")) and b <= UInt8(ord("f")):
-        return Int(b - UInt8(ord("a"))) + 10
-    if b >= UInt8(ord("A")) and b <= UInt8(ord("F")):
-        return Int(b - UInt8(ord("A"))) + 10
-    return -1
 
 
 def percent_decode_span(
@@ -1763,7 +707,8 @@ def percent_decode_span(
     plus_as_space: Bool = False,
     err_code: WebErrorCode = WebErrorCode.BAD_REQUEST,
 ) raises Rejection -> String:
-    """Percent-decodes `raw`, validating hex escapes and strict UTF-8."""
+    """Percent-decodes `raw`, validating hex escapes and strict RFC 3629 UTF-8.
+    """
     var n = len(raw)
     if n == 0:
         return String()
@@ -1778,30 +723,15 @@ def percent_decode_span(
             raise Rejection.bad_request("invalid utf-8 in parameter", err_code)
         return String(unsafe_from_utf8=raw)
 
-    var buf = List[UInt8](capacity=n)
-    var i = 0
-    while i < n:
-        var b = raw[i]
-        if plus_as_space and b == UInt8(ord("+")):
-            buf.append(UInt8(ord(" ")))
-            i += 1
-        elif b == UInt8(ord("%")):
-            if i + 2 >= n:
-                raise Rejection.bad_request(
-                    "truncated percent escape", err_code
-                )
-            var hi = _hex_val(raw[i + 1])
-            var lo = _hex_val(raw[i + 2])
-            if hi < 0 or lo < 0:
-                raise Rejection.bad_request("invalid percent escape", err_code)
-            buf.append(UInt8((hi << 4) | lo))
-            i += 3
-        else:
-            buf.append(b)
-            i += 1
-    if not validate_utf8(Span(buf)):
+    var bm = BytesMut(capacity=n)
+    try:
+        percent_decode_into(raw, bm, plus_as_space=plus_as_space)
+    except err:
+        raise Rejection.bad_request(err.message, err_code)
+    var dec_sp = bm.as_span()
+    if not validate_utf8(dec_sp):
         raise Rejection.bad_request("invalid utf-8 in parameter", err_code)
-    return String(unsafe_from_utf8=Span(buf))
+    return String(unsafe_from_utf8=dec_sp)
 
 
 def _parse_i64_span(
@@ -2009,8 +939,7 @@ struct Path[T: Defaultable & Deinitable & Movable](
 
     @staticmethod
     def from_request_parts(mut parts: RequestParts) raises Rejection -> Self:
-        var path_bytes = parts.uri.path()
-        var path_sp = path_bytes.as_span()
+        var path_sp = parts.uri.path_span()
 
         comptime if _is_scalar_field_type[Self.T]():
             if len(parts.path_params) == 0:
@@ -2105,41 +1034,29 @@ struct QueryParams(
 
     def get(self, key: StringSpan) raises Rejection -> Optional[String]:
         var qsp = self.raw_query.as_span()
-        var n = len(qsp)
-        if n == 0:
+        if len(qsp) == 0:
             return None
         var key_b = key.as_bytes()
-        var pos = 0
-        while pos <= n:
-            var amp = pos
-            while amp < n and qsp[amp] != UInt8(ord("&")):
-                amp += 1
-            if amp > pos:
-                var eq = -1
-                for j in range(pos, amp):
-                    if qsp[j] == UInt8(ord("=")):
-                        eq = j
-                        break
-                var k_sp = qsp.unsafe_subspan(
-                    offset=pos, length=eq - pos
-                ) if eq >= 0 else qsp.unsafe_subspan(
-                    offset=pos, length=amp - pos
-                )
-                var v_sp = (
-                    qsp.unsafe_subspan(
-                        offset=eq + 1, length=amp - (eq + 1)
-                    ) if eq
-                    >= 0 else Span[UInt8, origin_of(qsp)]()
-                )
-                if k_sp == key_b:
-                    return Optional(
-                        percent_decode_span(
-                            v_sp,
-                            plus_as_space=True,
-                            err_code=WebErrorCode.INVALID_QUERY,
-                        )
+        var q_imm = Span[UInt8, ImmUntrackedOrigin](
+            unsafe_ptr=qsp.unsafe_ptr()
+            .unsafe_mut_cast[False]()
+            .unsafe_origin_cast[ImmUntrackedOrigin](),
+            length=len(qsp),
+        )
+        var it = QueryPairIter[ImmUntrackedOrigin](q_imm)
+        while True:
+            var pair_opt = it.next()
+            if not pair_opt:
+                break
+            var pair = pair_opt.value()
+            if pair[0] == key_b:
+                return Optional(
+                    percent_decode_span(
+                        pair[1],
+                        plus_as_space=True,
+                        err_code=WebErrorCode.INVALID_QUERY,
                     )
-            pos = amp + 1
+                )
         return None
 
 
@@ -2229,65 +1146,54 @@ struct Query[T: Defaultable & Deinitable & Movable](
         comptime names = reflect[Self.T].field_names()
         var seen = Array[Bool, count](fill=False)
 
-        if case .some(qbytes) = parts.uri.query():
-            var qsp = qbytes.as_span()
-            var n = len(qsp)
-            var pos = 0
-            while pos <= n:
-                var amp = pos
-                while amp < n and qsp[amp] != UInt8(ord("&")):
-                    amp += 1
-                if amp > pos:
-                    var eq = -1
-                    for j in range(pos, amp):
-                        if qsp[j] == UInt8(ord("=")):
-                            eq = j
-                            break
-                    var k_sp = qsp.unsafe_subspan(
-                        offset=pos, length=eq - pos
-                    ) if eq >= 0 else qsp.unsafe_subspan(
-                        offset=pos, length=amp - pos
+        if case .some(qsp) = parts.uri.query_span():
+            var q_imm = Span[UInt8, ImmUntrackedOrigin](
+                unsafe_ptr=qsp.unsafe_ptr()
+                .unsafe_mut_cast[False]()
+                .unsafe_origin_cast[ImmUntrackedOrigin](),
+                length=len(qsp),
+            )
+            var it = QueryPairIter[ImmUntrackedOrigin](q_imm)
+            while True:
+                var pair_opt = it.next()
+                if not pair_opt:
+                    break
+                var pair = pair_opt.value()
+                var k_sp = pair[0]
+                var v_sp = pair[1]
+                # Validate key percent-encoding even if unknown.
+                var k_dec = percent_decode_span(
+                    k_sp,
+                    plus_as_space=True,
+                    err_code=WebErrorCode.INVALID_QUERY,
+                )
+                comptime for idx in range(count):
+                    comptime fname = materialize[names[idx]]()
+                    comptime FT = reflect[Self.T].FieldAt[idx].T
+                    comptime assert (
+                        conforms_to(FT, Defaultable)
+                        and conforms_to(FT, Deinitable)
+                        and conforms_to(FT, Movable)
+                    ), (
+                        "Query[T] fields must be Defaultable & Deinitable &"
+                        " Movable"
                     )
-                    var v_sp = (
-                        qsp.unsafe_subspan(
-                            offset=eq + 1, length=amp - (eq + 1)
-                        ) if eq
-                        >= 0 else Span[UInt8, origin_of(qsp)]()
-                    )
-                    # Validate key percent-encoding even if unknown.
-                    var k_dec = percent_decode_span(
-                        k_sp,
-                        plus_as_space=True,
-                        err_code=WebErrorCode.INVALID_QUERY,
-                    )
-                    comptime for idx in range(count):
-                        comptime fname = materialize[names[idx]]()
-                        comptime FT = reflect[Self.T].FieldAt[idx].T
-                        comptime assert (
-                            conforms_to(FT, Defaultable)
-                            and conforms_to(FT, Deinitable)
-                            and conforms_to(FT, Movable)
-                        ), (
-                            "Query[T] fields must be Defaultable & Deinitable &"
-                            " Movable"
-                        )
-                        if k_dec.as_bytes() == fname.as_bytes():
-                            var dst_ptr = Pointer(
-                                to=reflect[Self.T].field_ref[idx](out)
-                            ).unsafe_bitcast[
-                                downcast[FT, Defaultable & Deinitable & Movable]
-                            ]()
-                            comptime if _is_optional_query_type[FT]():
-                                _ = _try_assign_optional_query(v_sp, dst_ptr[])
-                            else:
-                                _parse_scalar_field(
-                                    v_sp,
-                                    True,
-                                    WebErrorCode.INVALID_QUERY,
-                                    dst_ptr[],
-                                )
-                            seen[idx] = True
-                pos = amp + 1
+                    if k_dec.as_bytes() == fname.as_bytes():
+                        var dst_ptr = Pointer(
+                            to=reflect[Self.T].field_ref[idx](out)
+                        ).unsafe_bitcast[
+                            downcast[FT, Defaultable & Deinitable & Movable]
+                        ]()
+                        comptime if _is_optional_query_type[FT]():
+                            _ = _try_assign_optional_query(v_sp, dst_ptr[])
+                        else:
+                            _parse_scalar_field(
+                                v_sp,
+                                True,
+                                WebErrorCode.INVALID_QUERY,
+                                dst_ptr[],
+                            )
+                        seen[idx] = True
 
         comptime for idx in range(count):
             comptime FT = reflect[Self.T].FieldAt[idx].T
@@ -2301,7 +1207,7 @@ struct Query[T: Defaultable & Deinitable & Movable](
 
 
 # ===-----------------------------------------------------------------------===#
-# Headers, State[S], ShardState[S], Extension[T], ConnInfo
+# Headers, State[S], StateRef[S], ShardState[S], Extension[T], ConnInfo
 # ===-----------------------------------------------------------------------===#
 
 
@@ -2480,7 +1386,7 @@ struct Extension[T: Copyable & Send & Deinitable](
 
 
 struct ConnInfo(Copyable, Deinitable, FromRequestParts, Movable, Send):
-    """Extracts per-connection peer/local address and TLS metadata (`ArcConnectionInfo`).
+    """Extracts per-connection peer/local address and typed TLS/mTLS metadata (`ArcConnectionInfo`).
     """
 
     var info: ArcConnectionInfo
@@ -2494,6 +1400,106 @@ struct ConnInfo(Copyable, Deinitable, FromRequestParts, Movable, Send):
         if case .some(ref ci) = parts.connection_info:
             return Self(ci.copy())
         raise Rejection.internal("missing connection info")
+
+    @inline(.always)
+    def peer_addr(self) -> SockAddr:
+        """Returns the remote peer socket address."""
+        return self.info.peer_addr()
+
+    @inline(.always)
+    def local_addr(self) -> SockAddr:
+        """Returns the local bound socket address."""
+        return self.info.local_addr()
+
+    @inline(.always)
+    def is_tls(self) -> Bool:
+        """Returns `True` when this connection is protected by TLS."""
+        return self.info.is_tls()
+
+    @inline(.always)
+    def alpn(self) -> Optional[String]:
+        """Returns the negotiated ALPN protocol (e.g. `"h2"`, `"http/1.1"`)."""
+        return self.info.alpn()
+
+    @inline(.always)
+    def tls_info(self) -> Optional[TlsConnectionInfo]:
+        """Returns a snapshot of the full post-handshake `TlsConnectionInfo`."""
+        return self.info.tls()
+
+    @inline(.always)
+    def sni(self) -> Optional[String]:
+        """Returns the client SNI hostname if TLS negotiated one."""
+        if case .some(ref t) = self.info.get().tls:
+            return t.sni
+        return None
+
+    @inline(.always)
+    def tls_version(self) -> Optional[TlsVersion]:
+        """Returns the negotiated TLS protocol version (`TLS_1_2` / `TLS_1_3`).
+        """
+        if case .some(ref t) = self.info.get().tls:
+            return Optional(t.version)
+        return None
+
+    @inline(.always)
+    def cipher_name(self) -> Optional[String]:
+        """Returns the negotiated TLS cipher suite name."""
+        if case .some(ref t) = self.info.get().tls:
+            return Optional(t.cipher_name)
+        return None
+
+    @inline(.always)
+    def is_resumed(self) -> Bool:
+        """Returns `True` if this TLS session was resumed via session ticket."""
+        if case .some(ref t) = self.info.get().tls:
+            return t.resumed
+        return False
+
+    @inline(.always)
+    def peer_verified(self) -> Bool:
+        """Returns `True` if an mTLS client certificate was presented and verified.
+        """
+        if case .some(ref t) = self.info.get().tls:
+            return t.peer_verified
+        return False
+
+    @inline(.always)
+    def peer_subject(self) -> Optional[String]:
+        """Returns the peer certificate subject as an unbounded RFC 4514 DN."""
+        if case .some(ref t) = self.info.get().tls:
+            return t.peer_subject
+        return None
+
+    @inline(.always)
+    def peer_issuer(self) -> Optional[String]:
+        """Returns the peer certificate issuer as an unbounded RFC 4514 DN."""
+        if case .some(ref t) = self.info.get().tls:
+            return t.peer_issuer
+        return None
+
+    def peer_cert_der(self) -> Optional[List[UInt8]]:
+        """Returns the peer leaf X.509 certificate in DER encoding, if presented.
+        """
+        if case .some(ref t) = self.info.get().tls:
+            if case .some(ref der) = t.peer_cert_der:
+                var out = List[UInt8](capacity=len(der))
+                for i in range(len(der)):
+                    out.append(der[i])
+                return Optional(out^)
+        return None
+
+    def peer_cert_chain_der(self) -> List[List[UInt8]]:
+        """Returns the full verified peer certificate chain (leaf-first DER)."""
+        var out = List[List[UInt8]]()
+        if case .some(ref t) = self.info.get().tls:
+            out.reserve(len(t.peer_cert_chain_der))
+            for ci in range(len(t.peer_cert_chain_der)):
+                ref cert = t.peer_cert_chain_der[ci]
+                var copy_c = List[UInt8](capacity=len(cert))
+                for bi in range(len(cert)):
+                    copy_c.append(cert[bi])
+                out.append(copy_c^)
+        return out^
 
 
 # ===-----------------------------------------------------------------------===#

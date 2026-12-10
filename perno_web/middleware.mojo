@@ -2,110 +2,32 @@
 
 from std.builtin.rebind import downcast, rebind_var
 from std.collections import List, Span
-from std.memory import MutOpaquePointer, MutPointer, Pointer
-from std.sys import inlined_assembly
+from std.memory import Pointer
 
+from perno import Duration, LocalRc, StopToken, TimeoutStopGuard
 from perno.bytes import Bytes
-from perno.core.duration import Duration
-from perno.core.header import (
-    IntrusiveOpHeader,
-    OpKind,
-    OpStateCode,
-    TimerNode,
-    WorkerHandle,
+from perno.service import (
+    Layer,
+    LayeredMakeService,
+    MakeService,
+    Service,
+    StackLayer,
 )
-from perno.core.stop import StopCallbackNode, StopSource, StopToken
-from perno.core.traits import Send, Sync
-from perno.io.traits import Io
-from perno.service import Layer, Service
-from perno_http.error import HttpError
-from perno_http.headers import HeaderId, HeaderMap, validate_header_value
-from perno_http.method import Method
-from perno_http.request import Request
-from perno_http.response import Response
-from perno_http.service import MakeService
-from perno_http.status import StatusCode
+from perno.spi import Io, Send, Sync
+from perno_http import (
+    HeaderId,
+    HeaderMap,
+    HttpError,
+    Method,
+    Request,
+    Response,
+    StatusCode,
+)
+from perno_http.spi import validate_header_value
 from perno_web.error import Rejection, WebError, WebErrorCode
 from perno_web.extract import parse_decimal_int
 from perno_web.response import BodyLimitAware
-from perno_web.scratch import LocalRc, ResponseScratchPool
-
-
-# ===-----------------------------------------------------------------------===#
-# LayeredMakeService (Applies a Send+Copyable Layer Per-Shard)
-# ===-----------------------------------------------------------------------===#
-
-
-struct LayeredMakeService[
-    M: MakeService & Copyable & Deinitable & Sync,
-    L: Layer & Copyable & Deinitable,
-](Copyable, Deinitable, MakeService, Movable, Send, Sync):
-    """Wraps a `MakeService` with a `Layer`, instantiating the layer stack per shard.
-    """
-
-    comptime Svc = downcast[
-        Self.L.Wrapped[Self.M.Svc], Service & Copyable & Deinitable
-    ]
-
-    var _inner: Self.M
-    var _layer: Self.L
-
-    def __init__(out self, var inner: Self.M, var layer: Self.L):
-        comptime assert conforms_to(
-            Self.L.Wrapped[Self.M.Svc], Copyable & Deinitable
-        ), (
-            "LayeredMakeService requires Layer.Wrapped[M.Svc] to be Copyable &"
-            " Deinitable"
-        )
-        self._inner = inner^
-        self._layer = layer^
-
-    def __init__(out self, *, copy: Self):
-        self._inner = copy._inner.copy()
-        self._layer = copy._layer.copy()
-
-    def make_service(mut self, shard_idx: Int) raises -> Self.Svc:
-        var svc = self._inner.make_service(shard_idx)
-        return rebind_var[Self.Svc](self._layer.copy().layer(svc^))
-
-    @inline(.always)
-    def with_layer[
-        Next: Layer & Copyable & Deinitable
-    ](deinit self, var next: Next) -> LayeredMakeService[Self, Next]:
-        return LayeredMakeService[Self, Next](self^, next^)
-
-
-struct WebStackLayer[
-    Inner: Layer & Copyable & Deinitable,
-    Outer: Layer & Copyable & Deinitable,
-](
-    Copyable,
-    Deinitable,
-    Layer,
-    Movable,
-    Send where conforms_to(Inner, Send) and conforms_to(Outer, Send),
-):
-    """`Copyable` static composition of two `Copyable` `Layer`s for `LayeredMakeService`.
-    """
-
-    comptime Wrapped[S: Service] = Self.Outer.Wrapped[Self.Inner.Wrapped[S]]
-
-    var _inner: Self.Inner
-    var _outer: Self.Outer
-
-    @inline(.always)
-    def __init__(out self, var inner: Self.Inner, var outer: Self.Outer):
-        self._inner = inner^
-        self._outer = outer^
-
-    @inline(.always)
-    def __init__(out self, *, copy: Self):
-        self._inner = copy._inner.copy()
-        self._outer = copy._outer.copy()
-
-    @inline(.always)
-    def layer[S: Service](deinit self, var inner: S) -> Self.Wrapped[S]:
-        return self._outer^.layer(self._inner^.layer(inner^))
+from perno_web.scratch import ResponseScratchPool
 
 
 # ===-----------------------------------------------------------------------===#
@@ -193,6 +115,7 @@ struct RequestIdService[S: Service](
         insert_extension: Bool,
         trust_incoming: Bool,
         shard_id: Int,
+        epoch_salt: Optional[UInt64] = None,
     ):
         self._inner = inner^
         self._insert_extension = insert_extension
@@ -202,6 +125,8 @@ struct RequestIdService[S: Service](
                 slab_size=4096,
                 ring_size=ResponseScratchPool.DEFAULT_RING_SIZE,
                 shard_id=shard_id,
+                epoch_salt=epoch_salt,
+                defer_io_salt_seed=not Bool(epoch_salt),
             )
         )
 
@@ -216,7 +141,11 @@ struct RequestIdService[S: Service](
         self._pool = copy._pool.copy()
 
     @inline(.always)
-    def _prepare_id(mut self, mut req: Request) -> Bytes:
+    def on_shard_shutdown[I: Io](mut self, mut io: I):
+        self._inner.on_shard_shutdown(io)
+
+    @inline(.always)
+    def _prepare_id[I: Io](mut self, mut io: I, mut req: Request) -> Bytes:
         var id_bytes = Bytes()
         if self._trust_incoming:
             if case .some(ref existing) = req.headers.get(
@@ -225,7 +154,9 @@ struct RequestIdService[S: Service](
                 if _is_valid_request_id(existing.as_span()):
                     id_bytes = existing.copy()
         if len(id_bytes) == 0:
-            id_bytes = self._pool.as_mut_ptr()[].next_request_id_bytes()
+            var pool_ptr = self._pool.as_mut_ptr()
+            pool_ptr[].ensure_salt_seeded(io)
+            id_bytes = pool_ptr[].next_request_id_bytes()
         if self._insert_extension:
             _ = req.extensions.insert(RequestId(id_bytes.copy()))
         return id_bytes^
@@ -236,7 +167,7 @@ struct RequestIdService[S: Service](
     ](
         mut self, mut io: I, var req: Request, tok: StopToken
     ) raises HttpError -> Response:
-        var id_bytes = self._prepare_id(req)
+        var id_bytes = self._prepare_id(io, req)
         var r = _call_inner_http(self._inner, io, req^, tok)
         if not r.headers.contains(HeaderId.X_REQUEST_ID):
             r.headers.append_validated(
@@ -253,7 +184,7 @@ struct RequestIdService[S: Service](
         tok: StopToken,
         body_limit: Int,
     ) raises HttpError -> Response:
-        var id_bytes = self._prepare_id(req)
+        var id_bytes = self._prepare_id(io, req)
         var r: Response
         comptime if conforms_to(Self.S, BodyLimitAware):
             r = (
@@ -270,8 +201,8 @@ struct RequestIdService[S: Service](
         return r^
 
 
-struct RequestIdLayer(Copyable, Deinitable, Layer, Movable, Send):
-    """Zero-alloc `x-request-id` layer (`insert_extension=False` by default for `alloc_spy == 0`).
+struct RequestIdLayer(Copyable, Deinitable, Layer, Movable, Send, Sync):
+    """Shard-aware zero-alloc `x-request-id` layer (`insert_extension=False` by default for `alloc_spy == 0`).
     """
 
     comptime Wrapped[S: Service] = RequestIdService[S]
@@ -279,6 +210,8 @@ struct RequestIdLayer(Copyable, Deinitable, Layer, Movable, Send):
     var insert_extension: Bool
     var trust_incoming: Bool
     var shard_id: Int
+    var _shard_id_explicit: Bool
+    var epoch_salt: Optional[UInt64]
 
     @inline(.always)
     def __init__(
@@ -286,16 +219,40 @@ struct RequestIdLayer(Copyable, Deinitable, Layer, Movable, Send):
         *,
         insert_extension: Bool = False,
         trust_incoming: Bool = True,
-        shard_id: Int = 0,
+        shard_id: Optional[Int] = None,
+        epoch_salt: Optional[UInt64] = None,
     ):
         self.insert_extension = insert_extension
         self.trust_incoming = trust_incoming
-        self.shard_id = shard_id
+        if case .some(sid) = shard_id:
+            self.shard_id = sid
+            self._shard_id_explicit = True
+        else:
+            self.shard_id = 0
+            self._shard_id_explicit = False
+        self.epoch_salt = epoch_salt
 
     @inline(.always)
     def layer[S: Service](deinit self, var inner: S) -> RequestIdService[S]:
         return RequestIdService[S](
-            inner^, self.insert_extension, self.trust_incoming, self.shard_id
+            inner^,
+            self.insert_extension,
+            self.trust_incoming,
+            self.shard_id,
+            self.epoch_salt,
+        )
+
+    @inline(.always)
+    def layer_for_shard[
+        S: Service
+    ](deinit self, var inner: S, shard_idx: Int) -> RequestIdService[S]:
+        var sid = self.shard_id if self._shard_id_explicit else shard_idx
+        return RequestIdService[S](
+            inner^,
+            self.insert_extension,
+            self.trust_incoming,
+            sid,
+            self.epoch_salt,
         )
 
 
@@ -333,6 +290,10 @@ struct BodyLimitService[S: Service](
             .copy()
         )
         self._max_bytes = copy._max_bytes
+
+    @inline(.always)
+    def on_shard_shutdown[I: Io](mut self, mut io: I):
+        self._inner.on_shard_shutdown(io)
 
     @inline(.always)
     def _precheck_limit(self, mut req: Request, eff_limit: Int) -> Bool:
@@ -382,7 +343,9 @@ struct BodyLimitService[S: Service](
             return _call_inner_http(self._inner, io, req^, tok)
 
 
-struct BodyLimitLayer(Copyable, Defaultable, Deinitable, Layer, Movable, Send):
+struct BodyLimitLayer(
+    Copyable, Defaultable, Deinitable, Layer, Movable, Send, Sync
+):
     """Enforces maximum request body size (`413 Payload Too Large`) with zero steady-state allocations.
     """
 
@@ -404,7 +367,7 @@ struct BodyLimitLayer(Copyable, Defaultable, Deinitable, Layer, Movable, Send):
 
 
 # ===-----------------------------------------------------------------------===#
-# SecurityHeadersLayer (`alloc_spy == 0` Static Headers)
+# SecurityHeadersLayer (`alloc_spy == 0` Interned HeaderId Tags)
 # ===-----------------------------------------------------------------------===#
 
 
@@ -454,28 +417,32 @@ struct SecurityHeadersService[S: Service](
         self._hsts_tls_only = copy._hsts_tls_only
 
     @inline(.always)
+    def on_shard_shutdown[I: Io](mut self, mut io: I):
+        self._inner.on_shard_shutdown(io)
+
+    @inline(.always)
     def _apply_headers(self, mut resp: Response, is_tls: Bool):
         resp.headers.append_validated(
-            HeaderId.CUSTOM,
-            Bytes.from_static("x-content-type-options"),
+            HeaderId.X_CONTENT_TYPE_OPTIONS,
+            Bytes(),
             Bytes.from_static("nosniff"),
         )
         if len(self._frame_options) > 0:
             resp.headers.append_validated(
-                HeaderId.CUSTOM,
-                Bytes.from_static("x-frame-options"),
+                HeaderId.X_FRAME_OPTIONS,
+                Bytes(),
                 self._frame_options.copy(),
             )
         if len(self._referrer_policy) > 0:
             resp.headers.append_validated(
-                HeaderId.CUSTOM,
-                Bytes.from_static("referrer-policy"),
+                HeaderId.REFERRER_POLICY,
+                Bytes(),
                 self._referrer_policy.copy(),
             )
         if len(self._hsts_value) > 0 and (is_tls or not self._hsts_tls_only):
             resp.headers.append_validated(
-                HeaderId.CUSTOM,
-                Bytes.from_static("strict-transport-security"),
+                HeaderId.STRICT_TRANSPORT_SECURITY,
+                Bytes(),
                 self._hsts_value.copy(),
             )
 
@@ -517,7 +484,7 @@ struct SecurityHeadersService[S: Service](
         return r^
 
 
-struct SecurityHeadersLayer(Copyable, Deinitable, Layer, Movable, Send):
+struct SecurityHeadersLayer(Copyable, Deinitable, Layer, Movable, Send, Sync):
     """Adds `X-Content-Type-Options: nosniff`, `X-Frame-Options`, `Referrer-Policy`, and optional HSTS.
     """
 
@@ -616,6 +583,10 @@ struct CorsService[S: Service](
         self._allow_credentials = copy._allow_credentials
         self._max_age_bytes = copy._max_age_bytes.copy()
 
+    @inline(.always)
+    def on_shard_shutdown[I: Io](mut self, mut io: I):
+        self._inner.on_shard_shutdown(io)
+
     def _match_origin(self, origin: Span[UInt8, _]) -> Optional[Bytes]:
         if self._allow_any_origin and not self._allow_credentials:
             return Optional(Bytes.from_static("*"))
@@ -694,7 +665,7 @@ struct CorsService[S: Service](
             matched = Optional(Bytes.from_static("*"))
 
         if req.method == Method.OPTIONS and (
-            req.headers.contains("access-control-request-method")
+            req.headers.contains(HeaderId.ACCESS_CONTROL_REQUEST_METHOD)
         ):
             req.take_body().abort()
             var pf = Response(status=StatusCode.NO_CONTENT)
@@ -717,7 +688,7 @@ struct CorsService[S: Service](
         return r^
 
 
-struct CorsLayer(Copyable, Defaultable, Deinitable, Layer, Movable, Send):
+struct CorsLayer(Copyable, Defaultable, Deinitable, Layer, Movable, Send, Sync):
     """Configurable CORS `Layer` rejecting unsafe `allow_origins='*'` + `allow_credentials=True`.
     """
 
@@ -820,85 +791,8 @@ struct CorsLayer(Copyable, Defaultable, Deinitable, Layer, Movable, Send):
 
 
 # ===-----------------------------------------------------------------------===#
-# TimeoutLayer (Zero-Alloc Stack-Pinned TimingWheel + Child StopToken)
+# TimeoutLayer (Zero-Alloc Stack-Pinned `perno.TimeoutStopGuard`)
 # ===-----------------------------------------------------------------------===#
-
-
-struct _WebTimeoutGuard(Defaultable, not Movable):
-    var timer_hdr: IntrusiveOpHeader  # Offset 0 ABI overlay!
-    var timer_node: TimerNode
-    var child_stop: StopSource
-    var outer_stop_node: StopCallbackNode
-    var timed_out: Bool
-    var outer_stopped: Bool
-    var done: Bool
-    var timer_scheduled: Bool
-
-    def __init__(out self):
-        self.timer_hdr = IntrusiveOpHeader(OpKind.TIMEOUT, Self._on_timer)
-        self.timer_node = TimerNode()
-        self.child_stop = StopSource()
-        self.outer_stop_node = StopCallbackNode()
-        self.timed_out = False
-        self.outer_stopped = False
-        self.done = False
-        self.timer_scheduled = False
-
-    @staticmethod
-    def _on_timer(
-        hdr_ptr: MutPointer[IntrusiveOpHeader, MutUntrackedOrigin],
-        mut worker: WorkerHandle,
-        res: Int32,
-        flags: UInt32,
-    ):
-        _ = res
-        _ = flags
-        var gp = hdr_ptr.unsafe_bitcast[Self]()
-        gp[].timer_hdr.state = OpStateCode.DONE
-        gp[].timer_scheduled = False
-        if gp[].done or gp[].outer_stopped:
-            return
-        gp[].timed_out = True
-        _ = gp[].child_stop.request_stop(worker)
-
-    @staticmethod
-    def _on_outer_stop(
-        ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
-    ):
-        var gp = ctx.unsafe_bitcast[Self]()
-        if gp[].done:
-            return
-        gp[].outer_stopped = True
-        if gp[].timer_scheduled:
-            gp[].timer_scheduled = False
-            worker.cancel_timer(
-                Pointer(to=gp[].timer_node).unsafe_origin_cast[
-                    MutUntrackedOrigin
-                ]()
-            )
-        _ = gp[].child_stop.request_stop(worker)
-
-
-@inline(.always)
-def _disarm_web_timeout[
-    I: Io
-](
-    gp: MutPointer[_WebTimeoutGuard, MutUntrackedOrigin],
-    mut io: I,
-    stop_token: StopToken,
-):
-    gp[].done = True
-    if gp[].timer_scheduled:
-        gp[].timer_scheduled = False
-        io.worker().cancel_timer(
-            Pointer(to=gp[].timer_node).unsafe_origin_cast[MutUntrackedOrigin]()
-        )
-    if stop_token.stop_possible():
-        stop_token.unregister_callback(
-            Pointer(to=gp[].outer_stop_node).unsafe_origin_cast[
-                MutUntrackedOrigin
-            ]()
-        )
 
 
 struct TimeoutService[S: Service](
@@ -908,7 +802,7 @@ struct TimeoutService[S: Service](
     Movable,
     Service,
 ):
-    """Middleware `Service` enforcing per-request `Duration` deadlines via `TimingWheel`.
+    """Middleware `Service` enforcing per-request `Duration` deadlines via `perno.TimeoutStopGuard`.
     """
 
     comptime Request = Request
@@ -939,6 +833,10 @@ struct TimeoutService[S: Service](
         self._duration = copy._duration
         self._timeout_status = copy._timeout_status
 
+    @inline(.always)
+    def on_shard_shutdown[I: Io](mut self, mut io: I):
+        self._inner.on_shard_shutdown(io)
+
     def _run_with_timeout[
         I: Io
     ](
@@ -948,7 +846,8 @@ struct TimeoutService[S: Service](
         tok: StopToken,
         body_limit: Int,
     ) raises HttpError -> Response:
-        if tok.stop_requested():
+        var tmo_guard = TimeoutStopGuard()
+        if not tmo_guard.arm(io.worker(), self._duration, tok):
             req.take_body().abort()
             return Rejection(
                 status=self._timeout_status,
@@ -956,48 +855,7 @@ struct TimeoutService[S: Service](
                 message="request cancelled",
             ).into_response()
 
-        var guard_state = _WebTimeoutGuard()
-        var gp = Pointer(to=guard_state).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
-        inlined_assembly[
-            "", NoneType, constraints="r,~{memory}", has_side_effect=True
-        ](gp)
-
-        if tok.stop_possible():
-            var node_ptr = Pointer(to=gp[].outer_stop_node).unsafe_origin_cast[
-                MutUntrackedOrigin
-            ]()
-            node_ptr[].reset(
-                _WebTimeoutGuard._on_outer_stop,
-                gp.unsafe_bitcast[NoneType](),
-            )
-            if not tok.register_callback(node_ptr, io.worker()):
-                inlined_assembly[
-                    "",
-                    NoneType,
-                    constraints="r,~{memory}",
-                    has_side_effect=True,
-                ](gp)
-                _ = guard_state
-                req.take_body().abort()
-                return Rejection(
-                    status=self._timeout_status,
-                    code=WebErrorCode.TIMEOUT,
-                    message="request cancelled",
-                ).into_response()
-
-        if not io.worker().is_standalone():
-            gp[].timer_hdr.reset(OpKind.TIMEOUT, _WebTimeoutGuard._on_timer)
-            gp[].timer_hdr.state = OpStateCode.SUBMITTED
-            var tn_ptr = Pointer(to=gp[].timer_node).unsafe_origin_cast[
-                MutUntrackedOrigin
-            ]()
-            tn_ptr[].header = Optional(gp.unsafe_bitcast[IntrusiveOpHeader]())
-            gp[].timer_scheduled = True
-            io.worker().schedule_timer(tn_ptr, self._duration.as_ns())
-
-        var child_tok = gp[].child_stop.token()
+        var child_tok = tmo_guard.token()
         try:
             var resp: Response
             comptime if conforms_to(Self.S, BodyLimitAware):
@@ -1011,13 +869,8 @@ struct TimeoutService[S: Service](
                     resp = _call_inner_http(self._inner, io, req^, child_tok)
             else:
                 resp = _call_inner_http(self._inner, io, req^, child_tok)
-            _disarm_web_timeout(gp, io, tok)
-            inlined_assembly[
-                "", NoneType, constraints="r,~{memory}", has_side_effect=True
-            ](gp)
-            var was_tmo = gp[].timed_out
-            _ = guard_state
-            if was_tmo:
+            tmo_guard.disarm(io.worker())
+            if tmo_guard.was_timed_out():
                 _ = resp^
                 return Rejection(
                     status=self._timeout_status,
@@ -1026,13 +879,8 @@ struct TimeoutService[S: Service](
                 ).into_response()
             return resp^
         except err:
-            _disarm_web_timeout(gp, io, tok)
-            inlined_assembly[
-                "", NoneType, constraints="r,~{memory}", has_side_effect=True
-            ](gp)
-            var was_tmo = gp[].timed_out
-            _ = guard_state
-            if was_tmo:
+            tmo_guard.disarm(io.worker())
+            if tmo_guard.was_timed_out():
                 return Rejection(
                     status=self._timeout_status,
                     code=WebErrorCode.TIMEOUT,
@@ -1060,7 +908,9 @@ struct TimeoutService[S: Service](
         return self._run_with_timeout(io, req^, tok, body_limit)
 
 
-struct TimeoutLayer(Copyable, Defaultable, Deinitable, Layer, Movable, Send):
+struct TimeoutLayer(
+    Copyable, Defaultable, Deinitable, Layer, Movable, Send, Sync
+):
     """Per-request deadline `Layer` (`408 Request Timeout` / `504 Gateway Timeout`).
     """
 
@@ -1144,6 +994,10 @@ struct TraceService[S: Service](
         self._on_response = copy._on_response
 
     @inline(.always)
+    def on_shard_shutdown[I: Io](mut self, mut io: I):
+        self._inner.on_shard_shutdown(io)
+
+    @inline(.always)
     def call[
         I: Io
     ](
@@ -1181,7 +1035,7 @@ struct TraceService[S: Service](
         return r^
 
 
-struct TraceLayer(Copyable, Deinitable, Layer, Movable, Send):
+struct TraceLayer(Copyable, Deinitable, Layer, Movable, Send, Sync):
     """Zero-alloc structured tracing/timing `Layer`."""
 
     comptime Wrapped[S: Service] = TraceService[S]

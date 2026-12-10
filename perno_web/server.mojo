@@ -1,40 +1,97 @@
-"""`perno_web` server facades: `WebUpgradeHandler`, `serve`, `serve_tls`, and `serve_on_runtime`."""
+"""`perno_web` server facades: `WebUpgradeHandler`, `TlsReloadHandle`, `serve`, `serve_tls`, and `serve_on_runtime`."""
 
 from std.atomic import Atomic
 from std.memory import MutPointer
 from std.sys import size_of
 
-from perno.core.stop import StopToken
-from perno.core.traits import Send, Sync
-from perno.io.tcp import SockAddr, TcpListener
-from perno.io.traits import Io
-from perno.proactor import DefaultProactor
-from perno.proactor.traits import Proactor
-from perno.sched.runtime import Runtime, RuntimeConfig
-from perno.service import Layer, Service
-from perno_tls.acceptor import TlsAcceptor
-from perno_tls.listener import TlsListener
-from perno_http.date_cache import DateCache
-from perno_http.request import Request
-from perno_http.response import Response
-from perno_http.server import HTTP_DEFAULT_FIBER_STACK_BYTES, HttpServer
-from perno_http.server_config import ServerConfig, UpgradeHandler
-from perno_http.service import MakeService
-from perno_http.upgrade import UpgradedIo
-from perno_web.extract import WebUpgradePayload
-from perno_web.middleware import LayeredMakeService
+from perno import Runtime, RuntimeConfig, SockAddr, StopToken, TcpListener
+from perno.service import Layer, LayeredMakeService, MakeService, Service
+from perno.spi import DefaultProactor, Io, Proactor, Send, Sync
+from perno_tls import (
+    TicketKey,
+    TlsAcceptor,
+    TlsError,
+    TlsListener,
+    TlsServerConfig,
+)
+from perno_http import (
+    DateCache,
+    HttpServer,
+    Request,
+    Response,
+    ServerConfig,
+    UpgradeHandler,
+    UpgradedIo,
+)
+from perno_http.spi import HTTP_DEFAULT_FIBER_STACK_BYTES
+from perno_web.extract import WebUpgradePayload, WebUpgradeSlot
 from perno_web.router import App, AppMakeService, RouterService
 
 
 # ===-----------------------------------------------------------------------===#
-# WebUpgradeHandler (Dispatches WebUpgradePayload From resp.extensions)
+# TlsReloadHandle (Atomic Live Cert / SNI / ALPN / OCSP Reload & Ticket Rotation)
+# ===-----------------------------------------------------------------------===#
+
+
+struct TlsReloadHandle(Copyable, Deinitable, Movable, Send, Sync):
+    """Thread-safe (`Send + Sync + Copyable`) handle for live TLS hot-reload across running shards.
+
+    Shares the exact same wait-free atomic snapshot controller as the
+    `TlsAcceptor` passed to `serve_tls` / `serve_tls_on_runtime`, allowing
+    background tasks or admin handlers to swap certificates, SNI tables, ALPN,
+    mTLS roots, OCSP staples, or session ticket keys without dropping active
+    connections.
+    """
+
+    var _acceptor: TlsAcceptor
+
+    @inline(.always)
+    def __init__(out self, acceptor: TlsAcceptor):
+        self._acceptor = acceptor.copy()
+
+    @inline(.always)
+    def __init__(out self, *, copy: Self):
+        self._acceptor = copy._acceptor.copy()
+
+    @staticmethod
+    @inline(.always)
+    def from_acceptor(acceptor: TlsAcceptor) -> Self:
+        return Self(acceptor)
+
+    @inline(.always)
+    def acceptor(self) -> TlsAcceptor:
+        """Returns a shared handle to the underlying `TlsAcceptor`."""
+        return self._acceptor.copy()
+
+    def reload(self, var config: TlsServerConfig) raises TlsError:
+        """Atomically swaps active certs/SNI/ALPN/OCSP while preserving `TicketKeyRing`.
+        """
+        self._acceptor.reload(config^)
+
+    def rotate_ticket_keys(self, var new_primary: TicketKey) raises TlsError:
+        """Rotates session ticket keys while preserving active certs, SNI, ALPN, mTLS, and OCSP.
+        """
+        self._acceptor.rotate_ticket_keys(new_primary^)
+
+    def rotate_ticket_keys_random(self) raises TlsError:
+        """Generates a fresh cryptographic `TicketKey` and rotates it as primary.
+        """
+        self._acceptor.rotate_ticket_keys_random()
+
+    @inline(.always)
+    def ticket_ring_total_keys(self) -> Int:
+        return self._acceptor.ticket_ring_total_keys()
+
+
+# ===-----------------------------------------------------------------------===#
+# WebUpgradeHandler (Dispatches WebUpgradePayload From Preserved req.extensions)
 # ===-----------------------------------------------------------------------===#
 
 
 struct WebUpgradeHandler(
     Copyable, Defaultable, Deinitable, Movable, Send, UpgradeHandler
 ):
-    """`UpgradeHandler` extracting `WebUpgradePayload` from `resp.extensions` (M3 WS hook).
+    """`UpgradeHandler` extracting `WebUpgradePayload` from preserved `req.extensions`.
     """
 
     @inline(.always)
@@ -51,11 +108,21 @@ struct WebUpgradeHandler(
         var resp: Response,
         stop_token: StopToken,
     ) raises:
-        var opt = resp.extensions.remove[WebUpgradePayload]()
-        if opt:
-            var payload = opt.unsafe_take()
-            payload^.invoke(io, upgraded^, req^, resp^, stop_token)
+        var payload_opt = req.extensions.remove[WebUpgradePayload]()
+        if payload_opt:
+            payload_opt.unsafe_take().invoke(
+                io, upgraded^, req^, resp^, stop_token
+            )
             return
+        var slot_opt = req.extensions.remove[WebUpgradeSlot]()
+        if slot_opt:
+            var slot = slot_opt.unsafe_take()
+            var p_opt = slot.take()
+            if p_opt:
+                p_opt.unsafe_take().invoke(
+                    io, upgraded^, req^, resp^, stop_token
+                )
+                return
         _ = req^
         _ = resp^
         _ = stop_token
@@ -122,7 +189,7 @@ def serve_on_runtime[
 
 def serve_on_runtime[
     P: Proactor,
-    L: Layer & Copyable & Deinitable & Send,
+    L: Layer & Copyable & Deinitable & Send & Sync,
 ](
     mut rt: Runtime[P],
     var app: App,
@@ -133,7 +200,7 @@ def serve_on_runtime[
     ready_flag: Optional[MutPointer[Atomic[UInt8], MutUntrackedOrigin]] = None,
     usable_stack_bytes: Int = HTTP_DEFAULT_FIBER_STACK_BYTES,
 ) raises:
-    """Runs `App` wrapped with a zero-vtable `Layer` stack across all P-core shards of `rt`.
+    """Runs `App` wrapped with a zero-vtable `Layer` stack (`layer_a | layer_b`) across all P-core shards of `rt`.
     """
     var make_svc = LayeredMakeService[AppMakeService, L](
         app^.into_make_service(), layer^
@@ -143,6 +210,63 @@ def serve_on_runtime[
         make_svc,
         addr,
         config,
+        on_bound,
+        ready_flag,
+        usable_stack_bytes,
+    )
+
+
+def serve_tls_on_runtime[
+    P: Proactor,
+](
+    mut rt: Runtime[P],
+    var app: App,
+    addr: SockAddr,
+    tls_acceptor: TlsAcceptor,
+    var config: ServerConfig = ServerConfig(),
+    on_bound: Optional[MutPointer[SockAddr, MutUntrackedOrigin]] = None,
+    ready_flag: Optional[MutPointer[Atomic[UInt8], MutUntrackedOrigin]] = None,
+    usable_stack_bytes: Int = HTTP_DEFAULT_FIBER_STACK_BYTES,
+) raises:
+    """Runs HTTPS `App` across all P-core shards of `rt` while keeping `tls_acceptor` live-reloadable.
+    """
+    var cfg = config^
+    cfg.tls_acceptor = Optional(tls_acceptor.copy())
+    serve_on_runtime(
+        rt,
+        app^,
+        addr,
+        cfg,
+        on_bound,
+        ready_flag,
+        usable_stack_bytes,
+    )
+
+
+def serve_tls_on_runtime[
+    P: Proactor,
+    L: Layer & Copyable & Deinitable & Send & Sync,
+](
+    mut rt: Runtime[P],
+    var app: App,
+    var layer: L,
+    addr: SockAddr,
+    tls_acceptor: TlsAcceptor,
+    var config: ServerConfig = ServerConfig(),
+    on_bound: Optional[MutPointer[SockAddr, MutUntrackedOrigin]] = None,
+    ready_flag: Optional[MutPointer[Atomic[UInt8], MutUntrackedOrigin]] = None,
+    usable_stack_bytes: Int = HTTP_DEFAULT_FIBER_STACK_BYTES,
+) raises:
+    """Runs HTTPS `App` + `Layer` stack across all P-core shards of `rt` while keeping `tls_acceptor` live-reloadable.
+    """
+    var cfg = config^
+    cfg.tls_acceptor = Optional(tls_acceptor.copy())
+    serve_on_runtime(
+        rt,
+        app^,
+        layer^,
+        addr,
+        cfg,
         on_bound,
         ready_flag,
         usable_stack_bytes,
@@ -169,7 +293,7 @@ def serve(
 
 
 def serve[
-    L: Layer & Copyable & Deinitable & Send,
+    L: Layer & Copyable & Deinitable & Send & Sync,
 ](
     var app: App,
     var layer: L,
@@ -194,15 +318,19 @@ def serve[
 def serve_tls(
     var app: App,
     addr: SockAddr,
-    var tls_acceptor: TlsAcceptor,
+    tls_acceptor: TlsAcceptor,
     var config: ServerConfig = ServerConfig(),
     runtime_config: RuntimeConfig = RuntimeConfig(),
     usable_stack_bytes: Int = HTTP_DEFAULT_FIBER_STACK_BYTES,
 ) raises:
     """Starts a shared-nothing multi-shard HTTPS (HTTP/1.1 + HTTP/2 ALPN) server.
+
+    Borrows `tls_acceptor` (sharing its atomic snapshot box) so callers can hold
+    a `TlsReloadHandle` / `TlsAcceptor` to call `.reload(...)` or
+    `.rotate_ticket_keys_random()` live while serving.
     """
     var cfg = config^
-    cfg.tls_acceptor = Optional(tls_acceptor^)
+    cfg.tls_acceptor = Optional(tls_acceptor.copy())
     serve(
         app^,
         addr,
@@ -213,12 +341,12 @@ def serve_tls(
 
 
 def serve_tls[
-    L: Layer & Copyable & Deinitable & Send,
+    L: Layer & Copyable & Deinitable & Send & Sync,
 ](
     var app: App,
     var layer: L,
     addr: SockAddr,
-    var tls_acceptor: TlsAcceptor,
+    tls_acceptor: TlsAcceptor,
     var config: ServerConfig = ServerConfig(),
     runtime_config: RuntimeConfig = RuntimeConfig(),
     usable_stack_bytes: Int = HTTP_DEFAULT_FIBER_STACK_BYTES,
@@ -226,7 +354,7 @@ def serve_tls[
     """Starts a shared-nothing multi-shard HTTPS server for `app` wrapped with `layer`.
     """
     var cfg = config^
-    cfg.tls_acceptor = Optional(tls_acceptor^)
+    cfg.tls_acceptor = Optional(tls_acceptor.copy())
     serve(
         app^,
         layer^,

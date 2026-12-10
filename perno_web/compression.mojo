@@ -8,25 +8,41 @@ from std.memory import (
     Allocation,
     ArcPointer,
     Layout,
+    MaybeUninit,
+    MutOpaquePointer,
     MutPointer,
     Pointer,
     alloc,
     dealloc,
+    forget_deinit,
 )
 
+from perno import StopSource, StopToken
 from perno.bytes import Bytes, BytesMut
-from perno.core.stop import StopToken
-from perno.core.traits import Send
-from perno.io.traits import Io
 from perno.service import Layer, Service
-from perno_http.body import Body
-from perno_http.error import HttpError
-from perno_http.headers import HeaderId, HeaderMap
-from perno_http.request import Request
-from perno_http.response import Response
-from perno_http.status import StatusCode
+from perno.spi import Io, LocalNotify, Send, Sync, WaitNode, WorkerHandle
+from perno_http import (
+    Body,
+    BodyChannel,
+    BodyStream,
+    HeaderId,
+    HeaderMap,
+    HttpError,
+    Request,
+    Response,
+    StatusCode,
+)
+from perno_http.spi import (
+    BodySender,
+    ascii_eq_ignore_case,
+    ascii_starts_with_ignore_case,
+    parse_accept_encoding,
+    parse_content_encoding_tokens,
+    trim_ows,
+    weaken_etag,
+)
 from perno_web.error import Rejection, WebErrorCode
-from perno_web.extract import parse_decimal_int
+from perno_web.extract import WebIo, parse_decimal_int
 from perno_web.response import BodyLimitAware
 
 
@@ -533,6 +549,16 @@ struct _BitWriter:
         self.out.push(UInt8((v >> UInt32(16)) & UInt32(0xFF)))
         self.out.push(UInt8((v >> UInt32(8)) & UInt32(0xFF)))
         self.out.push(UInt8(v & UInt32(0xFF)))
+
+    @inline(.always)
+    def take_complete_bytes(mut self) -> Bytes:
+        """Flushes all complete bytes written so far while preserving partial bits (`0..7`).
+        """
+        if len(self.out) == 0:
+            return Bytes()
+        var chunk = self.out.split().freeze()
+        _ = self.out.reclaim_if_unique()
+        return chunk^
 
     @inline(.always)
     def finish(deinit self) -> Bytes:
@@ -1446,17 +1472,34 @@ def _emit_block(
         bw.write_bits(fix_codes[256], Int(fix_lens[256]))
 
 
+def _emit_final_empty_block(mut bw: _BitWriter):
+    """Emits a final empty stored DEFLATE block (`BFINAL=1, BTYPE=00, LEN=0`) and aligns to byte boundary.
+    """
+    bw.write_bits(UInt32(1), 1)
+    bw.write_bits(UInt32(0), 2)
+    bw.align_byte()
+    bw.write_u16_le(UInt16(0))
+    bw.write_u16_le(UInt16(0xFFFF))
+
+
 struct DeflateEncoder:
     """Pure-Mojo RFC 1951 DEFLATE encoder (LZ77 hash chains + Stored/Fixed/Dynamic blocks).
     """
 
     @staticmethod
-    def encode_into_with_state(
-        src: Span[UInt8, _], mut bw: _BitWriter, mut st: _DeflateEncoderState
+    def encode_chunk_into_with_state(
+        src: Span[UInt8, _],
+        mut bw: _BitWriter,
+        mut st: _DeflateEncoderState,
+        is_final: Bool = True,
     ):
         var n = len(src)
-        if n == 0 or n <= 16:
-            _emit_stored_block(bw, src, is_final=True)
+        if n == 0:
+            if is_final:
+                _emit_stored_block(bw, src, is_final=True)
+            return
+        if n <= 16:
+            _emit_stored_block(bw, src, is_final=is_final)
             return
 
         st.reset_lz()
@@ -1557,8 +1600,14 @@ struct DeflateEncoder:
             st,
             Span(lit_freqs),
             Span(dist_freqs),
-            is_final=True,
+            is_final=is_final,
         )
+
+    @staticmethod
+    def encode_into_with_state(
+        src: Span[UInt8, _], mut bw: _BitWriter, mut st: _DeflateEncoderState
+    ):
+        Self.encode_chunk_into_with_state(src, bw, st, is_final=True)
 
     @staticmethod
     def encode_into(src: Span[UInt8, _], mut bw: _BitWriter):
@@ -1776,7 +1825,7 @@ struct ZlibDecoder:
 
 
 # ===-----------------------------------------------------------------------===#
-# HTTP Negotiation & Header Helpers
+# HTTP Negotiation & Header Helpers (Backed by `perno_http.spi`)
 # ===-----------------------------------------------------------------------===#
 
 
@@ -1784,82 +1833,6 @@ comptime _ENC_NONE: UInt8 = 0
 comptime _ENC_GZIP: UInt8 = 1
 comptime _ENC_DEFLATE: UInt8 = 2
 comptime _ENC_IDENTITY: UInt8 = 3
-
-
-@inline(.always)
-def _ascii_lower(b: UInt8) -> UInt8:
-    if b >= UInt8(ord("A")) and b <= UInt8(ord("Z")):
-        return b + 32
-    return b
-
-
-@inline(.always)
-def _trim_ows[origin: Origin](sp: Span[UInt8, origin]) -> Span[UInt8, origin]:
-    var s = 0
-    var e = len(sp)
-    while s < e and (sp[s] == UInt8(ord(" ")) or sp[s] == UInt8(ord("\t"))):
-        s += 1
-    while e > s and (
-        sp[e - 1] == UInt8(ord(" ")) or sp[e - 1] == UInt8(ord("\t"))
-    ):
-        e -= 1
-    return sp.unsafe_subspan(offset=s, length=e - s)
-
-
-@inline(.always)
-def _eq_ascii_lower(sp: Span[UInt8, _], lower: StaticString) -> Bool:
-    var lb = lower.as_bytes()
-    if len(sp) != len(lb):
-        return False
-    for i in range(len(sp)):
-        if _ascii_lower(sp[i]) != lb[i]:
-            return False
-    return True
-
-
-@inline(.always)
-def _starts_with_ascii_lower(
-    sp: Span[UInt8, _], prefix_lower: StaticString
-) -> Bool:
-    var pb = prefix_lower.as_bytes()
-    if len(sp) < len(pb):
-        return False
-    for i in range(len(pb)):
-        if _ascii_lower(sp[i]) != pb[i]:
-            return False
-    return True
-
-
-def _parse_q_value(q_sp: Span[UInt8, _]) -> Int:
-    """Parses RFC 9110 `q=0..1` into integer `0..1000` (`-1` if invalid)."""
-    var sp = _trim_ows(q_sp)
-    var n = len(sp)
-    if n == 0 or n > 5:
-        return -1
-    if sp[0] == UInt8(ord("1")):
-        if n == 1:
-            return 1000
-        if sp[1] != UInt8(ord(".")):
-            return -1
-        for i in range(2, n):
-            if sp[i] != UInt8(ord("0")):
-                return -1
-        return 1000
-    if sp[0] == UInt8(ord("0")):
-        if n == 1:
-            return 0
-        if sp[1] != UInt8(ord(".")):
-            return -1
-        var val = 0
-        var mult = 100
-        for i in range(2, n):
-            var c = sp[i]
-            if c < UInt8(ord("0")) or c > UInt8(ord("9")):
-                return -1
-            val += Int(c - UInt8(ord("0"))) * mult
-            mult //= 10
-        return val
-    return -1
 
 
 def _negotiate_encoding(
@@ -1878,66 +1851,24 @@ def _negotiate_encoding(
     var q_star = -1
 
     for h_idx in range(len(ae_vals)):
-        var sp = ae_vals[h_idx].as_span()
-        var n = len(sp)
-        var pos = 0
-        while pos <= n:
-            var comma = pos
-            while comma < n and sp[comma] != UInt8(ord(",")):
-                comma += 1
-            var item = _trim_ows(
-                sp.unsafe_subspan(offset=pos, length=comma - pos)
-            )
-            if len(item) > 0:
-                var semi = -1
-                for k in range(len(item)):
-                    if item[k] == UInt8(ord(";")):
-                        semi = k
-                        break
-                var coding = (
-                    _trim_ows(
-                        item.unsafe_subspan(offset=0, length=semi)
-                    ) if semi
-                    >= 0 else item
-                )
-                var q = 1000
-                if semi >= 0:
-                    var params = _trim_ows(
-                        item.unsafe_subspan(
-                            offset=semi + 1, length=len(item) - (semi + 1)
-                        )
-                    )
-                    if len(params) >= 2 and _ascii_lower(params[0]) == UInt8(
-                        ord("q")
-                    ):
-                        var eq = -1
-                        for k in range(1, len(params)):
-                            if params[k] == UInt8(ord("=")):
-                                eq = k
-                                break
-                        if eq >= 0:
-                            var parsed_q = _parse_q_value(
-                                params.unsafe_subspan(
-                                    offset=eq + 1, length=len(params) - (eq + 1)
-                                )
-                            )
-                            if parsed_q >= 0:
-                                q = parsed_q
-                if _eq_ascii_lower(coding, "gzip") or _eq_ascii_lower(
-                    coding, "x-gzip"
-                ):
-                    if q > q_gzip or (q == 0 and q_gzip < 0):
-                        q_gzip = q
-                elif _eq_ascii_lower(coding, "deflate"):
-                    if q > q_deflate or (q == 0 and q_deflate < 0):
-                        q_deflate = q
-                elif _eq_ascii_lower(coding, "identity"):
-                    if q > q_identity or (q == 0 and q_identity < 0):
-                        q_identity = q
-                elif _eq_ascii_lower(coding, "*"):
-                    if q > q_star or (q == 0 and q_star < 0):
-                        q_star = q
-            pos = comma + 1
+        var prefs = parse_accept_encoding(ae_vals[h_idx].as_span())
+        for i in range(len(prefs)):
+            var enc = prefs[i].encoding.as_span()
+            var q = Int(prefs[i].q_milli)
+            if ascii_eq_ignore_case(enc, "gzip") or ascii_eq_ignore_case(
+                enc, "x-gzip"
+            ):
+                if q > q_gzip or (q == 0 and q_gzip < 0):
+                    q_gzip = q
+            elif ascii_eq_ignore_case(enc, "deflate"):
+                if q > q_deflate or (q == 0 and q_deflate < 0):
+                    q_deflate = q
+            elif ascii_eq_ignore_case(enc, "identity"):
+                if q > q_identity or (q == 0 and q_identity < 0):
+                    q_identity = q
+            elif len(enc) == 1 and enc[0] == UInt8(ord("*")):
+                if q > q_star or (q == 0 and q_star < 0):
+                    q_star = q
 
     var eff_gzip = q_gzip if q_gzip >= 0 else (q_star if q_star >= 0 else 0)
     var eff_deflate = q_deflate if q_deflate >= 0 else (
@@ -1971,27 +1902,29 @@ def _is_compressible_content_type(headers: HeaderMap) -> Bool:
         if ct_raw[i] == UInt8(ord(";")):
             semi = i
             break
-    var ct = _trim_ows(ct_raw.unsafe_subspan(offset=0, length=semi))
+    var ct = trim_ows(ct_raw.unsafe_subspan(offset=0, length=semi))
     if len(ct) == 0:
         return True
-    if _eq_ascii_lower(ct, "image/svg+xml"):
+    if ascii_eq_ignore_case(ct, "text/event-stream"):
+        return False
+    if ascii_eq_ignore_case(ct, "image/svg+xml"):
         return True
     if (
-        _starts_with_ascii_lower(ct, "image/")
-        or _starts_with_ascii_lower(ct, "video/")
-        or _starts_with_ascii_lower(ct, "audio/")
+        ascii_starts_with_ignore_case(ct, "image/")
+        or ascii_starts_with_ignore_case(ct, "video/")
+        or ascii_starts_with_ignore_case(ct, "audio/")
     ):
         return False
     if (
-        _eq_ascii_lower(ct, "application/zip")
-        or _eq_ascii_lower(ct, "application/gzip")
-        or _eq_ascii_lower(ct, "application/x-gzip")
-        or _eq_ascii_lower(ct, "application/zstd")
-        or _eq_ascii_lower(ct, "application/x-bzip2")
-        or _eq_ascii_lower(ct, "application/x-xz")
-        or _eq_ascii_lower(ct, "application/pdf")
-        or _eq_ascii_lower(ct, "font/woff")
-        or _eq_ascii_lower(ct, "font/woff2")
+        ascii_eq_ignore_case(ct, "application/zip")
+        or ascii_eq_ignore_case(ct, "application/gzip")
+        or ascii_eq_ignore_case(ct, "application/x-gzip")
+        or ascii_eq_ignore_case(ct, "application/zstd")
+        or ascii_eq_ignore_case(ct, "application/x-bzip2")
+        or ascii_eq_ignore_case(ct, "application/x-xz")
+        or ascii_eq_ignore_case(ct, "application/pdf")
+        or ascii_eq_ignore_case(ct, "font/woff")
+        or ascii_eq_ignore_case(ct, "font/woff2")
     ):
         return False
     return True
@@ -2008,11 +1941,11 @@ def _append_vary_accept_encoding(mut headers: HeaderMap):
             var comma = pos
             while comma < n and sp[comma] != UInt8(ord(",")):
                 comma += 1
-            var tok = _trim_ows(
+            var tok = trim_ows(
                 sp.unsafe_subspan(offset=pos, length=comma - pos)
             )
-            if _eq_ascii_lower(tok, "accept-encoding") or _eq_ascii_lower(
-                tok, "*"
+            if ascii_eq_ignore_case(tok, "accept-encoding") or (
+                len(tok) == 1 and tok[0] == UInt8(ord("*"))
             ):
                 return
             pos = comma + 1
@@ -2022,20 +1955,12 @@ def _append_vary_accept_encoding(mut headers: HeaderMap):
 
 
 def _weaken_etag(mut headers: HeaderMap):
-    var etag_opt = headers.get(HeaderId.ETAG)
+    var etag_opt = headers.get_span(HeaderId.ETAG)
     if not etag_opt:
         return
-    var etag = etag_opt.unsafe_take()
-    var sp = etag.as_span()
-    if len(sp) >= 2 and sp[0] == UInt8(ord("W")) and sp[1] == UInt8(ord("/")):
-        return
-    if len(sp) >= 2 and sp[0] == UInt8(ord("w")) and sp[1] == UInt8(ord("/")):
-        return
-    var bm = BytesMut(capacity=2 + len(sp))
-    bm.extend("W/".as_bytes())
-    bm.extend(sp)
+    var weakened = weaken_etag(etag_opt.value())
     try:
-        headers.insert(HeaderId.ETAG, bm^.freeze())
+        headers.insert(HeaderId.ETAG, weakened^)
     except:
         pass
 
@@ -2043,6 +1968,340 @@ def _weaken_etag(mut headers: HeaderMap):
 def _write_uint_bytes(val: Int) -> Bytes:
     var s = String(val)
     return Bytes.copy_from(s.as_bytes())
+
+
+# ===-----------------------------------------------------------------------===#
+# Streaming Response Compression over Tier-1 `BodyChannel`
+# ===-----------------------------------------------------------------------===#
+
+
+struct _CompStreamTrackerInner(Deinitable, not Movable):
+    var refcount: Atomic[Int]
+    var active: Int
+    var shutdown_stop: StopSource
+    var wait_notify: UInt64
+
+    def __init__(out self):
+        self.refcount = Atomic[Int](1)
+        self.active = 0
+        self.shutdown_stop = StopSource()
+        self.wait_notify = 0
+
+
+struct _CompStreamTracker(Copyable, Deinitable, Movable, Send):
+    """Per-shard tracker draining active streaming compression tasks on `on_shard_shutdown`.
+    """
+
+    var _ptr: MutPointer[_CompStreamTrackerInner, MutUntrackedOrigin]
+
+    def __init__(out self):
+        var a = alloc(Layout[_CompStreamTrackerInner].single())
+        var p = a^.unsafe_leak()
+
+        def _mk() -> _CompStreamTrackerInner:
+            return _CompStreamTrackerInner()
+
+        p.unsafe_write(init_with=_mk)
+        self._ptr = p
+
+    @inline(.always)
+    def __init__(out self, *, copy: Self):
+        _ = copy._ptr[].refcount.fetch_add[ordering=Ordering.relaxed](1)
+        self._ptr = copy._ptr
+
+    @inline(.always)
+    def __init__(out self, *, deinit move: Self):
+        self._ptr = move._ptr
+
+    def __deinit__(deinit self):
+        var prev = self._ptr[].refcount.fetch_sub(1)
+        if prev == 1:
+            self._ptr.unsafe_deinit_pointee()
+            dealloc(
+                Allocation[_CompStreamTrackerInner](
+                    unsafe_owned_ptr=self._ptr,
+                    layout=Layout[_CompStreamTrackerInner].single(),
+                )
+            )
+
+    @inline(.always)
+    def stop_token(self) -> StopToken:
+        return self._ptr[].shutdown_stop.token()
+
+    @inline(.always)
+    def begin_producer(self):
+        self._ptr[].active += 1
+
+    @inline(.always)
+    def end_producer(self):
+        ref inner = self._ptr[]
+        if inner.active > 0:
+            inner.active -= 1
+        if inner.active == 0 and inner.wait_notify != 0:
+            var nptr = MutPointer[LocalNotify, MutUntrackedOrigin](
+                unsafe_from_address=Int(inner.wait_notify)
+            )
+            nptr[].notify_all()
+
+    @inline(.always)
+    def request_shutdown(self, mut worker: WorkerHandle):
+        _ = self._ptr[].shutdown_stop.request_stop(worker)
+
+    def wait_all[I: Io](self, mut io: I):
+        ref inner = self._ptr[]
+        _ = inner.shutdown_stop.request_stop(io.worker())
+        if inner.active <= 0:
+            return
+        var notify = LocalNotify()
+        inner.wait_notify = UInt64(Int(Pointer(to=notify)))
+        while inner.active > 0:
+            try:
+                io.async_op(notify.notified())
+            except:
+                break
+        inner.wait_notify = 0
+
+
+struct _CompStreamTaskBox(Deinitable, not Movable):
+    """Heap-boxed state for an incremental `Body.Stream` compression producer fiber.
+    """
+
+    var done_node: WaitNode
+    var has_payload: Bool
+    var sender: MaybeUninit[BodySender]
+    var in_stream: MaybeUninit[BodyStream]
+    var extra_stop: StopToken
+    var chosen: UInt8
+    var enc_pool: ArcPointer[_DeflateEncoderPool]
+    var tracker: _CompStreamTracker
+
+    def __init__(
+        out self,
+        var sender: BodySender,
+        var in_stream: BodyStream,
+        extra_stop: StopToken,
+        chosen: UInt8,
+        enc_pool: ArcPointer[_DeflateEncoderPool],
+        var tracker: _CompStreamTracker,
+    ):
+        self.done_node = WaitNode()
+        self.has_payload = True
+        self.sender = MaybeUninit[BodySender](sender^)
+        self.in_stream = MaybeUninit[BodyStream](in_stream^)
+        self.extra_stop = extra_stop.copy()
+        self.chosen = chosen
+        self.enc_pool = enc_pool
+        self.tracker = tracker^
+
+    def __deinit__(deinit self):
+        if self.has_payload:
+            self.sender.unsafe_ptr().unsafe_deinit_pointee()
+            self.in_stream.unsafe_ptr().unsafe_deinit_pointee()
+        forget_deinit(self.sender^)
+        forget_deinit(self.in_stream^)
+
+
+def _on_comp_done_node(
+    node_ptr: MutPointer[WaitNode, MutUntrackedOrigin],
+    mut worker: WorkerHandle,
+):
+    _ = worker
+    var box_ptr = node_ptr.unsafe_bitcast[_CompStreamTaskBox]()
+    var tracker = box_ptr[].tracker.copy()
+    box_ptr.unsafe_deinit_pointee()
+    dealloc(
+        Allocation[_CompStreamTaskBox](
+            unsafe_owned_ptr=box_ptr,
+            layout=Layout[_CompStreamTaskBox].single(),
+        )
+    )
+    tracker.end_producer()
+
+
+def _write_stream_header(mut bw: _BitWriter, chosen: UInt8):
+    if chosen == _ENC_GZIP:
+        bw.out.push(0x1F)
+        bw.out.push(0x8B)
+        bw.out.push(0x08)
+        bw.out.push(0x00)
+        bw.write_u32_le(UInt32(0))
+        bw.out.push(0x00)
+        bw.out.push(0xFF)
+    else:
+        bw.out.push(0x78)
+        bw.out.push(0x9C)
+
+
+def _compress_stream_producer(
+    mut wio: WebIo, raw_arg: MutOpaquePointer[MutUntrackedOrigin]
+):
+    var box = raw_arg.unsafe_bitcast[_CompStreamTaskBox]()
+    var sender = box[].sender.unsafe_ptr().unsafe_take_pointee()
+    var in_stream = box[].in_stream.unsafe_ptr().unsafe_take_pointee()
+    var extra_stop = box[].extra_stop.copy()
+    var chosen = box[].chosen
+    var enc_pool = box[].enc_pool
+    box[].has_payload = False
+
+    var peer_stop = sender.peer_stop_token()
+    var st_ptr = enc_pool[].acquire()
+    var bw = _BitWriter(capacity=32768)
+    _write_stream_header(bw, chosen)
+
+    var crc: UInt32 = 0
+    var total_in: UInt32 = 0
+    var adler: UInt32 = 1
+    var aborted = False
+    var failed_err: Optional[HttpError] = None
+
+    while True:
+        if (
+            sender.is_closed()
+            or peer_stop.stop_requested()
+            or extra_stop.stop_requested()
+        ):
+            aborted = True
+            break
+
+        var chunk_opt: Optional[Bytes]
+        try:
+            chunk_opt = in_stream.next_chunk(wio, stop_token=peer_stop)
+        except err:
+            if (
+                sender.is_closed()
+                or peer_stop.stop_requested()
+                or extra_stop.stop_requested()
+            ):
+                aborted = True
+            else:
+                failed_err = Optional(err^)
+            break
+
+        if not chunk_opt:
+            break
+
+        var chunk = chunk_opt.unsafe_take()
+        var sp = chunk.as_span()
+        if len(sp) == 0:
+            continue
+
+        if chosen == _ENC_GZIP:
+            crc = crc32_update(crc, sp)
+            total_in = UInt32(
+                (UInt64(total_in) + UInt64(len(sp))) & UInt64(0xFFFFFFFF)
+            )
+        else:
+            adler = adler32_update(adler, sp)
+
+        DeflateEncoder.encode_chunk_into_with_state(
+            sp, bw, st_ptr[], is_final=False
+        )
+        var out_chunk = bw.take_complete_bytes()
+        if len(out_chunk) > 0:
+            try:
+                sender.send_data(wio, out_chunk^, stop_token=extra_stop)
+            except:
+                aborted = True
+                break
+
+    enc_pool[].release(st_ptr)
+
+    if aborted:
+        in_stream.abort()
+        sender.close()
+    elif failed_err:
+        in_stream.abort()
+        sender.fail(failed_err.unsafe_take())
+    else:
+        var pending_trailers = in_stream.take_trailers()
+        _emit_final_empty_block(bw)
+        if chosen == _ENC_GZIP:
+            bw.write_u32_le(crc)
+            bw.write_u32_le(total_in)
+        else:
+            bw.write_u32_be(adler)
+        var tail = bw.take_complete_bytes()
+        var send_ok = True
+        if len(tail) > 0:
+            try:
+                sender.send_data(wio, tail^, stop_token=extra_stop)
+            except:
+                send_ok = False
+        if send_ok and pending_trailers:
+            try:
+                sender.send_trailers(
+                    wio, pending_trailers.unsafe_take(), stop_token=extra_stop
+                )
+            except:
+                pass
+        sender.close()
+
+
+def _compress_stream_eager[
+    I: Io
+](
+    mut io: I,
+    var in_stream: BodyStream,
+    chosen: UInt8,
+    enc_pool: ArcPointer[_DeflateEncoderPool],
+    tok: StopToken,
+) -> Body:
+    var st_ptr = enc_pool[].acquire()
+    var bw = _BitWriter(capacity=16384)
+    _write_stream_header(bw, chosen)
+
+    var crc: UInt32 = 0
+    var total_in: UInt32 = 0
+    var adler: UInt32 = 1
+    var out_chunks = List[Bytes]()
+    var failed_err: Optional[HttpError] = None
+
+    while True:
+        var chunk_opt: Optional[Bytes]
+        try:
+            chunk_opt = in_stream.next_chunk(io, stop_token=tok)
+        except err:
+            failed_err = Optional(err^)
+            break
+        if not chunk_opt:
+            break
+        var chunk = chunk_opt.unsafe_take()
+        var sp = chunk.as_span()
+        if len(sp) == 0:
+            continue
+        if chosen == _ENC_GZIP:
+            crc = crc32_update(crc, sp)
+            total_in = UInt32(
+                (UInt64(total_in) + UInt64(len(sp))) & UInt64(0xFFFFFFFF)
+            )
+        else:
+            adler = adler32_update(adler, sp)
+        DeflateEncoder.encode_chunk_into_with_state(
+            sp, bw, st_ptr[], is_final=False
+        )
+        var out_chunk = bw.take_complete_bytes()
+        if len(out_chunk) > 0:
+            out_chunks.append(out_chunk^)
+
+    enc_pool[].release(st_ptr)
+
+    if failed_err:
+        in_stream.abort()
+        var tx, err_body = BodyChannel.create(capacity=1)
+        tx.fail(failed_err.unsafe_take())
+        return err_body^
+
+    var trailers = in_stream.take_trailers()
+    _emit_final_empty_block(bw)
+    if chosen == _ENC_GZIP:
+        bw.write_u32_le(crc)
+        bw.write_u32_le(total_in)
+    else:
+        bw.write_u32_be(adler)
+    var tail = bw.take_complete_bytes()
+    if len(tail) > 0:
+        out_chunks.append(tail^)
+    return Body.stream(BodyStream.from_chunks(out_chunks^, trailers^))
 
 
 # ===-----------------------------------------------------------------------===#
@@ -2092,6 +2351,7 @@ struct CompressionService[S: Service](
     var _enable_deflate: Bool
     var _min_compress_bytes: Int
     var _enc_pool: ArcPointer[_DeflateEncoderPool]
+    var _tracker: _CompStreamTracker
 
     def __init__(
         out self,
@@ -2105,6 +2365,7 @@ struct CompressionService[S: Service](
         self._enable_deflate = enable_deflate
         self._min_compress_bytes = min_compress_bytes
         self._enc_pool = ArcPointer(_DeflateEncoderPool())
+        self._tracker = _CompStreamTracker()
 
     def __init__(out self, *, copy: Self) where conforms_to(Self.S, Copyable):
         self._inner = rebind_var[Self.S](
@@ -2116,17 +2377,125 @@ struct CompressionService[S: Service](
         self._enable_deflate = copy._enable_deflate
         self._min_compress_bytes = copy._min_compress_bytes
         self._enc_pool = copy._enc_pool
+        self._tracker = copy._tracker.copy()
 
-    def _maybe_compress(mut self, mut resp: Response, chosen: UInt8):
+    def _compress_stream_body[
+        I: Io
+    ](mut self, mut io: I, mut resp: Response, chosen: UInt8, tok: StopToken):
+        if case .some(cl_sp) = resp.headers.get_span(HeaderId.CONTENT_LENGTH):
+            if case .some(cl) = parse_decimal_int(cl_sp):
+                if cl < self._min_compress_bytes:
+                    return
+
+        _append_vary_accept_encoding(resp.headers)
+        if chosen == _ENC_NONE:
+            return
+
+        var in_stream_opt = resp.body.take_stream()
+        if not in_stream_opt:
+            return
+        var in_stream = in_stream_opt.unsafe_take()
+
+        var enc_val = Bytes.from_static(
+            "gzip"
+        ) if chosen == _ENC_GZIP else Bytes.from_static("deflate")
+        if not io.supports_concurrency():
+            _ = resp.headers.remove(HeaderId.CONTENT_LENGTH)
+            resp.headers.append_validated(
+                HeaderId.CONTENT_ENCODING, Bytes(), enc_val^
+            )
+            _weaken_etag(resp.headers)
+            resp.body = _compress_stream_eager(
+                io, in_stream^, chosen, self._enc_pool, tok
+            )
+            return
+
+        var shutdown_tok = self._tracker.stop_token()
+        var tx, out_body = BodyChannel.open(io, capacity=8, stop_token=tok)
+
+        var box_alloc = alloc(Layout[_CompStreamTaskBox].single())
+        var box_ptr = box_alloc^.unsafe_leak()
+        var s_holder = MaybeUninit[BodySender](tx^)
+        var i_holder = MaybeUninit[BodyStream](in_stream^)
+        var sp = s_holder.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        var ip = i_holder.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
+        var pool_copy = self._enc_pool
+        var tr_copy = self._tracker.copy()
+
+        def _mk_box() {
+            imm sp,
+            imm ip,
+            shutdown_tok,
+            chosen,
+            pool_copy,
+            tr_copy,
+        } -> _CompStreamTaskBox:
+            return _CompStreamTaskBox(
+                sp.unsafe_take_pointee(),
+                ip.unsafe_take_pointee(),
+                shutdown_tok,
+                chosen,
+                pool_copy,
+                tr_copy.copy(),
+            )
+
+        box_ptr.unsafe_write(init_with=_mk_box)
+        forget_deinit(s_holder^)
+        forget_deinit(i_holder^)
+
+        box_ptr[].done_node.reset(resume_fn=_on_comp_done_node)
+        var dn_ptr = Pointer(to=box_ptr[].done_node).unsafe_origin_cast[
+            MutUntrackedOrigin
+        ]()
+        self._tracker.begin_producer()
+
+        var wio = WebIo.from_io(io)
+        try:
+            wio.spawn_task(
+                _compress_stream_producer,
+                box_ptr.unsafe_bitcast[NoneType](),
+                dn_ptr,
+            )
+        except:
+            self._tracker.end_producer()
+            if box_ptr[].has_payload:
+                var s_drop = box_ptr[].sender.unsafe_ptr().unsafe_take_pointee()
+                var i_drop = (
+                    box_ptr[].in_stream.unsafe_ptr().unsafe_take_pointee()
+                )
+                box_ptr[].has_payload = False
+                s_drop.close()
+                resp.body = Body.stream(i_drop^)
+            box_ptr.unsafe_deinit_pointee()
+            dealloc(
+                Allocation[_CompStreamTaskBox](
+                    unsafe_owned_ptr=box_ptr,
+                    layout=Layout[_CompStreamTaskBox].single(),
+                )
+            )
+            out_body^.abort()
+            return
+
+        _ = resp.headers.remove(HeaderId.CONTENT_LENGTH)
+        resp.headers.append_validated(
+            HeaderId.CONTENT_ENCODING, Bytes(), enc_val^
+        )
+        _weaken_etag(resp.headers)
+        resp.body = out_body^
+
+    def _maybe_compress[
+        I: Io
+    ](mut self, mut io: I, mut resp: Response, chosen: UInt8, tok: StopToken):
         if not self._enable_gzip and not self._enable_deflate:
             return
         if resp.status.must_omit_body():
             return
         if resp.headers.contains(HeaderId.CONTENT_ENCODING):
             return
-        if resp.body.is_stream():
-            return
         if not _is_compressible_content_type(resp.headers):
+            return
+        if resp.body.is_stream():
+            self._compress_stream_body(io, resp, chosen, tok)
             return
         if resp.body.is_empty():
             # Preserve RFC 9110 §12.5.5 Vary parity on HEAD responses whose
@@ -2187,7 +2556,7 @@ struct CompressionService[S: Service](
             req.headers, self._enable_gzip, self._enable_deflate
         )
         var resp = _call_inner_comp(self._inner, io, req^, tok)
-        self._maybe_compress(resp, chosen)
+        self._maybe_compress(io, resp, chosen, tok)
         return resp^
 
     def call_with_body_limit[
@@ -2211,12 +2580,17 @@ struct CompressionService[S: Service](
             )
         else:
             resp = _call_inner_comp(self._inner, io, req^, tok)
-        self._maybe_compress(resp, chosen)
+        self._maybe_compress(io, resp, chosen, tok)
         return resp^
 
+    def on_shard_shutdown[I: Io](mut self, mut io: I):
+        self._tracker.request_shutdown(io.worker())
+        self._inner.on_shard_shutdown(io)
+        self._tracker.wait_all(io)
 
-struct CompressionLayer(Copyable, Deinitable, Layer, Movable, Send):
-    """Response compression `Layer` supporting `gzip` and `deflate` (`zlib`) with `Vary` & `ETag` weakening.
+
+struct CompressionLayer(Copyable, Deinitable, Layer, Movable, Send, Sync):
+    """Response compression `Layer` supporting `gzip` and `deflate` (`zlib`) with streaming `Body.Stream`, `Vary`, & `ETag` weakening.
     """
 
     comptime Wrapped[S: Service] = CompressionService[S]
@@ -2255,34 +2629,22 @@ struct CompressionLayer(Copyable, Deinitable, Layer, Movable, Send):
 def _parse_content_encodings(
     headers: HeaderMap, max_layers: Int
 ) raises Rejection -> List[UInt8]:
-    var ce_vals = List[Bytes]()
-    headers.get_all_into(HeaderId.CONTENT_ENCODING, ce_vals)
+    var tokens = parse_content_encoding_tokens(headers)
     var layers = List[UInt8]()
-    for i in range(len(ce_vals)):
-        var sp = ce_vals[i].as_span()
-        var n = len(sp)
-        var pos = 0
-        while pos <= n:
-            var comma = pos
-            while comma < n and sp[comma] != UInt8(ord(",")):
-                comma += 1
-            var tok = _trim_ows(
-                sp.unsafe_subspan(offset=pos, length=comma - pos)
+    for i in range(len(tokens)):
+        var tok = tokens[i].as_span()
+        if ascii_eq_ignore_case(tok, "gzip") or ascii_eq_ignore_case(
+            tok, "x-gzip"
+        ):
+            layers.append(_ENC_GZIP)
+        elif ascii_eq_ignore_case(tok, "deflate"):
+            layers.append(_ENC_DEFLATE)
+        elif ascii_eq_ignore_case(tok, "identity"):
+            pass
+        else:
+            raise Rejection.unsupported_media_type(
+                "unsupported content-encoding"
             )
-            if len(tok) > 0:
-                if _eq_ascii_lower(tok, "gzip") or _eq_ascii_lower(
-                    tok, "x-gzip"
-                ):
-                    layers.append(_ENC_GZIP)
-                elif _eq_ascii_lower(tok, "deflate"):
-                    layers.append(_ENC_DEFLATE)
-                elif _eq_ascii_lower(tok, "identity"):
-                    pass
-                else:
-                    raise Rejection.unsupported_media_type(
-                        "unsupported content-encoding"
-                    )
-            pos = comma + 1
     if len(layers) > max_layers:
         raise Rejection.unsupported_media_type(
             "too many content-encoding layers"
@@ -2423,8 +2785,11 @@ struct DecompressionService[S: Service](
         else:
             return _call_inner_comp(self._inner, io, req^, tok)
 
+    def on_shard_shutdown[I: Io](mut self, mut io: I):
+        self._inner.on_shard_shutdown(io)
 
-struct DecompressionLayer(Copyable, Deinitable, Layer, Movable, Send):
+
+struct DecompressionLayer(Copyable, Deinitable, Layer, Movable, Send, Sync):
     """Request decompression `Layer` with incremental decompression-bomb limits (`413` / `415` / `400`).
     """
 

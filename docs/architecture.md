@@ -61,10 +61,10 @@ All middleware layers implement `perno.service.Layer & Copyable & Deinitable & S
 
 ---
 
-## 4. `UpgradedIo` Handoff & `H2BodySlot` Streaming Contract
+## 4. `UpgradedIo` Handoff & `BodyChannel` Streaming Contract
 
-- **WebSockets (`WebSocketUpgrade` + `WebUpgradeHandler`):** `perno_http`'s HTTP/1.1 server forwards `resp.extensions` (without `req.headers`) into `UpgradeHandler.on_upgrade`. `WebSocketUpgrade` validates RFC 6455 headers during `FromRequest`, stores `WebUpgradePayload` (`Send + Deinitable`) in `resp.extensions`, and `perno_web.spi.WebUpgradeHandler` invokes it over `UpgradedIo` (draining `prebuf` and preserving split-half `LocalMutex` serialization).
-- **Streaming Producers (`Sse` & `ServeDir`):** Both retain `H2BodySlot`, install an `on_abort_fn` that trips a per-stream `StopSource` **and** closes `slot[].channel` immediately on client disconnect, and track active producers via `ShardStreamTracker` for leak-free shutdown.
+- **WebSockets (`WebSocketUpgrade` + `WebUpgradeHandler`):** `perno_http`'s HTTP/1.1 server preserves `req.headers` and `req.extensions` across `101 Switching Protocols` handoffs. `WebSocketUpgrade` validates RFC 6455 headers during `FromRequest`, stores `WebUpgradeSlot` in `req.extensions`, and `perno_web.spi.WebUpgradeHandler` invokes the registered callback over `UpgradedIo` (draining `prebuf`, supporting bounded `close()` timeouts, and slab-backed `into_split(io)`).
+- **Streaming Producers (`Sse`, `ServeDir`, & `CompressionLayer`):** All use Tier-1 `perno_http.BodyChannel` (`(BodySender, Body)`) with bounded backpressure, immediate `peer_stop_token()` cancellation on client disconnect, and graceful `on_shard_shutdown` draining.
 
 ---
 

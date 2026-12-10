@@ -11,26 +11,30 @@ from std.memory import (
     forget_deinit,
 )
 
-from perno.bytes import Bytes, BytesMut
-from perno.core.duration import Duration
-from perno.core.stop import StopToken
-from perno.core.traits import Send, is_structurally_send
-from perno.io.traits import Io
-from perno_http.body import Body
-from perno_http.headers import HeaderId, HeaderMap
-from perno_http.method import Method
-from perno_http.request import Request
-from perno_http.response import Response
-from perno_http.status import StatusCode
-from perno_http.upgrade import UpgradedIo, UpgradedReadHalf, UpgradedWriteHalf
-from perno_http.version import Version
+from perno import Duration, IoError, StopToken
+from perno.bytes import Bytes, BytesMut, validate_utf8
+from perno.spi import Io, Send, is_structurally_send
+from perno_http import (
+    Body,
+    HeaderId,
+    HeaderMap,
+    Method,
+    Request,
+    Response,
+    StatusCode,
+    UpgradedIo,
+    UpgradedReadHalf,
+    UpgradedWriteHalf,
+    Version,
+)
+from perno_http.spi import ascii_eq_ignore_case, trim_ows
 from perno_web.error import Rejection, WebError, WebErrorCode
 from perno_web.extract import (
     FromRequest,
     RequestParts,
     WebIo,
     WebUpgradePayload,
-    validate_utf8,
+    WebUpgradeSlot,
 )
 
 
@@ -517,11 +521,9 @@ def _xor_mask_into(
     var n = len(src)
     if n == 0:
         return
-    dst.reserve(n)
-    var old_len = len(dst)
-    dst.set_len(old_len + n)
+    var spare = dst.writable_spare_span(n)
     var sptr = src.unsafe_ptr()
-    var dptr = dst.unsafe_ptr().unsafe_offset(old_len)
+    var dptr = spare.unsafe_ptr()
     var mask16 = SIMD[DType.uint8, 16](
         m0,
         m1,
@@ -549,6 +551,7 @@ def _xor_mask_into(
     while i < n:
         dptr.unsafe_offset(i)[] = src[i] ^ mask4[i & 3]
         i += 1
+    dst.commit_written(n)
 
 
 struct WsFrameCodec(Deinitable, Movable):
@@ -1026,8 +1029,27 @@ struct WsReadHalf(Deinitable, Movable):
     def recv[I: Io](mut self, mut io: I) raises WebError -> Optional[WsMessage]:
         """Reads and decodes the next WebSocket message from `UpgradedReadHalf`.
         """
+        var tok = self._stop_token.copy()
+        return self.recv_with(io, None, tok)
+
+    def recv_with[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises WebError -> Optional[WsMessage]:
+        """Reads the next WebSocket message with bounded `timeout` and `stop_token`.
+        """
         if self._closed:
             return None
+        var eff_stop = (
+            stop_token.copy() if stop_token.stop_possible() else self._stop_token.copy()
+        )
+        var deadline_ns: Optional[UInt64] = None
+        if case .some(dur) = timeout:
+            deadline_ns = Optional(io.io_now_ns() + dur.as_ns())
         while True:
             try:
                 var msg_opt = self._codec.next_message()
@@ -1040,14 +1062,32 @@ struct WsReadHalf(Deinitable, Movable):
                 self._closed = True
                 raise err.to_web_error()
 
-            if self._stop_token.stop_requested():
+            if eff_stop.stop_requested() or self._stop_token.stop_requested():
                 self._closed = True
                 return None
 
+            var rem_tmo: Optional[Duration] = None
+            if case .some(dl) = deadline_ns:
+                var now = io.io_now_ns()
+                if now >= dl:
+                    raise WebError.simple(
+                        WebErrorCode.TIMEOUT, "websocket read timed out"
+                    )
+                rem_tmo = Optional(Duration.ns(dl - now))
+
             var n: Int
             try:
-                n = self._half.read(io, Span(self._read_buf))
+                n = self._half.read_with(
+                    io, Span(self._read_buf), rem_tmo, eff_stop
+                )
             except err:
+                if err == IoError.STOPPED or err == IoError.CANCELED:
+                    self._closed = True
+                    return None
+                if err == IoError.TIMED_OUT:
+                    raise WebError.simple(
+                        WebErrorCode.TIMEOUT, "websocket read timed out"
+                    )
                 self._closed = True
                 raise WebError.from_io_error(err, "websocket read failed")
             if n <= 0:
@@ -1317,8 +1357,27 @@ struct WebSocket(Deinitable, Movable):
     def recv[I: Io](mut self, mut io: I) raises WebError -> Optional[WsMessage]:
         """Receives the next WebSocket message (auto-ponging `PING` if `auto_pong=True` and echoing `CLOSE`).
         """
+        var tok = self._stop_token.copy()
+        return self.recv_with(io, None, tok)
+
+    def recv_with[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        timeout: Optional[Duration] = None,
+        stop_token: StopToken = StopToken(),
+    ) raises WebError -> Optional[WsMessage]:
+        """Receives the next WebSocket message with bounded `timeout` and `stop_token`.
+        """
         if self._close_received or not self._stream:
             return None
+        var eff_stop = (
+            stop_token.copy() if stop_token.stop_possible() else self._stop_token.copy()
+        )
+        var deadline_ns: Optional[UInt64] = None
+        if case .some(dur) = timeout:
+            deadline_ns = Optional(io.io_now_ns() + dur.as_ns())
         while True:
             var msg_opt: Optional[WsMessage]
             try:
@@ -1344,13 +1403,30 @@ struct WebSocket(Deinitable, Movable):
                         self._send_close_code_best_effort(io, echo_code)
                 return Optional(msg^)
 
-            if self._stop_token.stop_requested():
+            if eff_stop.stop_requested() or self._stop_token.stop_requested():
                 return None
+
+            var rem_tmo: Optional[Duration] = None
+            if case .some(dl) = deadline_ns:
+                var now = io.io_now_ns()
+                if now >= dl:
+                    raise WebError.simple(
+                        WebErrorCode.TIMEOUT, "websocket read timed out"
+                    )
+                rem_tmo = Optional(Duration.ns(dl - now))
 
             var n: Int
             try:
-                n = self._stream.value().read(io, Span(self._read_buf))
+                n = self._stream.value().read_with(
+                    io, Span(self._read_buf), rem_tmo, eff_stop
+                )
             except err:
+                if err == IoError.STOPPED or err == IoError.CANCELED:
+                    return None
+                if err == IoError.TIMED_OUT:
+                    raise WebError.simple(
+                        WebErrorCode.TIMEOUT, "websocket read timed out"
+                    )
                 raise WebError.from_io_error(err, "websocket read failed")
             if n <= 0:
                 return None
@@ -1446,12 +1522,17 @@ struct WebSocket(Deinitable, Movable):
                 stream^.abort(io)
                 raise err.to_web_error()
             try:
-                stream.write_all(io, tx_buf.as_span(), stop_token=stop_tok)
+                stream.write_all(
+                    io,
+                    tx_buf.as_span(),
+                    timeout=Optional(cfg.close_timeout),
+                    stop_token=stop_tok,
+                )
             except:
                 stream^.abort(io)
                 return
 
-        if not close_received:
+        if not close_received and not stop_tok.stop_requested():
             var deadline_ns = io.io_now_ns() + cfg.close_timeout.as_ns()
             if len(read_buf) < 1024:
                 read_buf.resize(1024, UInt8(0))
@@ -1459,7 +1540,7 @@ struct WebSocket(Deinitable, Movable):
             while not close_received and rounds < 32:
                 rounds += 1
                 var now = io.io_now_ns()
-                if now >= deadline_ns:
+                if now >= deadline_ns or stop_tok.stop_requested():
                     break
                 try:
                     var m_opt = codec.next_message()
@@ -1469,9 +1550,15 @@ struct WebSocket(Deinitable, Movable):
                         continue
                 except:
                     break
+                var rem_ns = deadline_ns - now
                 var n: Int
                 try:
-                    n = stream.read(io, Span(read_buf))
+                    n = stream.read_with(
+                        io,
+                        Span(read_buf),
+                        timeout=Optional(Duration.ns(rem_ns)),
+                        stop_token=stop_tok,
+                    )
                 except:
                     break
                 if n <= 0:
@@ -1479,7 +1566,7 @@ struct WebSocket(Deinitable, Movable):
                 codec.feed(Span(read_buf).unsafe_subspan(offset=0, length=n))
 
         try:
-            stream^.close(io)
+            stream^.close(io, Optional(cfg.close_timeout))
         except err:
             raise WebError.from_io_error(err, "websocket stream close failed")
 
@@ -1489,10 +1576,10 @@ struct WebSocket(Deinitable, Movable):
             var st = stream_opt.unsafe_take()
             st^.abort(io)
 
-    def into_split(
-        deinit self,
-    ) raises WebError -> Tuple[WsReadHalf, WsWriteHalf]:
-        """Splits `WebSocket` into full-duplex `(WsReadHalf, WsWriteHalf)` wrapping `UpgradedIo.into_split()`.
+    def into_split[
+        I: Io
+    ](deinit self, mut io: I) raises WebError -> Tuple[WsReadHalf, WsWriteHalf]:
+        """Splits `WebSocket` into full-duplex `(WsReadHalf, WsWriteHalf)` via slab-backed `UpgradedIo.into_split(io)` (`alloc_spy == 0`).
         """
         var stream_opt = self._stream^
         if not stream_opt:
@@ -1501,11 +1588,10 @@ struct WebSocket(Deinitable, Movable):
         var r_up: UpgradedReadHalf
         var w_up: UpgradedWriteHalf
         try:
-            r_up, w_up = stream^.into_split()
+            r_up, w_up = stream^.into_split(io)
         except err:
-            raise WebError.simple(
-                WebErrorCode.WS_PROTOCOL_ERROR,
-                "failed to split websocket stream",
+            raise WebError.from_io_error(
+                err, "failed to split websocket stream"
             )
         var rh = WsReadHalf(
             r_up^, self._config, self._stop_token, self._read_buf^
@@ -1518,28 +1604,8 @@ struct WebSocket(Deinitable, Movable):
 
 
 # ===-----------------------------------------------------------------------===#
-# WebSocketUpgrade (FromRequest + Handshake Validation + WebUpgradePayload)
+# WebSocketUpgrade (FromRequest + Handshake Validation + WebUpgradeSlot)
 # ===-----------------------------------------------------------------------===#
-
-
-@inline(.always)
-def _ws_ascii_lower(b: UInt8) -> UInt8:
-    if b >= UInt8(ord("A")) and b <= UInt8(ord("Z")):
-        return b + 32
-    return b
-
-
-@inline(.always)
-def _ws_trim_ows[
-    mut: Bool, //, origin: Origin[mut=mut]
-](sp: Span[UInt8, origin]) -> Span[UInt8, origin]:
-    var s = 0
-    var e = len(sp)
-    while s < e and (sp[s] == 0x20 or sp[s] == 0x09):
-        s += 1
-    while e > s and (sp[e - 1] == 0x20 or sp[e - 1] == 0x09):
-        e -= 1
-    return sp.unsafe_subspan(offset=s, length=e - s)
 
 
 def _header_contains_token_ci(
@@ -1547,7 +1613,6 @@ def _header_contains_token_ci(
 ) -> Bool:
     var vals = List[Bytes]()
     headers.get_all_into(id, vals)
-    var tb = token_lower.as_bytes()
     for v_idx in range(len(vals)):
         var sp = vals[v_idx].as_span()
         var n = len(sp)
@@ -1556,30 +1621,13 @@ def _header_contains_token_ci(
             var comma = pos
             while comma < n and sp[comma] != UInt8(ord(",")):
                 comma += 1
-            var part = _ws_trim_ows(
+            var part = trim_ows(
                 sp.unsafe_subspan(offset=pos, length=comma - pos)
             )
-            if len(part) == len(tb):
-                var eq = True
-                for i in range(len(tb)):
-                    if _ws_ascii_lower(part[i]) != tb[i]:
-                        eq = False
-                        break
-                if eq:
-                    return True
+            if ascii_eq_ignore_case(part, token_lower):
+                return True
             pos = comma + 1
     return False
-
-
-def _header_equals_ci(sp: Span[UInt8, _], expected_lower: StaticString) -> Bool:
-    var trimmed = _ws_trim_ows(sp)
-    var eb = expected_lower.as_bytes()
-    if len(trimmed) != len(eb):
-        return False
-    for i in range(len(eb)):
-        if _ws_ascii_lower(trimmed[i]) != eb[i]:
-            return False
-    return True
 
 
 struct _WsThinUpgradeBox(Deinitable, Movable, Send):
@@ -1772,6 +1820,7 @@ struct WebSocketUpgrade(Deinitable, FromRequest, Movable, Send):
     var accept: String
     var requested_protocols: List[String]
     var selected_protocol: Optional[String]
+    var _upgrade_slot: Optional[WebUpgradeSlot]
 
     def __init__(
         out self,
@@ -1779,12 +1828,14 @@ struct WebSocketUpgrade(Deinitable, FromRequest, Movable, Send):
         var accept: String,
         var requested_protocols: List[String] = List[String](),
         config: WsConfig = WsConfig(),
+        var upgrade_slot: Optional[WebUpgradeSlot] = None,
     ):
         self.config = config
         self.key = key^
         self.accept = accept^
         self.requested_protocols = requested_protocols^
         self.selected_protocol = None
+        self._upgrade_slot = upgrade_slot^
 
     def __init__(out self, *, deinit move: Self):
         self.config = move.config
@@ -1792,6 +1843,7 @@ struct WebSocketUpgrade(Deinitable, FromRequest, Movable, Send):
         self.accept = move.accept^
         self.requested_protocols = move.requested_protocols^
         self.selected_protocol = move.selected_protocol^
+        self._upgrade_slot = move._upgrade_slot^
 
     @staticmethod
     def from_request[
@@ -1827,7 +1879,7 @@ struct WebSocketUpgrade(Deinitable, FromRequest, Movable, Send):
 
         var upgrade_ok = False
         if case .some(up_sp) = parts.headers.get_span(HeaderId.UPGRADE):
-            upgrade_ok = _header_equals_ci(up_sp, "websocket")
+            upgrade_ok = ascii_eq_ignore_case(trim_ows(up_sp), "websocket")
         if not upgrade_ok:
             raise Rejection.bad_request(
                 "missing Upgrade: websocket header",
@@ -1838,7 +1890,7 @@ struct WebSocketUpgrade(Deinitable, FromRequest, Movable, Send):
         if case .some(ver_sp) = parts.headers.get_span(
             HeaderId.SEC_WEBSOCKET_VERSION
         ):
-            ver_ok = _ws_trim_ows(ver_sp) == "13".as_bytes()
+            ver_ok = trim_ows(ver_sp) == "13".as_bytes()
         if not ver_ok:
             raise Rejection.bad_request(
                 "expected Sec-WebSocket-Version: 13",
@@ -1849,7 +1901,7 @@ struct WebSocketUpgrade(Deinitable, FromRequest, Movable, Send):
         if case .some(k_sp) = parts.headers.get_span(
             HeaderId.SEC_WEBSOCKET_KEY
         ):
-            var k_trim = _ws_trim_ows(k_sp)
+            var k_trim = trim_ows(k_sp)
             if len(k_trim) != 24:
                 raise Rejection.bad_request(
                     "invalid Sec-WebSocket-Key length",
@@ -1879,7 +1931,7 @@ struct WebSocketUpgrade(Deinitable, FromRequest, Movable, Send):
 
         var protos = List[String]()
         var proto_vals = List[Bytes]()
-        parts.headers.get_all_into("sec-websocket-protocol", proto_vals)
+        parts.headers.get_all_into(HeaderId.SEC_WEBSOCKET_PROTOCOL, proto_vals)
         for vi in range(len(proto_vals)):
             var psp = proto_vals[vi].as_span()
             var n = len(psp)
@@ -1888,17 +1940,20 @@ struct WebSocketUpgrade(Deinitable, FromRequest, Movable, Send):
                 var comma = pos
                 while comma < n and psp[comma] != UInt8(ord(",")):
                     comma += 1
-                var tok = _ws_trim_ows(
+                var tok = trim_ows(
                     psp.unsafe_subspan(offset=pos, length=comma - pos)
                 )
                 if len(tok) > 0 and validate_utf8(tok):
                     protos.append(String(unsafe_from_utf8=tok))
                 pos = comma + 1
 
+        var slot = WebUpgradeSlot()
+        _ = parts.extensions.insert(slot.copy())
         return Self(
             key=key_str^,
             accept=accept^,
             requested_protocols=protos^,
+            upgrade_slot=Optional(slot^),
         )
 
     def with_config(deinit self, config: WsConfig) -> Self:
@@ -1954,18 +2009,18 @@ struct WebSocketUpgrade(Deinitable, FromRequest, Movable, Send):
         if case .some(ref proto) = self.selected_protocol:
             try:
                 hdrs.append(
-                    Bytes.from_static("sec-websocket-protocol"),
+                    HeaderId.SEC_WEBSOCKET_PROTOCOL,
                     Bytes.copy_from(proto.as_bytes()),
                 )
             except:
                 pass
-        var resp = Response(
+        if case .some(ref slot) = self._upgrade_slot:
+            slot.set(payload^)
+        return Response(
             status=StatusCode.SWITCHING_PROTOCOLS,
             headers=hdrs^,
             body=Body.empty(),
         )
-        _ = resp.extensions.insert(payload^)
-        return resp^
 
     def on_upgrade(
         deinit self,

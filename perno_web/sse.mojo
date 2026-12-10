@@ -1,6 +1,6 @@
-"""Server-Sent Events (`SseEvent`, `SseSender`, `Sse`) over `Body.stream` and `H2BodySlot`."""
+"""Server-Sent Events (`SseEvent`, `SseSender`, `Sse`) over Tier-1 `perno_http.BodyChannel`."""
 
-from std.collections import List, Span
+from std.collections import Span
 from std.memory import (
     Allocation,
     Layout,
@@ -13,20 +13,19 @@ from std.memory import (
     forget_deinit,
 )
 
+from perno import Duration, StopToken
 from perno.bytes import Bytes, BytesMut
-from perno.core.combinators import with_stop_token
-from perno.core.duration import Duration
-from perno.core.error import IoError
-from perno.core.header import WorkerHandle
-from perno.core.stop import StopCallbackNode, StopSource, StopToken
-from perno.core.traits import Send
-from perno.core.waker import WaitNode
-from perno.io.traits import Io
-from perno_http.body import Body, BodyEvent, BodyStream, H2BodySlot
-from perno_http.error import HttpError
-from perno_http.headers import HeaderId, HeaderMap
-from perno_http.response import Response
-from perno_http.status import StatusCode
+from perno.spi import Io, Send, WaitNode, WorkerHandle
+from perno_http import (
+    Body,
+    BodyChannel,
+    HeaderId,
+    HeaderMap,
+    HttpError,
+    Response,
+    StatusCode,
+)
+from perno_http.spi import BodySender
 from perno_web.error import IntoResponse, WebError, WebErrorCode
 from perno_web.extract import ShardStreamTracker, WebIo
 from perno_web.router import WebContext
@@ -206,139 +205,7 @@ struct SseEvent(Copyable, Defaultable, Deinitable, Equatable, Movable, Send):
 
 
 # ===-----------------------------------------------------------------------===#
-# H2BodySlot Producer-Cancellation Context & Callbacks
-# ===-----------------------------------------------------------------------===#
-
-
-struct _SseStreamCtx(Deinitable, not Movable):
-    """Per-SSE stream cancellation & lifecycle state attached to `H2BodySlot.ctx`.
-    """
-
-    var slot: MutPointer[H2BodySlot, MutUntrackedOrigin]
-    var stop_source: StopSource
-    var worker: WorkerHandle
-    var dummy_now: UInt64
-    var tracker: Optional[ShardStreamTracker]
-    var parent_stop_node: StopCallbackNode
-    var parent_stop_token: StopToken
-    var parent_stop_armed: Bool
-    var tracker_stop_node: StopCallbackNode
-    var tracker_stop_token: StopToken
-    var tracker_stop_armed: Bool
-
-    def __init__(
-        out self,
-        slot: MutPointer[H2BodySlot, MutUntrackedOrigin],
-        worker_opt: Optional[WorkerHandle],
-        var tracker: Optional[ShardStreamTracker] = None,
-    ):
-        self.slot = slot
-        self.stop_source = StopSource()
-        self.dummy_now = 0
-        self.tracker = tracker^
-        if case .some(w) = worker_opt:
-            self.worker = w
-        else:
-            self.worker = WorkerHandle.standalone(
-                Pointer(to=self.dummy_now)
-                .unsafe_mut_cast[False]()
-                .unsafe_origin_cast[ImmUntrackedOrigin]()
-            )
-        self.parent_stop_node = StopCallbackNode()
-        self.parent_stop_token = StopToken()
-        self.parent_stop_armed = False
-        self.tracker_stop_node = StopCallbackNode()
-        self.tracker_stop_token = StopToken()
-        self.tracker_stop_armed = False
-
-    def arm_parent_stop(mut self, tok: StopToken):
-        if not tok.stop_possible():
-            return
-        self.parent_stop_token = tok.copy()
-        var self_opaque = (
-            Pointer(to=self)
-            .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
-        )
-        self.parent_stop_node.reset(_sse_stop_cb, self_opaque)
-        var node_ptr = Pointer(to=self.parent_stop_node).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
-        self.parent_stop_armed = True
-        if not self.parent_stop_token.register_callback(node_ptr, self.worker):
-            self.parent_stop_armed = False
-
-    def arm_tracker_stop(mut self, tok: StopToken):
-        if not tok.stop_possible():
-            return
-        self.tracker_stop_token = tok.copy()
-        var self_opaque = (
-            Pointer(to=self)
-            .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
-        )
-        self.tracker_stop_node.reset(_sse_stop_cb, self_opaque)
-        var node_ptr = Pointer(to=self.tracker_stop_node).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
-        self.tracker_stop_armed = True
-        if not self.tracker_stop_token.register_callback(node_ptr, self.worker):
-            self.tracker_stop_armed = False
-
-    def unregister_stops(mut self):
-        if self.parent_stop_armed:
-            var np = Pointer(to=self.parent_stop_node).unsafe_origin_cast[
-                MutUntrackedOrigin
-            ]()
-            self.parent_stop_token.unregister_callback(np)
-            self.parent_stop_armed = False
-        if self.tracker_stop_armed:
-            var tp = Pointer(to=self.tracker_stop_node).unsafe_origin_cast[
-                MutUntrackedOrigin
-            ]()
-            self.tracker_stop_token.unregister_callback(tp)
-            self.tracker_stop_armed = False
-        self.tracker = None
-
-    def __deinit__(deinit self):
-        self.unregister_stops()
-
-
-def _sse_on_abort(raw_ctx: MutOpaquePointer[MutUntrackedOrigin]):
-    """Mandatory `H2BodySlot.on_abort_fn`: trips per-stream `StopSource` AND closes `slot[].channel`.
-    """
-    var ctx = raw_ctx.unsafe_bitcast[_SseStreamCtx]()
-    _ = ctx[].stop_source.request_stop(ctx[].worker)
-    ctx[].slot[].channel.close()
-
-
-def _sse_stop_cb(
-    raw_ctx: MutOpaquePointer[MutUntrackedOrigin], mut worker: WorkerHandle
-):
-    var ctx = raw_ctx.unsafe_bitcast[_SseStreamCtx]()
-    _ = ctx[].stop_source.request_stop(worker)
-    ctx[].slot[].channel.close()
-
-
-def _sse_free_slot(raw_slot: MutOpaquePointer[MutUntrackedOrigin]):
-    var slot = raw_slot.unsafe_bitcast[H2BodySlot]()
-    var ctx = slot[].ctx.unsafe_bitcast[_SseStreamCtx]()
-    ctx.unsafe_deinit_pointee()
-    dealloc(
-        Allocation[_SseStreamCtx](
-            unsafe_owned_ptr=ctx, layout=Layout[_SseStreamCtx].single()
-        )
-    )
-    slot.unsafe_deinit_pointee()
-    dealloc(
-        Allocation[H2BodySlot](
-            unsafe_owned_ptr=slot, layout=Layout[H2BodySlot].single()
-        )
-    )
-
-
-# ===-----------------------------------------------------------------------===#
-# SseSender
+# SseSender (Backed by Tier-1 `perno_http.BodyChannel` / `BodySender`)
 # ===-----------------------------------------------------------------------===#
 
 
@@ -346,58 +213,50 @@ struct SseSender(Deinitable, Movable):
     """Producer handle for an `Sse` response stream (cancels cleanly on client disconnect/abort).
     """
 
-    var _slot: MutPointer[H2BodySlot, MutUntrackedOrigin]
-    var _ctx: MutPointer[_SseStreamCtx, MutUntrackedOrigin]
-    var _released: Bool
+    var _sender: BodySender
+    var _extra_stop: StopToken
+    var _tracker_keepalive: Optional[ShardStreamTracker]
     var _closed: Bool
 
     @doc_hidden
     def __init__(
         out self,
-        slot: MutPointer[H2BodySlot, MutUntrackedOrigin],
-        ctx: MutPointer[_SseStreamCtx, MutUntrackedOrigin],
+        var sender: BodySender,
+        extra_stop: StopToken = StopToken(),
+        var tracker_keepalive: Optional[ShardStreamTracker] = None,
     ):
-        self._slot = slot
-        self._ctx = ctx
-        self._released = False
+        self._sender = sender^
+        self._extra_stop = extra_stop.copy()
+        self._tracker_keepalive = tracker_keepalive^
         self._closed = False
 
     def __init__(out self, *, deinit move: Self):
-        self._slot = move._slot
-        self._ctx = move._ctx
-        self._released = move._released
+        self._sender = move._sender^
+        self._extra_stop = move._extra_stop^
+        self._tracker_keepalive = move._tracker_keepalive^
         self._closed = move._closed
-
-    def __deinit__(deinit self):
-        if not self._released:
-            if not self._closed:
-                if (
-                    not self._slot[].aborted
-                    and not self._slot[].channel.is_closed()
-                ):
-                    _ = self._slot[].channel.try_send(BodyEvent.end())
-                    self._slot[].channel.close()
-            self._ctx[].unregister_stops()
-            H2BodySlot.release(self._slot)
 
     @inline(.always)
     def stop_token(mut self) -> StopToken:
-        return self._ctx[].stop_source.token()
+        return self._sender.peer_stop_token()
 
     @inline(.always)
     def is_closed(self) -> Bool:
         return (
             self._closed
-            or self._slot[].aborted
-            or self._slot[].channel.is_closed()
-            or self._ctx[].stop_source.stop_requested()
+            or self._sender.is_closed()
+            or self._extra_stop.stop_requested()
         )
 
     def try_send(mut self, event: SseEvent) -> Bool:
         if self.is_closed():
             return False
         var payload = event.encode()
-        return self._slot[].channel.try_send(BodyEvent.data(payload^))
+        try:
+            return self._sender.try_send_data(payload^)
+        except:
+            self._closed = True
+            return False
 
     def send[I: Io](mut self, mut io: I, event: SseEvent) raises WebError:
         """Backpressured async send that wakes immediately with `WebError` if client aborts/disconnects.
@@ -405,64 +264,38 @@ struct SseSender(Deinitable, Movable):
         if self.is_closed():
             raise WebError.simple(WebErrorCode.IO, "sse stream closed")
         var payload = event.encode()
-        var tok = self._ctx[].stop_source.token()
         try:
-            io.async_op(
-                self._slot[].channel.send(BodyEvent.data(payload^))
-                | with_stop_token(tok)
-            )
+            self._sender.send_data(io, payload^, stop_token=self._extra_stop)
         except err:
             self._closed = True
-            raise WebError.from_io_error(err, "sse send aborted")
+            raise WebError.from_http_error(err)
 
     def send_keepalive[I: Io](mut self, mut io: I) raises WebError:
         self.send(io, SseEvent().comment("keep-alive"))
 
     def send_error(mut self, var err: HttpError):
-        if not self._closed and not self._slot[].aborted:
-            _ = self._slot[].channel.try_send(BodyEvent.err(err^))
-            self._slot[].channel.close()
-        self._closed = True
+        if not self._closed:
+            self._sender.fail(err^)
+            self._closed = True
 
     def finish[I: Io](deinit self, mut io: I):
-        """Gracefully flushes end-of-stream marker and closes the SSE channel.
-        """
-        var s = self^
-        if (
-            not s._closed
-            and not s._slot[].aborted
-            and not s._slot[].channel.is_closed()
-        ):
-            var tok = s._ctx[].stop_source.token()
-            try:
-                io.async_op(
-                    s._slot[].channel.send(BodyEvent.end())
-                    | with_stop_token(tok)
-                )
-            except:
-                pass
-            s._slot[].channel.close()
-        s._closed = True
-        s._ctx[].unregister_stops()
-        s._released = True
-        H2BodySlot.release(s._slot)
-
-    def close(deinit self):
-        """Closes the SSE channel immediately and releases the producer `H2BodySlot` ref.
-        """
+        """Gracefully ends the SSE stream without blocking."""
+        _ = io
         var s = self^
         if not s._closed:
-            if not s._slot[].aborted and not s._slot[].channel.is_closed():
-                _ = s._slot[].channel.try_send(BodyEvent.end())
-                s._slot[].channel.close()
+            s._sender.close()
             s._closed = True
-        s._ctx[].unregister_stops()
-        s._released = True
-        H2BodySlot.release(s._slot)
+
+    def close(deinit self):
+        """Closes the SSE channel immediately."""
+        var s = self^
+        if not s._closed:
+            s._sender.close()
+            s._closed = True
 
 
 # ===-----------------------------------------------------------------------===#
-# Spawned Producer Task Support (WebIo.spawn_web_task + ShardStreamTracker)
+# Spawned Producer Task Support (`AnyIo.spawn_task` + `ShardStreamTracker`)
 # ===-----------------------------------------------------------------------===#
 
 
@@ -542,56 +375,26 @@ def _retain_tracker_ptr(
     return None
 
 
-def _create_sse_pair(
-    capacity: Int,
-    worker_opt: Optional[WorkerHandle],
+@inline(.always)
+def _select_sse_stops(
     parent_stop: StopToken,
-    var tracker: Optional[ShardStreamTracker],
-) -> Tuple[Sse, SseSender]:
-    var slot_alloc = alloc(Layout[H2BodySlot].single())
-    var slot = slot_alloc^.unsafe_leak()
+    mut tracker: Optional[ShardStreamTracker],
+) -> Tuple[StopToken, StopToken]:
+    """Selects `BodyChannel` stop token (`parent_stop`) + producer-scoped tracker stop token.
 
-    var ctx_alloc = alloc(Layout[_SseStreamCtx].single())
-    var ctx = ctx_alloc^.unsafe_leak()
-
-    var t_holder = MaybeUninit[Optional[ShardStreamTracker]](tracker^)
-    var tp_ptr = t_holder.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-
-    def _mk_ctx() {slot, worker_opt, imm tp_ptr} -> _SseStreamCtx:
-        return _SseStreamCtx(slot, worker_opt, tp_ptr.unsafe_take_pointee())
-
-    ctx.unsafe_write(init_with=_mk_ctx)
-    forget_deinit(t_holder^)
-
-    var ctx_opaque = ctx.unsafe_bitcast[NoneType]()
-    var cap = capacity if capacity > 0 else 16
-
-    def _mk_slot() {cap, ctx_opaque} -> H2BodySlot:
-        return H2BodySlot(
-            capacity=cap,
-            ctx=ctx_opaque,
-            on_consume_fn=None,
-            on_abort_fn=Optional[
-                def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None
-            ](_sse_on_abort),
-            free_slot_fn=Optional[
-                def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None
-            ](_sse_free_slot),
-        )
-
-    slot.unsafe_write(init_with=_mk_slot)
-    if parent_stop.stop_possible():
-        ctx[].arm_parent_stop(parent_stop)
-    if case .some(ref tr) = ctx[].tracker:
-        ctx[].arm_tracker_stop(
-            Pointer(to=tr).unsafe_mut_cast[True]()[].stop_token()
-        )
-
-    # slot starts with refcount=1 (for SseSender); BodyStream.from_h2_slot(..., retain=True) adds 1 -> refcount=2
-    var bstream = BodyStream.from_h2_slot(slot, retain=True)
-    var sse = Sse(Body.stream(bstream^))
-    var sender = SseSender(slot, ctx)
-    return (sse^, sender^)
+    `tracker.stop_token()` borrows `ShardStreamTracker`'s `StopSource`, which
+    is retained by `SseSender` and `_SseTaskBox` only while the producer is
+    alive — never by `BodyChannel` (which may outlive the producer and
+    `RouterService` while the consumer drains buffered chunks). Passing
+    `tracker.stop_token()` as `extra_stop` to `SseSender` guarantees zero
+    use-after-free while still waking blocked `send()` calls immediately on
+    `RouterService.on_shard_shutdown`.
+    """
+    if case .some(ref tr) = tracker:
+        var tr_tok = Pointer(to=tr).unsafe_mut_cast[True]()[].stop_token()
+        if tr_tok.stop_possible():
+            return (parent_stop.copy(), tr_tok^)
+    return (parent_stop.copy(), StopToken())
 
 
 struct Sse(Deinitable, IntoResponse, Movable):
@@ -616,8 +419,8 @@ struct Sse(Deinitable, IntoResponse, Movable):
             Bytes.from_static("no-cache"),
         )
         self._headers.append_validated(
-            HeaderId.CUSTOM,
-            Bytes.from_static("x-accel-buffering"),
+            HeaderId.X_ACCEL_BUFFERING,
+            Bytes(),
             Bytes.from_static("no"),
         )
 
@@ -633,10 +436,13 @@ struct Sse(Deinitable, IntoResponse, Movable):
             MutPointer[ShardStreamTracker, MutUntrackedOrigin]
         ] = None,
     ) -> Tuple[Sse, SseSender]:
-        """Creates an `(Sse, SseSender)` pair backed by `H2BodySlot`."""
-        return _create_sse_pair(
-            capacity, None, parent_stop, _retain_tracker_ptr(tracker)
+        """Creates an `(Sse, SseSender)` pair backed by Tier-1 `BodyChannel`."""
+        var retained = _retain_tracker_ptr(tracker)
+        var primary_stop, extra_stop = _select_sse_stops(parent_stop, retained)
+        var tx, body = BodyChannel.create(
+            capacity=capacity, stop_token=primary_stop
         )
+        return (Sse(body^), SseSender(tx^, extra_stop, retained^))
 
     @staticmethod
     def channel[
@@ -649,13 +455,13 @@ struct Sse(Deinitable, IntoResponse, Movable):
             MutPointer[ShardStreamTracker, MutUntrackedOrigin]
         ] = None,
     ) -> Tuple[Sse, SseSender]:
-        """Creates an `(Sse, SseSender)` pair bound to `io.worker()`."""
-        return _create_sse_pair(
-            capacity,
-            Optional(io.worker()),
-            parent_stop,
-            _retain_tracker_ptr(tracker),
+        """Creates an `(Sse, SseSender)` pair bound to `io`'s shard worker."""
+        var retained = _retain_tracker_ptr(tracker)
+        var primary_stop, extra_stop = _select_sse_stops(parent_stop, retained)
+        var tx, body = BodyChannel.open(
+            io, capacity=capacity, stop_token=primary_stop
         )
+        return (Sse(body^), SseSender(tx^, extra_stop, retained^))
 
     @staticmethod
     def spawn[
@@ -671,12 +477,15 @@ struct Sse(Deinitable, IntoResponse, Movable):
         ] = None,
         usable_stack_bytes: Int = 0,
     ) raises WebError -> Self:
-        """Spawns a tracked SSE producer fiber via `WebIo.spawn_web_task` with full `H2BodySlot` abort safety.
+        """Spawns a tracked SSE producer fiber via `AnyIo.spawn_task` with full `BodyChannel` abort safety.
         """
         var retained = _retain_tracker_ptr(tracker)
-        var sse, sender = _create_sse_pair(
-            capacity, Optional(io.worker()), parent_stop, retained.copy()
+        var primary_stop, extra_stop = _select_sse_stops(parent_stop, retained)
+        var tx, body = BodyChannel.open(
+            io, capacity=capacity, stop_token=primary_stop
         )
+        var sse = Sse(body^)
+        var sender = SseSender(tx^, extra_stop, retained.copy())
         var box_alloc = alloc(Layout[_SseTaskBox[F]].single())
         var box_ptr = box_alloc^.unsafe_leak()
 
@@ -710,7 +519,7 @@ struct Sse(Deinitable, IntoResponse, Movable):
 
         var wio = WebIo.from_io(io)
         try:
-            wio.spawn_web_task(
+            wio.spawn_task(
                 _sse_spawn_entry[F],
                 box_ptr.unsafe_bitcast[NoneType](),
                 wn_ptr,

@@ -5,16 +5,15 @@ from std.collections import Array, List, Span
 from std.memory import MutPointer, Pointer
 from std.reflection import reflect
 
-from perno.bytes import Bytes, BytesMut
-from perno.core.traits import Send
-from perno.io.traits import Io
-from perno_http.body import Body, BodyStream
-from perno_http.headers import (
-    HeaderId,
+from perno.bytes import Bytes, BytesMut, find_subslice, validate_utf8
+from perno.spi import Io, Send
+from perno_http import Body, BodyStream, HeaderId, StatusCode
+from perno_http.spi import (
+    ascii_eq_ignore_case,
+    trim_ows,
     validate_header_name,
     validate_header_value,
 )
-from perno_http.status import StatusCode
 from perno_web.error import Rejection, WebErrorCode
 from perno_web.extract import (
     FromRequest,
@@ -26,7 +25,6 @@ from perno_web.extract import (
     check_content_length_and_collect,
     parse_decimal_int,
     percent_decode_span,
-    validate_utf8,
 )
 
 
@@ -46,34 +44,15 @@ comptime MULTIPART_DEFAULT_MAX_FIELD_BYTES: Int = 1024 * 1024
 
 
 @inline(.always)
-def _fm_ascii_lower(b: UInt8) -> UInt8:
-    if b >= UInt8(ord("A")) and b <= UInt8(ord("Z")):
-        return b + 32
-    return b
-
-
-@inline(.always)
 def _fm_trim_ows[
     mut: Bool, //, origin: Origin[mut=mut]
 ](sp: Span[UInt8, origin]) -> Span[UInt8, origin]:
-    var s = 0
-    var e = len(sp)
-    while s < e and (sp[s] == 0x20 or sp[s] == 0x09):
-        s += 1
-    while e > s and (sp[e - 1] == 0x20 or sp[e - 1] == 0x09):
-        e -= 1
-    return sp.unsafe_subspan(offset=s, length=e - s)
+    return trim_ows(sp)
 
 
 @inline(.always)
 def _eq_ascii_lower(sp: Span[UInt8, _], lower: StaticString) -> Bool:
-    var lb = lower.as_bytes()
-    if len(sp) != len(lb):
-        return False
-    for i in range(len(lb)):
-        if _fm_ascii_lower(sp[i]) != lb[i]:
-            return False
-    return True
+    return ascii_eq_ignore_case(sp, lower)
 
 
 def is_form_content_type(ct: Span[UInt8, _]) -> Bool:
@@ -600,29 +579,19 @@ struct MultipartEvent(Deinitable, Movable):
         return self.meta.unsafe_take()
 
 
+@inline(.always)
 def _find_subslice(
     haystack: Span[UInt8, _], needle: Span[UInt8, _], start: Int = 0
 ) -> Int:
-    var hlen = len(haystack)
-    var nlen = len(needle)
-    if nlen == 0:
-        return start
-    if hlen < start + nlen:
+    if start <= 0:
+        return find_subslice(haystack, needle)
+    if start > len(haystack):
         return -1
-    var limit = hlen - nlen
-    var first = needle[0]
-    var i = start
-    while i <= limit:
-        if haystack[i] == first:
-            var ok = True
-            for j in range(1, nlen):
-                if haystack[i + j] != needle[j]:
-                    ok = False
-                    break
-            if ok:
-                return i
-        i += 1
-    return -1
+    var idx = find_subslice(
+        haystack.unsafe_subspan(offset=start, length=len(haystack) - start),
+        needle,
+    )
+    return start + idx if idx >= 0 else -1
 
 
 def _parse_content_disposition(

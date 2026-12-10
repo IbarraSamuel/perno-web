@@ -1,7 +1,7 @@
 """Example 4: Static File Serving (`ServeDir`, `ETag`, `Range`, traversal defense) & Pure-Mojo Compression."""
 
 from std.memory import MutPointer, Pointer
-from std.os import makedirs, remove, rmdir
+from std.os import remove, rmdir
 from std.os.path import exists
 from std.testing import assert_equal, assert_true
 
@@ -16,7 +16,7 @@ from perno import (
     run,
 )
 from perno.bytes import Bytes
-from perno.proactor import DefaultProactor
+from perno.spi import DefaultProactor, EagerIo, create_dir
 from perno.service import Service
 from perno_http import (
     Body,
@@ -93,7 +93,8 @@ def main() raises:
     var full_text = sample_content + sample_content + sample_content
 
     if not exists(root):
-        makedirs(root)
+        var io0 = EagerIo()
+        create_dir(io0, root)
     with open(sample_file, "w") as f:
         f.write(full_text)
 
