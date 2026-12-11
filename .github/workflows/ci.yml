@@ -191,6 +191,9 @@ jobs:
       - name: Runnable examples compilation & execution
         run: bash "$RUNNER_TEMP/ci-run.sh" error "${{ matrix.os }}/test-examples" pixi run test-examples
 
+      - name: Benchmark suite compile check (test-bench-build)
+        run: bash "$RUNNER_TEMP/ci-run.sh" error "${{ matrix.os }}/test-bench-build" pixi run test-bench-build
+
       - name: Precompiled .mojoc isolated consumer tests (alloc_spy == 0)
         run: bash "$RUNNER_TEMP/ci-run.sh" error "${{ matrix.os }}/test-mojoc" pixi run test-mojoc
 
@@ -727,6 +730,9 @@ jobs:
 
       - name: Runnable optional companion example (examples/mojn_companion.mojo)
         run: pixi run -e mojn test-mojn-examples
+
+      - name: Optional Mojn benchmark compile check (test-mojn-bench-build)
+        run: pixi run -e mojn test-mojn-bench-build
 
       - name: Isolated .mojoc consumer & alloc_spy == 0 (perno_web_mojn)
         run: pixi run -e mojn test-mojoc-mojn

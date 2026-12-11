@@ -65,6 +65,7 @@ mojn = { git = "https://github.com/IbarraSamuel/mojn", rev = "b9a3fe647d0677ddf4
 [feature.mojn.tasks]
 build-mojn-package = { cmd = "sh -c 'mkdir -p package && mojo precompile --Werror -I package perno_web_mojn/perno_web_mojn -o package/perno_web_mojn.mojoc'", depends-on = ["build-package"] }
 test-mojn-examples = "sh -c 'set -e; for f in examples/mojn_*.mojo; do if [ -f \"$f\" ]; then mojo run --Werror -I . -I perno_web_mojn \"$f\" && mojo build --Werror -O2 -I . -I perno_web_mojn \"$f\" -o /tmp/perno_web_mojn_ex_bin && /tmp/perno_web_mojn_ex_bin && rm -f /tmp/perno_web_mojn_ex_bin; fi; done'"
+test-mojn-bench-build = "sh -c 'set -e; mojo build --Werror -O1 -I . -I perno_web_mojn bench/bench_perno_web_mojn.mojo -o /tmp/perno_web_mojn_bench_chk; rm -f /tmp/perno_web_mojn_bench_chk'"
 test-mojn = { cmd = "sh -c 'set -e; mojo run --Werror -I . -I perno_web_mojn tests/test_perno_web_mojn.mojo; mojo build --Werror -O2 -I . -I perno_web_mojn tests/test_perno_web_mojn.mojo -o /tmp/perno_web_test_mojn && if [ \"$(uname -s)\" = \"Darwin\" ]; then PERNO_REQUIRE_ALLOC_SPY=1 DYLD_INSERT_LIBRARIES=/tmp/libperno_web_alloc_spy.dylib /tmp/perno_web_test_mojn; else PERNO_REQUIRE_ALLOC_SPY=1 LD_PRELOAD=/tmp/libperno_web_alloc_spy.so /tmp/perno_web_test_mojn; fi && rm -f /tmp/perno_web_test_mojn'", depends-on = ["build-alloc-spy"] }
 test-mojoc-mojn = { cmd = "sh -c 'set -e; REPO_DIR=\"$(pwd)\"; TMP_DIR=\"/tmp/perno_web_mojn_mojoc_user_test\"; rm -rf \"$TMP_DIR\"; mkdir -p \"$TMP_DIR/package\"; cp \"$REPO_DIR/package/perno_web_mojn.mojoc\" \"$TMP_DIR/package/perno_web_mojn.mojoc\"; cp \"$REPO_DIR/package/perno_web.mojoc\" \"$TMP_DIR/package/perno_web.mojoc\"; cp \"$REPO_DIR/.pixi/envs/mojn/lib/mojo/mojn.mojoc\" \"$TMP_DIR/package/mojn.mojoc\"; cp \"$REPO_DIR/.pixi/envs/mojn/lib/mojo/perno_http.mojoc\" \"$TMP_DIR/package/perno_http.mojoc\"; cp \"$REPO_DIR/.pixi/envs/mojn/lib/mojo/perno_tls.mojoc\" \"$TMP_DIR/package/perno_tls.mojoc\"; cp \"$REPO_DIR/.pixi/envs/mojn/lib/mojo/perno.mojoc\" \"$TMP_DIR/package/perno.mojoc\"; cp \"$REPO_DIR/tests/test_mojoc_mojn_consumer.mojo\" \"$TMP_DIR/consumer.mojo\"; cd \"$TMP_DIR\"; mojo run --Werror -I \"$TMP_DIR/package\" \"$TMP_DIR/consumer.mojo\"; mojo build --Werror -O3 -I \"$TMP_DIR/package\" \"$TMP_DIR/consumer.mojo\" -o \"$TMP_DIR/consumer_bin\"; if [ \"$(uname -s)\" = \"Darwin\" ]; then PERNO_REQUIRE_ALLOC_SPY=1 DYLD_INSERT_LIBRARIES=/tmp/libperno_web_alloc_spy.dylib \"$TMP_DIR/consumer_bin\"; else PERNO_REQUIRE_ALLOC_SPY=1 LD_PRELOAD=/tmp/libperno_web_alloc_spy.so \"$TMP_DIR/consumer_bin\"; fi; rm -rf \"$TMP_DIR\"'", depends-on = ["build-mojn-package", "build-alloc-spy"] }
 test-mojn-pixi-build = """sh -eu -c '
@@ -229,6 +230,7 @@ test-compile-fail = "mojo run --Werror -I . tests/compile_fail/runner.mojo"
 test-cross = "mojo run --Werror -I . tests/test_cross_compile.mojo"
 test-docs = "mojo run --Werror -I . tests/test_docs.mojo"
 test-examples = "sh -c 'set -e; for f in examples/*.mojo; do case \"$f\" in examples/mojn_*.mojo) continue ;; esac; if [ -f \"$f\" ]; then mojo run --Werror -I . \"$f\" && mojo build --Werror -O2 -I . \"$f\" -o /tmp/perno_web_ex_bin && /tmp/perno_web_ex_bin && rm -f /tmp/perno_web_ex_bin; fi; done'"
+test-bench-build = "sh -c 'set -e; for f in bench/bench_perno_web.mojo bench/bench_perno_http_baseline.mojo bench/bench_ws_echo.mojo; do mojo build --Werror -O1 -I . \"$f\" -o /tmp/perno_web_bench_chk; rm -f /tmp/perno_web_bench_chk; done'"
 test-prelude = """sh -eu -c '
 ! awk "/^from / { f=1 } f { if (\\$0 !~ / as _/) print } /\\)/ { f=0 }" perno_web/__init__.mojo | grep -qE "\\b(RadixTree|WsFrameCodec|DeflateEncoder|GzipDecoder|MultipartParser|PathSecurity|PathParams|ResponseScratchPool|WebSocketUpgradeHandler|WebLimitsConfig)\\b"
 count=$(awk "
@@ -409,4 +411,4 @@ test -f "$TMP_DIR/.pixi/envs/default/ssl/cert.pem" -o -f "$TMP_DIR/.pixi/envs/de
 "$PIXI_BIN" run mojo build --Werror -O3 main.mojo -o "$TMP_DIR/consumer_bin"
 "$TMP_DIR/consumer_bin"
 '"""
-test-all = { depends-on = ["test", "test-compile-fail", "test-cross", "test-docs", "test-prelude", "test-examples", "test-mojoc"] }
+test-all = { depends-on = ["test", "test-compile-fail", "test-cross", "test-docs", "test-prelude", "test-examples", "test-bench-build", "test-mojoc"] }

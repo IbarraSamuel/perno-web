@@ -13,29 +13,24 @@ Modes:
 """
 
 from std.atomic import Atomic, Ordering
-from std.collections import Array, List, Span
+from std.collections import List, Span
+from std.ffi import c_int, external_call
 from std.memory import MutOpaquePointer, MutPointer, Pointer
 from std.sys.arg import argv
 from std.time import sleep
 
-from perno import FiberIo, SockAddr, StopToken
+from perno import FiberIo, Runtime, RuntimeConfig, SockAddr, StopToken
 from perno.bytes import Bytes, BytesMut
-from perno.core.traits import Send
-from perno.io.traits import Io
-from perno.proactor import DefaultProactor
-from perno.sched.runtime import Runtime, RuntimeConfig
-from perno.service import Service
-from perno.sys.thread import Thread
+from perno.service import Service, SharedMakeService
+from perno.spi import DefaultProactor, Io, Send
 from perno_http import (
     Body,
     HeaderId,
     HttpError,
     HttpServer,
-    Method,
     Request,
     Response,
     ServerConfig,
-    SharedMakeService,
     StatusCode,
     UpgradeHandler,
     UpgradedIo,
@@ -50,11 +45,7 @@ from perno_tls import (
 )
 from perno_web import WsConfig, WsMessage
 from perno_web.spi import (
-    WS_OPCODE_BINARY,
-    WS_OPCODE_CLOSE,
-    WS_OPCODE_PING,
     WS_OPCODE_PONG,
-    WS_OPCODE_TEXT,
     WsFrameCodec,
     compute_ws_accept,
 )
@@ -62,6 +53,64 @@ from perno_web.spi import (
 
 comptime HELLO_BODY: StaticString = "Hello, World!"
 comptime W4_BODY: StaticString = "perno-bench:v1"
+
+comptime _BenchThreadFn = def(
+    MutOpaquePointer[MutUntrackedOrigin]
+) thin -> MutOpaquePointer[MutUntrackedOrigin]
+
+
+struct _BenchThread(Movable):
+    """Minimal POSIX `pthread_t` wrapper for benchmark ready-file notification.
+    """
+
+    var _handle: UInt
+    var _active: Bool
+
+    def __init__(out self):
+        self._handle = 0
+        self._active = False
+
+    def __init__(out self, *, deinit move: Self):
+        self._handle = move._handle
+        self._active = move._active
+
+    @staticmethod
+    def spawn(
+        entry: _BenchThreadFn, arg: MutOpaquePointer[MutUntrackedOrigin]
+    ) raises -> Self:
+        var t = Self()
+        var h: UInt = 0
+        var null_attr = Optional[MutOpaquePointer[MutUntrackedOrigin]]()
+        var rc = external_call["pthread_create", c_int](
+            Pointer(to=h), null_attr, entry, arg
+        )
+        if rc != 0:
+            raise Error(t"pthread_create failed with code {rc}")
+        t._handle = h
+        t._active = True
+        return t^
+
+    def join(mut self) -> Int32:
+        if not self._active:
+            return 0
+        self._active = False
+        var null_ret = Optional[
+            MutPointer[
+                Optional[MutOpaquePointer[MutUntrackedOrigin]],
+                MutUntrackedOrigin,
+            ]
+        ]()
+        return external_call["pthread_join", c_int](self._handle, null_ret)
+
+    def __deinit__(deinit self):
+        if self._active:
+            var null_ret = Optional[
+                MutPointer[
+                    Optional[MutOpaquePointer[MutUntrackedOrigin]],
+                    MutUntrackedOrigin,
+                ]
+            ]()
+            _ = external_call["pthread_join", c_int](self._handle, null_ret)
 
 
 @inline(.always)
@@ -80,8 +129,7 @@ def _w1_handler(var req: Request) -> Response:
 
 
 def _w2_handler(var req: Request) -> Response:
-    var p = req.uri.path()
-    var ps = p.as_span()
+    var ps = req.uri.path_span()
     var prefix = "/api/v1/orgs/".as_bytes()
     if len(ps) <= len(prefix):
         _ = req^
@@ -124,8 +172,7 @@ def _w2_handler(var req: Request) -> Response:
     var org_sp = ps.unsafe_subspan(offset=org_start, length=org_end - org_start)
     var id_sp = ps.unsafe_subspan(offset=id_start, length=id_end - id_start)
     var act_val = StaticString("false")
-    if case .some(q) = req.uri.query():
-        var qs = q.as_span()
+    if case .some(qs) = req.uri.query_span():
         var qstr = StringSpan(unsafe_from_utf8=qs)
         if qstr.find("active=true") is not None:
             act_val = "true"
@@ -229,24 +276,24 @@ struct _W4Service(Copyable, Deinitable, Movable, Send, Service):
         )
         resp.headers.append_validated(HeaderId.X_REQUEST_ID, Bytes(), rid^)
         resp.headers.append_validated(
-            HeaderId.CUSTOM,
-            Bytes.from_static("x-content-type-options"),
+            HeaderId.X_CONTENT_TYPE_OPTIONS,
+            Bytes(),
             Bytes.from_static("nosniff"),
         )
         resp.headers.append_validated(
-            HeaderId.CUSTOM,
-            Bytes.from_static("x-frame-options"),
+            HeaderId.X_FRAME_OPTIONS,
+            Bytes(),
             Bytes.from_static("DENY"),
         )
         resp.headers.append_validated(
-            HeaderId.CUSTOM,
-            Bytes.from_static("referrer-policy"),
+            HeaderId.REFERRER_POLICY,
+            Bytes(),
             Bytes.from_static("no-referrer"),
         )
         if self.is_tls:
             resp.headers.append_validated(
-                HeaderId.CUSTOM,
-                Bytes.from_static("strict-transport-security"),
+                HeaderId.STRICT_TRANSPORT_SECURITY,
+                Bytes(),
                 Bytes.from_static("max-age=31536000; includeSubDomains"),
             )
         return resp^
@@ -462,7 +509,7 @@ def main() raises:
             Pointer(to=bound_addr).unsafe_origin_cast[MutUntrackedOrigin](),
             ready_file,
         )
-        var th = Thread.spawn(
+        var th = _BenchThread.spawn(
             _ready_watcher_entry,
             Pointer(to=watch_arg)
             .unsafe_bitcast[NoneType]()

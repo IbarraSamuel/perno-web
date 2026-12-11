@@ -32,6 +32,7 @@ Activate the isolated `[feature.mojn]` Pixi environment:
 ```bash
 pixi run -e mojn test-mojn            # Unit, DST, static lint guard & alloc_spy == 0
 pixi run -e mojn test-mojn-examples   # Run & compile examples/mojn_companion.mojo (--Werror)
+pixi run -e mojn test-mojn-bench-build # Compile-check bench/bench_perno_web_mojn.mojo (--Werror)
 pixi run -e mojn test-mojoc-mojn      # Isolated precompiled perno_web_mojn.mojoc consumer + alloc_spy == 0
 pixi run -e mojn test-mojn-pixi-build # Fresh temp perno-web-mojn pixi-build-mojo consumer
 pixi run -e mojn test-mojn-asan       # ASan + LSan

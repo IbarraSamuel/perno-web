@@ -177,11 +177,36 @@ EOF
   cat "$CERT_DIR/leaf.crt" "$CERT_DIR/ca.crt" > "$CERT_DIR/chain.crt"
 }
 
+HAS_MOJN_BENCH=0
+
 build_all() {
   echo "--- Building release benchmark binaries ---"
   mojo build --Werror -O3 -I . bench/bench_perno_web.mojo -o "$BIN_DIR/bench_perno_web"
   mojo build --Werror -O3 -I . bench/bench_perno_http_baseline.mojo -o "$BIN_DIR/bench_perno_http_baseline"
   mojo build --Werror -O3 -I . bench/bench_ws_echo.mojo -o "$BIN_DIR/bench_ws_echo"
+
+  # Build optional Mojn[T] W3 benchmark strictly inside isolated `-e mojn` env
+  # (keeps default & `[feature.bench]` environments 100% `mojn`-free).
+  if [ -f "$REPO_DIR/bench/bench_perno_web_mojn.mojo" ]; then
+    local pixi_bin="${PIXI_EXE:-$(command -v pixi 2>/dev/null || true)}"
+    if [ -n "$pixi_bin" ]; then
+      if (
+        PATH="${PATH#$REPO_DIR/.pixi/envs/bench/bin:}"
+        PATH="${PATH#$REPO_DIR/.pixi/envs/default/bin:}"
+        export PATH
+        unset PIXI_PROJECT_MANIFEST PIXI_PROJECT_NAME PIXI_PROJECT_ROOT PIXI_PROJECT_VERSION \
+              PIXI_WORKSPACE_MANIFEST PIXI_WORKSPACE_NAME PIXI_WORKSPACE_ROOT PIXI_WORKSPACE_VERSION \
+              PIXI_ENVIRONMENT_NAME PIXI_ENVIRONMENT_PLATFORMS PIXI_IN_SHELL PIXI_PROMPT \
+              CONDA_DEFAULT_ENV CONDA_PREFIX CONDA_SHLVL MODULAR_HOME
+        "$pixi_bin" run -e mojn mojo build --Werror -O3 -I . -I perno_web_mojn \
+          bench/bench_perno_web_mojn.mojo -o "$BIN_DIR/bench_perno_web_mojn"
+      ); then
+        HAS_MOJN_BENCH=1
+      else
+        echo "WARN: skipping optional perno-web-mojn W3 bench (failed to build in -e mojn)" >&2
+      fi
+    fi
+  fi
 
   if [ -n "$CARGO_BIN" ] && [ -n "$RUSTC_BIN" ]; then
     (cd bench/rust && RUSTC="$RUSTC_BIN" "$CARGO_BIN" build --release --target-dir "$WORK_DIR/rust-target")
@@ -304,6 +329,9 @@ launch_fw_server() {
       else
         start_server "$tag" "$cores" "$BIN_DIR/bench_perno_web" --mode "$mode"
       fi
+      ;;
+    perno-web-mojn)
+      start_server "$tag" "$cores" "$BIN_DIR/bench_perno_web_mojn" --mode "$mode"
       ;;
     perno-http)
       if [ -n "$cert" ]; then
@@ -502,6 +530,20 @@ PY
     stop_server
   done
 
+  # Smoke test optional Mojn[T] W3 server if built
+  if [ "$HAS_MOJN_BENCH" -eq 1 ]; then
+    echo "-- Smoke: perno-web-mojn (W3) --"
+    launch_fw_server "perno-web-mojn" "smoke_w3_perno-web-mojn" 1 "server-w3"
+    local r3_mojn
+    r3_mojn="$(curl -fsS --http1.1 -X POST -H "Content-Type: application/json" -d "$payload" "http://127.0.0.1:${SRV_PORT}/api/v1/echo")"
+    python - "$r3_mojn" <<'PY'
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["id"] == 42 and d["name"] == "perno-web" and d["active"] is True and d["ok"] is True, ("perno-web-mojn", d)
+PY
+    stop_server
+  fi
+
   # Smoke test bench_perno_web open-loop client on W1
   launch_fw_server "perno-web" "smoke_ol" 1 "server-w1"
   local ol_out
@@ -546,8 +588,17 @@ run_w2() {
 run_w3() {
   echo "=== W3: JSON Request + Response Round-Trip ==="
   local payload='{"id":42,"name":"perno-web","active":true,"score":99.5}'
+  local w3_fws=("perno-web")
+  if [ "$HAS_MOJN_BENCH" -eq 1 ]; then
+    w3_fws+=("perno-web-mojn")
+  fi
+  for fw in $(frameworks_list); do
+    if [ "$fw" != "perno-web" ]; then
+      w3_fws+=("$fw")
+    fi
+  done
   for cores in 1 "$MULTI_CORES"; do
-    for fw in $(frameworks_list); do
+    for fw in "${w3_fws[@]}"; do
       local tag="w3_${fw}_${cores}c"
       launch_fw_server "$fw" "$tag" "$cores" "server-w3"
       run_http_saturation "$tag" "$cores" "http://127.0.0.1:${SRV_PORT}/api/v1/echo" "POST" "$payload" 64
@@ -609,18 +660,19 @@ generate_report() {
 import re, sys
 txt = open(sys.argv[1]).read()
 pins = []
-for pkg in ("perno", "perno-tls", "perno-http"):
+for pkg in ("perno", "perno-tls", "perno-http", "mojn"):
     m = re.search(rf'^{pkg}\s*=\s*\{{[^}}]*rev\s*=\s*"([0-9a-f]+)"', txt, re.M)
     if m:
-        pins.append(f"{pkg}@{m.group(1)[:12]} ({m.group(1)})")
+        label = f"optional {pkg}" if pkg == "mojn" else pkg
+        pins.append(f"{label}@{m.group(1)[:12]} ({m.group(1)})")
 print("; ".join(pins))
 PY
 )"
-  python - "$LOG_DIR" "$REPORT" "$HW_MODEL" "$RAM_DETAIL" "$OS_DETAIL" "$MOJO_VER" "$RUST_VER" "$GO_VER" "$PY_VER" "$FASTAPI_VER" "$OSSL_VER" "$WRK_VER" "$OHA_VER" "$H2LOAD_VER" "$P_CORES" "$MULTI_CORES" "$WARMUP_SECS" "$MEASURE_SECS" "$OPEN_LOOP_RATE" "$INCLUDE_PYTHON" "$stack_pins" <<'PY'
+  python - "$LOG_DIR" "$REPORT" "$HW_MODEL" "$RAM_DETAIL" "$OS_DETAIL" "$MOJO_VER" "$RUST_VER" "$GO_VER" "$PY_VER" "$FASTAPI_VER" "$OSSL_VER" "$WRK_VER" "$OHA_VER" "$H2LOAD_VER" "$P_CORES" "$MULTI_CORES" "$WARMUP_SECS" "$MEASURE_SECS" "$OPEN_LOOP_RATE" "$INCLUDE_PYTHON" "$stack_pins" "$HAS_MOJN_BENCH" <<'PY'
 import json, os, re, sys
 
 (log_dir, report_path, hw, ram_det, os_det, mojo_v, rust_v, go_v, py_v, fastapi_v, ossl_v,
- wrk_v, oha_v, h2l_v, p_cores, multi_cores, warmup_s, meas_s, ol_rate, inc_py, stack_pins) = sys.argv[1:]
+ wrk_v, oha_v, h2l_v, p_cores, multi_cores, warmup_s, meas_s, ol_rate, inc_py, stack_pins, has_mojn) = sys.argv[1:]
 
 fws = ["perno-web", "perno-http", "axum", "actix", "fiber", "nethttp"]
 if int(inc_py) == 1:
@@ -701,20 +753,28 @@ lines.append("pixi run -e bench bench-w5")
 lines.append("pixi run -e bench bench-all")
 lines.append("```\n")
 
-def add_http_section(title, prefix):
+def add_http_section(title, prefix, custom_rows=None):
     lines.append(f"## {title}\n")
     lines.append(f"| Framework | 1-Core RPS | {multi_cores}-Core RPS | Open-Loop p50 / p99 / p99.9 (µs) |")
     lines.append("| :--- | :---: | :---: | :---: |")
-    for fw in fws:
+    rows = custom_rows if custom_rows is not None else [(fw, f"`{fw}`") for fw in fws]
+    for fw, label in rows:
         r1 = parse_sat_rps(f"{prefix}_{fw}_1c")
         rm = parse_sat_rps(f"{prefix}_{fw}_{multi_cores}c")
         ol = parse_kv(os.path.join(log_dir, f"openloop_{prefix}_{fw}_{multi_cores}c.log"), "OPEN_LOOP")
-        lines.append(f"| `{fw}` | {fmt_rps(r1)} | {fmt_rps(rm)} | {fmt_ol(ol)} |")
+        lines.append(f"| {label} | {fmt_rps(r1)} | {fmt_rps(rm)} | {fmt_ol(ol)} |")
     lines.append("")
 
 add_http_section("2. W1 — 1-Route Plaintext (`GET /` -> `Hello, World!`, H1.1 Keep-Alive)", "w1")
 add_http_section("3. W2 — 50-Route Radix + Path-Param & Query Extraction (`GET /api/v1/orgs/{org}/users/{id}?active=true`)", "w2")
-add_http_section("4. W3 — JSON Request + Response Round-Trip (`POST /api/v1/echo`)", "w3")
+
+w3_rows = [("perno-web", "`perno-web` (`Json[T]`)")]
+if int(has_mojn) == 1 or parse_sat_rps("w3_perno-web-mojn_1c") is not None:
+    w3_rows.append(("perno-web-mojn", "`perno-web-mojn` (`Mojn[T]`)"))
+for fw in fws:
+    if fw != "perno-web":
+        w3_rows.append((fw, f"`{fw}`"))
+add_http_section("4. W3 — JSON Request + Response Round-Trip (`POST /api/v1/echo`)", "w3", custom_rows=w3_rows)
 
 lines.append("## 5. W4 — Stacked Middleware (`State` + `RequestId` + Security Headers) over H1.1 & H2 TLS 1.3\n")
 lines.append(f"| Framework | H1.1 1-Core RPS | H1.1 {multi_cores}-Core RPS | H1.1 Open-Loop p50/p99/p99.9 (µs) | H2 TLS 1.3 1-Core RPS | H2 TLS 1.3 {multi_cores}-Core RPS | H2 Open-Loop p50/p99/p99.9 (µs) |")
@@ -752,6 +812,7 @@ lines.append("## 7. Honest Protocol & Architectural Notes\n")
 lines.append("- **Go `fiber` (`fasthttp`) HTTP/1.1-only scope:** `fiber` is built on `fasthttp` which only supports HTTP/1.1 (no HTTP/2 framing or ALPN `h2`) and reuses mutable non-owning slices invalidated after handler return. Therefore `fiber` is transparently marked `N/A (H1.1-only)` on W4 H2 TLS 1.3.")
 lines.append("- **macOS vs. Linux `SO_REUSEPORT`:** On macOS Apple Silicon (no kernel `SO_REUSEPORT` round-robin load balancing), `perno-http`/`perno-web` Shard 0 accepts connections and hands off FDs across P-core shards via lock-free SPSC rings, whereas on Linux each shard binds independently with `SO_REUSEPORT` and `taskset` isolates server cores from load-generator cores.")
 lines.append("- **`perno-web` vs. `perno-http` baseline:** `perno-http` represents the raw zero-overhead HTTP/1.1 + HTTP/2 server baseline without radix tree dispatch, typed extractors, or middleware layers, allowing direct measurement of `perno-web` abstraction cost.")
+lines.append("- **W3 `perno-web` (`Json[T]`) vs. `perno-web-mojn` (`Mojn[T]`):** `perno-web` (`Json[T]`) uses the zero-dependency built-in pure-Mojo JSON engine (`MaybeUninit[T]`, borrowed `Span` key matching, Eisel-Lemire/Dragonbox, 16-byte SIMD string escaping, pooled `ResponseScratchPool`). `perno-web-mojn` (`Mojn[T]`) is the strictly opt-in sibling package backed by `mojn` v0.3 (`ByteBufferSink` over `ResponseScratchPool`, `Mode.strict`, `ParseLimits.web`, deterministic `io_fill_random` seeding), built exclusively under `pixi run -e mojn` so core `perno-web` and `[feature.bench]` remain 100% `mojn`-free.")
 
 with open(report_path, "w") as f:
     f.write("\n".join(lines) + "\n")

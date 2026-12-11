@@ -18,17 +18,23 @@ Client mode (open-loop latency via HdrLatencyHistogram):
 """
 
 from std.atomic import Atomic, Ordering
+from std.ffi import c_int, external_call
 from std.memory import MutOpaquePointer, MutPointer, Pointer
 from std.sys.arg import argv
 from std.time import perf_counter_ns, sleep
 
-from perno import Duration, FiberIo, IoGroup, SockAddr, run
+from perno import (
+    Duration,
+    FiberIo,
+    IoGroup,
+    Runtime,
+    RuntimeConfig,
+    SockAddr,
+    run,
+)
 from perno.bytes import Bytes
-from perno.core.traits import Send
-from perno.introspect.metrics import HdrLatencyHistogram
-from perno.proactor import DefaultProactor
-from perno.sched.runtime import Runtime, RuntimeConfig
-from perno.sys.thread import Thread
+from perno.introspect import HdrLatencyHistogram
+from perno.spi import DefaultProactor, Send
 from perno_http import (
     Body,
     ClientBuilder,
@@ -49,9 +55,9 @@ from perno_tls import (
     TlsConfig,
     TlsConnector,
     TlsProtocolPreset,
+    TlsServerConfig,
     TlsVerifyMode,
 )
-from perno_tls.config import TlsServerConfig
 from perno_web import (
     App,
     Json,
@@ -59,14 +65,72 @@ from perno_web import (
     Query,
     RequestIdLayer,
     SecurityHeadersLayer,
-    State,
+    StateRef,
     WebSocket,
     WebSocketUpgrade,
 )
-from perno_web.spi import WebIo, WebStackLayer, serve_on_runtime
+from perno_web.spi import WebIo, serve_on_runtime
 
 
 comptime HELLO_BODY: StaticString = "Hello, World!"
+
+comptime _BenchThreadFn = def(
+    MutOpaquePointer[MutUntrackedOrigin]
+) thin -> MutOpaquePointer[MutUntrackedOrigin]
+
+
+struct _BenchThread(Movable):
+    """Minimal POSIX `pthread_t` wrapper for benchmark ready-file notification.
+    """
+
+    var _handle: UInt
+    var _active: Bool
+
+    def __init__(out self):
+        self._handle = 0
+        self._active = False
+
+    def __init__(out self, *, deinit move: Self):
+        self._handle = move._handle
+        self._active = move._active
+
+    @staticmethod
+    def spawn(
+        entry: _BenchThreadFn, arg: MutOpaquePointer[MutUntrackedOrigin]
+    ) raises -> Self:
+        var t = Self()
+        var h: UInt = 0
+        var null_attr = Optional[MutOpaquePointer[MutUntrackedOrigin]]()
+        var rc = external_call["pthread_create", c_int](
+            Pointer(to=h), null_attr, entry, arg
+        )
+        if rc != 0:
+            raise Error(t"pthread_create failed with code {rc}")
+        t._handle = h
+        t._active = True
+        return t^
+
+    def join(mut self) -> Int32:
+        if not self._active:
+            return 0
+        self._active = False
+        var null_ret = Optional[
+            MutPointer[
+                Optional[MutOpaquePointer[MutUntrackedOrigin]],
+                MutUntrackedOrigin,
+            ]
+        ]()
+        return external_call["pthread_join", c_int](self._handle, null_ret)
+
+    def __deinit__(deinit self):
+        if self._active:
+            var null_ret = Optional[
+                MutPointer[
+                    Optional[MutOpaquePointer[MutUntrackedOrigin]],
+                    MutUntrackedOrigin,
+                ]
+            ]()
+            _ = external_call["pthread_join", c_int](self._handle, null_ret)
 
 
 @fieldwise_init
@@ -80,16 +144,21 @@ struct ActiveQuery(Defaultable, Deinitable, Movable):
     var active: Bool
 
 
+# Non-Defaultable JSON DTOs (Wave 1 `MaybeUninit[T]` reflection serde).
 @fieldwise_init
-struct EchoReq(Defaultable, Deinitable, Movable):
+struct EchoReq(Deinitable, Movable):
     var id: Int
     var name: String
     var active: Bool
     var score: Float64
 
+    @inline(.always)
+    def into_resp(deinit self) -> EchoResp:
+        return EchoResp(self.id, self.name^, self.active, self.score, True)
+
 
 @fieldwise_init
-struct EchoResp(Defaultable, Deinitable, Movable):
+struct EchoResp(Deinitable, Movable):
     var id: Int
     var name: String
     var active: Bool
@@ -117,19 +186,11 @@ def _w2_target(var p: Path[OrgUserPath], var q: Query[ActiveQuery]) -> String:
 
 
 def _w3_echo(var body: Json[EchoReq]) -> Json[EchoResp]:
-    return Json(
-        EchoResp(
-            body.value.id,
-            body.value.name.copy(),
-            body.value.active,
-            body.value.score,
-            True,
-        )
-    )
+    return Json(body^.into_value().into_resp())
 
 
-def _w4_item(var st: State[AppBanner]) -> String:
-    return String(st.value.service, ":v", st.value.version)
+def _w4_item(var st: StateRef[AppBanner]) -> String:
+    return String(st.get().service, ":v", st.get().version)
 
 
 def _w5_ws(var ws: WebSocketUpgrade) -> Response:
@@ -318,7 +379,7 @@ def _run_server_mode(
             Pointer(to=bound_addr).unsafe_origin_cast[MutUntrackedOrigin](),
             ready_file,
         )
-        var th = Thread.spawn(
+        var th = _BenchThread.spawn(
             _ready_watcher_entry,
             Pointer(to=watch_arg)
             .unsafe_bitcast[NoneType]()
@@ -332,7 +393,7 @@ def _run_server_mode(
             Pointer(to=ready).unsafe_origin_cast[MutUntrackedOrigin]()
         )
         if mode == "server-w4-h1" or mode == "server-w4-h2-tls":
-            var layer = WebStackLayer(RequestIdLayer(), SecurityHeadersLayer())
+            var layer = RequestIdLayer() | SecurityHeadersLayer()
             serve_on_runtime(
                 rt[],
                 app^,
@@ -395,6 +456,8 @@ def _build_client_config(
             )
         )
         b = b^.tls_connector(tc^)
+    else:
+        b = b^.no_tls()
     return b^
 
 

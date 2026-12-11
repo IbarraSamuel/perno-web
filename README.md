@@ -165,6 +165,7 @@ See **[`perno_web_mojn/README.md`](perno_web_mojn/README.md)** for full API deta
 | **[Compatibility & Packaging](docs/compatibility.md)** | Platform matrix, exact `==1.3.0.dev2026120805` & lockstep SHA policy, stability tiers, zero private upstream imports, optional `perno_web_mojn` isolation & `rattler-build`. |
 | **[Optional `perno_web_mojn` Companion](perno_web_mojn/README.md)** | Opt-in `mojn` v0.3 integration: `Mojn[T]`, `MojnPretty[T]`, safe non-trapping `MojnDoc` + RFC 6901 `query_pointer`, custom codecs (`JsonBytes`, `JsonInlineStr`, `JsonRaw`), `Mode.strict` + `ParseLimits.web` + `alloc_spy == 0`. |
 | **[Design Specification](DESIGN.md)** | Full acyclic module DAG, Phase 0–4 architecture & optional `perno_web_mojn` design. |
+| **[Comparative Benchmarks](bench/BENCHMARK_REPORT.md)** | W1–W5 throughput & open-loop latency vs. `perno-http`, Rust `axum`/`actix`, Go `fiber`/`net/http`, Python `fastapi`/`granian`, plus W3 `Json[T]` vs. `Mojn[T]`. |
 
 ---
 
@@ -190,6 +191,7 @@ pixi run test-prelude      # Tier-1 <= 55 symbols & zero SPI leak check
 pixi run test-compile-fail # Linear / Send / Tier-1 compile-fail safety guards
 pixi run test-docs         # Compile README.md, docs/*.md fenced snippets & core examples/*.mojo (mojn-free)
 pixi run test-examples     # Run and compile all core examples/*.mojo (mojn-free)
+pixi run test-bench-build  # Compile-check core bench/*.mojo (--Werror, mojn-free)
 pixi run test-asan         # ASan + UBSan (+ LSan on Linux)
 pixi run test-tsan         # TSan multi-shard & split concurrency
 pixi run test-mojoc        # Isolated precompiled .mojoc consumer + alloc_spy == 0
@@ -199,6 +201,7 @@ pixi run format            # Format perno_web, perno_web_mojn, tests, examples &
 # Optional perno_web_mojn companion environment (strictly isolated in [feature.mojn])
 pixi run -e mojn test-mojn            # Unit, DST, static lint guard & alloc_spy == 0
 pixi run -e mojn test-mojn-examples   # Run & compile examples/mojn_companion.mojo (--Werror)
+pixi run -e mojn test-mojn-bench-build # Compile-check bench/bench_perno_web_mojn.mojo (--Werror)
 pixi run -e mojn test-mojoc-mojn      # Isolated precompiled perno_web_mojn.mojoc consumer + alloc_spy == 0
 pixi run -e mojn test-mojn-pixi-build # Fresh temp perno-web-mojn pixi-build-mojo consumer
 pixi run -e mojn test-mojn-asan       # ASan + LSan on perno_web_mojn

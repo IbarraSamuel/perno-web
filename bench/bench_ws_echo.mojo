@@ -15,8 +15,8 @@ from std.time import perf_counter_ns
 
 from perno import Duration, FiberIo, IoGroup, SockAddr, TcpStream, run
 from perno.bytes import Bytes, BytesMut
-from perno.introspect.metrics import HdrLatencyHistogram
-from perno.proactor import DefaultProactor
+from perno.introspect import HdrLatencyHistogram
+from perno.spi import DefaultProactor
 from perno_web import WsConfig, WsMessage
 from perno_web.spi import WS_OPCODE_TEXT, WsFrameCodec
 
