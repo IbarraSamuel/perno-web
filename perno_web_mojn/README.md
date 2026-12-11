@@ -63,9 +63,9 @@ perno-web-mojn = { git = "https://github.com/IbarraSamuel/perno-web", rev = "<co
 
 ### 1. `Mojn[T]` & `MojnPretty[T, indent]`
 
-- Implement `FromRequest`, `IntoResponse`, and `PooledIntoResponse`.
+- Implement `FromRequest`, `IntoResponse`, `PooledIntoResponse`, and `OpenApiSchema` / `OpenApiInput` / `OpenApiOutput`.
 - Serialize directly into `perno_web`'s shard-local `ResponseScratchPool` (`perno.bytes.BytesMut`) via `_BytesMutSink` (`mojn.ByteBufferSink` over `BytesMut.{writable_spare_span, commit_written}`), achieving **`alloc_spy == 0`** in steady state (both direct pooled round-trips and live HTTP/1.1 keep-alive routed requests).
-- Support all `mojn` v0.3 schema attributes (`json_attr.*`), fieldless `__enum`, tagged `__union`, and `OneOf[...]`.
+- Support all `mojn` v0.3.1 schema attributes (`json_attr.*`), fieldless `__enum`, tagged `__union`, and `OneOf[...]`.
 
 ```mojo
 from perno_web import App
@@ -109,19 +109,57 @@ def _upsert_user(var body: Mojn[UserRecord]) -> MojnPretty[UserRecord, 2]:
 
 ### 3. Custom Codecs (`JsonBytes`, `JsonInlineStr[MAX_LEN]`, `JsonRaw`)
 
-All three implement `mojn.JsonSerializable` and `mojn.JsonDeserializable`:
+All three implement `mojn.JsonSerializable`, `mojn.JsonDeserializable`, `mojn.JsonSchemaOverride`, and `perno_web.spi.OpenApiSchema`:
 
-| Type | Wire Representation | Zero-Alloc Behavior |
-| :--- | :--- | :--- |
-| **`JsonBytes`** | RFC 4648 Base64 JSON string wrapping `perno.bytes.Bytes` | Stack-buffered zero-alloc Base64 encoding up to 384 raw bytes (512 Base64 chars); heap fallback for larger binary blobs; strict Base64 decode validation. |
-| **`JsonInlineStr[MAX_LEN]`** | Fixed-capacity UTF-8 JSON string | Zero-alloc decode directly into inline stack storage via `JsonDecoder.read_string_into`; rejects payloads exceeding `MAX_LEN` with `400 Bad Request`. |
-| **`JsonRaw`** | Validated verbatim raw JSON (`Bytes`) | Emits verbatim via `JsonSerializer.write_raw_json` without re-escaping; `JsonRaw.from_str(...)` validates syntax & depth before construction. |
+| Type | Wire Representation | OpenAPI 3.1 Leaf Schema | Zero-Alloc Behavior |
+| :--- | :--- | :--- | :--- |
+| **`JsonBytes`** | RFC 4648 Base64 JSON string wrapping `perno.bytes.Bytes` | `{"type":"string","contentEncoding":"base64"}` | Stack-buffered zero-alloc Base64 encoding up to 384 raw bytes (512 Base64 chars); heap fallback for larger binary blobs; strict Base64 decode validation. |
+| **`JsonInlineStr[MAX_LEN]`** | Fixed-capacity UTF-8 JSON string | `{"type":"string","maxLength":MAX_LEN}` | Zero-alloc decode directly into inline stack storage via `JsonDecoder.read_string_into`; rejects payloads exceeding `MAX_LEN` with `400 Bad Request`. |
+| **`JsonRaw`** | Validated verbatim raw JSON (`Bytes`) | `{}` | Emits verbatim via `JsonSerializer.write_raw_json` without re-escaping; `JsonRaw.from_str(...)` validates syntax & depth before construction. |
+
+### 4. OpenAPI 3.1 / JSON Schema Draft 2020-12 (`register_mojn_schema`)
+
+`Mojn[T]`, `MojnPretty[T, indent]`, `MojnDoc`, `MojnNdjson[T]`, `MojnNdjsonReader[T]`, `MojnNdjsonStream`, `MojnNdjsonResponse`, and `MojnJwtClaims[T]` automatically participate in `perno_web.openapi.OpenApiBuilder.from_app(app, ...)`:
+
+- Emits wire-accurate schemas via `mojn.write_json_schema[T]` directly into `BytesMut` (`_BytesMutSink`) and registers deduplicated components via `SchemaRegistry.register_raw_schema_str` with `ref_prefix = "#/components/schemas/<Key>/$defs/"` so recursive types and generic wrappers (`OneOf[...]`, `List[...]`) resolve cleanly.
+- Honors `@__annotation(json_attr.*)` (`camel_case`, `rename`, `alias` -> `x-aliases`, `default`, `skip`, `deny_unknown_fields`, `flatten`), fieldless `__enum`, tagged `__union` (`oneOf` + `discriminator`), `OneOf[*Ts]`, and `JsonSchemaOverride` codecs with zero `mojn` dependency in core `perno_web`.
+
+### 5. Streaming NDJSON (`MojnNdjson*`)
+
+Shares `perno_web.spi.{NdjsonLineReader, is_ndjson_content_type, WebLimitsConfig.ndjson_*}` with core `perno_web.stream`:
+
+- **`MojnNdjsonStream`** & **`MojnNdjsonReader[T]`**: lazy `FromRequest` streaming extractors decoding line-by-line via `mojn` (`Mode.strict`, `ParseLimits.web`, per-stream `fill_hash_seed(io)`, 1-based `ndjson line N:` diagnostics in `Rejection.detail`).
+- **`MojnNdjson[T]`**: materialized `FromRequest` + `PooledIntoResponse` (`alloc_spy == 0` steady state) + `OpenApiSchema`/`OpenApiInput`/`OpenApiOutput`.
+- **`MojnNdjsonSender[T]`** & **`MojnNdjsonResponse.{channel, spawn, spawn_ctx}`**: backpressured `BodyChannel` responders reclaiming `BytesMut` slabs (`alloc_spy == 0`) while following `Sse`'s rule against binding stack-pinned `TimeoutLayer` `StopToken`s into detached producer fibers (always use owned `{var ...}` captures in spawned producer closures).
+
+### 6. Zero-Crypto-Duplication JWT Claims (`MojnJwtClaims[T]` & `decode_jwt_claims[T]`)
+
+Delegates 100% of JWT cryptographic verification (`HS256`/`EdDSA`, `alg` allowlist, `exp`/`nbf`/`iat`, `iss`/`aud`, `kid` rotation) to `perno_web.auth.VerifiedJwt`, then decodes `verified.claims_bytes()` directly with `mojn.from_json[T, validate_utf8=True]`:
+
+```mojo
+from perno_web_mojn import MojnJwtClaims, OneOf, json_attr
+
+
+@__annotation(json_attr.camel_case)
+@fieldwise_init
+struct OidcClaims(Movable):
+    var sub: String
+    var tenant_id: String
+    var aud: OneOf[String, List[String]]
+
+
+def _me(var auth: MojnJwtClaims[OidcClaims]) -> String:
+    var c = auth^.into_claims()
+    return String(c.sub, "@", c.tenant_id)
+```
+
+Invalid claim payloads raise `401 Unauthorized` (`WebErrorCode.INVALID_TOKEN`) with `WWW-Authenticate: Bearer`, and `MojnJwtClaims[T]` automatically registers Bearer security metadata on OpenAPI 3.1 operations.
 
 ---
 
 ## Security Limits, Determinism & Error Mapping
 
-1. **Strict `WebLimitsConfig` Propagation:** Both `Mojn[T]` and `MojnDoc` enforce `is_json_content_type` (`application/json` or `+json`), `check_content_length_and_collect(..., parts.effective_json_limit())`, and `parts.limits.json_max_depth` via `ParseLimits.web(...)`.
+1. **Strict `WebLimitsConfig` Propagation:** `Mojn[T]` and `MojnDoc` enforce `is_json_content_type` (`application/json` or `+json`), `check_content_length_and_collect(..., parts.effective_json_limit())`, and `parts.limits.json_max_depth` via `ParseLimits.web(...)`. `MojnNdjson*` enforces `is_ndjson_content_type` (`application/x-ndjson`, `application/ndjson`, `application/jsonl`), `ndjson_max_line_bytes` **before `\n` arrives** (`413`), `ndjson_max_items` (`413`), and `ndjson_max_total_bytes` (`413`).
 2. **Deterministic HashDoS Seeding (`LD-5`):** `fill_hash_seed(io)` reads 8 bytes from `io.io_fill_random(...)` (never OS wall-clock or ambient globals), providing real CSPRNG seeding in production and bit-identical repeatability under `SimProactor` DST.
 3. **Deterministic HTTP Status Mapping (`map_json_error_to_rejection`):**
 

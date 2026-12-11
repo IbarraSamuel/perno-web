@@ -1,6 +1,6 @@
 # Getting Started with Perno-Web
 
-**Perno-Web** (`perno_web`) is a high-performance, zero-allocation core web framework in pure Mojo built on [`perno`](https://github.com/IbarraSamuel/perno) (`6a7602876f91839944de0cf213e66b7d03b66d2f`), [`perno-tls`](https://github.com/IbarraSamuel/perno-tls) (`120513f343a4ad521a07f4e10907510b23179f83`), and [`perno-http`](https://github.com/IbarraSamuel/perno-http) (`41347af2ba6754e33bddb348e4842d3b9912bd85`).
+**Perno-Web** (`perno_web`, **`0.2.0`**) is a high-performance, zero-allocation core web framework in pure Mojo built on [`perno`](https://github.com/IbarraSamuel/perno) (`f5f8a81c06da0c534202d2e49bf2502c3ac63f48`), [`perno-tls`](https://github.com/IbarraSamuel/perno-tls) (`f2f3fe24c94242913fb7079f05be439078c155a5`), and [`perno-http`](https://github.com/IbarraSamuel/perno-http) (`e06f7f60a8f7686701b723b983879ed337c7c00b`, including sibling `perno-compress` and `perno-ws`).
 
 > **Related Guides:** [README](../README.md) · [Architecture](architecture.md) · [Security](security.md) · [Compatibility](compatibility.md) · [Optional `perno_web_mojn`](../perno_web_mojn/README.md)
 
@@ -23,7 +23,7 @@ mojo = "==1.3.0.dev2026120805"
 perno-web = { git = "https://github.com/IbarraSamuel/perno-web", rev = "<commit-sha>" }
 ```
 
-`pixi install` compiles `perno_web.mojoc`, `perno_http.mojoc`, `perno_tls.mojoc`, and `perno.mojoc`, and resolves OpenSSL 3.x and `ca-certificates` automatically with **zero** `mojn` dependency. If you also want `mojn` v0.3 schema annotations, tagged unions, or `MojnDoc` + RFC 6901 `query_pointer`, see the optional [`perno_web_mojn`](../perno_web_mojn/README.md) companion package.
+`pixi install` compiles `perno_web.mojoc`, `perno_ws.mojoc`, `perno_compress.mojoc`, `perno_http.mojoc`, `perno_tls.mojoc`, and `perno.mojoc`, and resolves OpenSSL 3.x, `libzstd`, `libbrotli`, and `ca-certificates` automatically with **zero** `mojn` dependency. If you also want `mojn >=0.3.1,<0.4` schema annotations, tagged unions, wire-accurate OpenAPI JSON Schema emission, `MojnNdjson`, `MojnJwtClaims`, or `MojnDoc` + RFC 6901 `query_pointer`, see the optional [`perno_web_mojn`](../perno_web_mojn/README.md) companion package.
 
 ---
 
@@ -322,4 +322,61 @@ def main() raises:
     _ = app^
 ```
 
-See [`examples/`](../examples) for complete async servers covering `TestClient`, non-`Defaultable` JSON & `StateRef`, WebSockets (`close_timeout`, `into_split(io)`), SSE (`BodyChannel`), async TOCTOU-free `ServeDir` + streaming compression, live mTLS `TlsReloadHandle`, and optional [`examples/mojn_companion.mojo`](../examples/mojn_companion.mojo).
+---
+
+## 6. v0.2 Feature Facades (`openapi`, `security`, `auth`, `session`, `metrics`, `stream`)
+
+All v0.2 production batteries live in six allowlisted facades while keeping the root `perno_web` prelude at **55/55** (`+0` growth):
+
+- **`perno_web.openapi`**: `OpenApiBuilder.from_app(app, OpenApiInfo("My API", "0.2.0"))` generates OpenAPI 3.1.0 JSON at startup and mounts cached `GET /openapi.json` (`alloc_spy == 0`), plus opt-in CSP-hardened `OpenApiDocsRouter`.
+- **`perno_web.security`**: `TrustedProxyLayer` (default-deny CIDR allowlist, multi-header `Forwarded`/`X-Forwarded-For` peeling), `RateLimitLayer` (`alloc_spy == 0` GCRA/TokenBucket), and zero-body-buffering `CsrfLayer` + `CsrfToken`.
+- **`perno_web.auth` & `perno_web.session`**: Pure-Mojo `HS256`/`EdDSA` JWT (`JwtKeyRing`, `JwtSigner`, `JwtAuth[Claims]`, `VerifiedJwt`), `BearerAuth`, constant-time `ApiKeyAuth`, `CookieKeyRing`, `SignedCookieJar`, `EncryptedCookieJar` (`XChaCha20-Poly1305`), `InMemorySessionStore`, and `SessionLayer`/`Session`.
+- **`perno_web.metrics`**: `MetricsRegistry` + `App.with_metrics(reg)` + `MetricsLayer` serving all-shard TSan-clean Prometheus `/metrics`.
+- **`perno_web.stream`**: `Ndjson[T]`, `NdjsonStream`, `NdjsonSender[T]`, and `NdjsonResponse` with pre-`\n` `413` caps.
+
+```mojo
+from std.testing import assert_equal, assert_true
+
+from perno_web import App, Json, Path, StatusCode
+from perno_web.metrics import MetricsLayer, MetricsRegistry
+from perno_web.openapi import OpenApiBuilder, OpenApiInfo
+from perno_web.spi import TestClient
+
+
+@fieldwise_init
+struct ItemResp(Deinitable, Movable):
+    var id: Int
+    var ok: Bool
+
+
+def _get_item(var id: Path[Int]) -> Json[ItemResp]:
+    return Json(ItemResp(id.value, True))
+
+
+def main() raises:
+    var metrics = MetricsRegistry()
+    var app = App()
+    app.with_metrics(metrics)
+    app.get("/items/{id}", _get_item)
+
+    var spec = OpenApiBuilder.from_app(
+        app, OpenApiInfo(String("Demo API"), String("0.2.0"))
+    )
+    spec.mount(app)
+
+    var svc = MetricsLayer(
+        metrics, scrape_path=Optional(StaticString("/metrics"))
+    ).layer(app^.into_service())
+    var client = TestClient(svc^)
+
+    assert_equal(client.get("/items/7").status, StatusCode.OK)
+    var oa = client.get("/openapi.json")
+    assert_equal(oa.status, StatusCode.OK)
+    assert_true('"openapi":"3.1.0"' in oa.text())
+
+    var prom = client.get("/metrics")
+    assert_equal(prom.status, StatusCode.OK)
+    assert_true("perno_web_routes_matched_total" in prom.text())
+```
+
+See [`examples/`](../examples) for complete async servers covering `TestClient`, non-`Defaultable` JSON & `StateRef`, v0.2 production batteries ([`examples/production_api_v02.mojo`](../examples/production_api_v02.mojo)), WebSockets (`close_timeout`, `into_split(io)`, RFC 8441 H2), SSE (`BodyChannel`), async TOCTOU-free `ServeDir` + `zstd`/`br` compression, live mTLS `TlsReloadHandle`, and optional [`examples/mojn_companion.mojo`](../examples/mojn_companion.mojo).

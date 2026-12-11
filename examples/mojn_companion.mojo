@@ -1,4 +1,4 @@
-"""Optional Companion Example (`pixi run -e mojn test-mojn-examples`): `perno_web_mojn` with `Mojn[T]`, `json_attr`, tagged `__union`, `OneOf`, `MojnPretty`, safe `MojnDoc` + RFC 6901 `query_pointer`, & custom codecs."""
+"""Optional Companion Example (`pixi run -e mojn test-mojn-examples`): `perno_web_mojn` 0.2.0 showcasing `Mojn[T]`, `json_attr`, tagged `__union`, `OneOf`, `MojnPretty`, safe `MojnDoc` + RFC 6901 `query_pointer`, custom `JsonSchemaOverride` codecs, OpenAPI 3.1, `MojnNdjson`, and `MojnJwtClaims`."""
 
 from std.testing import assert_equal, assert_false, assert_true
 
@@ -13,6 +13,8 @@ from perno_http import (
     Uri,
 )
 from perno_web import App
+from perno_web.auth import JwtKeyRing, JwtSigner, JwtValidationConfig
+from perno_web.openapi import OpenApiBuilder, OpenApiInfo
 from perno_web.spi import TestClient, WebLimitsConfig
 from perno_web_mojn import (
     JsonBytes,
@@ -20,6 +22,8 @@ from perno_web_mojn import (
     JsonRaw,
     Mojn,
     MojnDoc,
+    MojnJwtClaims,
+    MojnNdjson,
     MojnPretty,
     OneOf,
     json_attr,
@@ -86,6 +90,14 @@ struct CodecMessage(Copyable, Deinitable, Equatable, Movable):
     var extra: JsonRaw
 
 
+@__annotation(json_attr.camel_case)
+@fieldwise_init
+struct OidcClaims(Movable):
+    var sub: String
+    var tenant_id: String
+    var aud: OneOf[String, List[String]]
+
+
 def _upsert_account(var body: Mojn[AccountDto]) -> Mojn[AccountDto]:
     return Mojn(body^.into_value())
 
@@ -100,6 +112,16 @@ def _echo_event(var body: Mojn[EventEnvelope]) -> Mojn[EventEnvelope]:
 
 def _echo_codecs(var body: Mojn[CodecMessage]) -> Mojn[CodecMessage]:
     return Mojn(body^.into_value())
+
+
+def _echo_ndjson(var batch: MojnNdjson[RegionMeta]) -> MojnNdjson[RegionMeta]:
+    return batch^
+
+
+def _me_claims(var auth: MojnJwtClaims[OidcClaims]) -> String:
+    var c = auth^.into_claims()
+    var aud_kind = "str" if c.aud.isa[String]() else "list"
+    return String(c.sub, "|", c.tenant_id, "|", aud_kind)
 
 
 def _query_doc(var doc: MojnDoc) raises -> String:
@@ -131,7 +153,16 @@ def _json_post(
 
 
 def main() raises:
+    var jwt_secret = "mojn-companion-example-hs256-secret-32b"
+    var ring = JwtKeyRing.hs256(
+        jwt_secret.as_bytes(),
+        kid="ex-1",
+        config=JwtValidationConfig(allow_hs256=True, require_exp=False),
+    )
+    var signer = JwtSigner.hs256(jwt_secret.as_bytes(), kid="ex-1")
+
     var app = App()
+    app.with_state(ring^)
     app.with_limits(
         WebLimitsConfig(
             max_body_bytes=4096,
@@ -144,6 +175,45 @@ def main() raises:
     app.post("/events", _echo_event)
     app.post("/codecs", _echo_codecs)
     app.post("/doc/query", _query_doc)
+    app.post("/ndjson/batch", _echo_ndjson)
+    app.get("/me", _me_claims)
+
+    # Generate startup-only OpenAPI 3.1 spec with wire-accurate `mojn` schemas & codecs
+    var spec = OpenApiBuilder.from_app(
+        app, OpenApiInfo("Mojn Companion API", "0.2.0")
+    )
+    var spec_doc = MojnDoc.from_bytes(spec.json_bytes())
+    assert_equal(spec_doc["openapi"].as_string().value(), "3.1.0")
+    var codec_ref = (
+        spec_doc["paths"]["/codecs"]["post"]["requestBody"]["content"][
+            "application/json"
+        ]["schema"]["$ref"]
+        .as_string()
+        .value()
+    )
+    var codec_key = String(codec_ref[byte=21:])
+    assert_equal(
+        spec_doc["components"]["schemas"][codec_key]["properties"]["trace_id"][
+            "maxLength"
+        ]
+        .as_int64()
+        .value(),
+        Int64(64),
+    )
+    assert_equal(
+        spec_doc["components"]["schemas"][codec_key]["properties"]["blob"][
+            "contentEncoding"
+        ]
+        .as_string()
+        .value(),
+        "base64",
+    )
+    assert_equal(
+        spec_doc["components"]["securitySchemes"]["bearerAuth"]["scheme"]
+        .as_string()
+        .value(),
+        "bearer",
+    )
 
     var client = TestClient.from_app(app^)
 
@@ -239,5 +309,46 @@ def main() raises:
         ).status,
         StatusCode.BAD_REQUEST,
     )
+
+    # 7. Streaming/materialized MojnNdjson[T] (`application/x-ndjson`)
+    var r_nd = client.send(
+        _json_post(
+            "/ndjson/batch",
+            '{"region":"us-east","tier":1}\n{"region":"eu-west","tier":2}\n',
+            content_type="application/x-ndjson",
+        )
+    )
+    r_nd.assert_status(StatusCode.OK)
+    assert_equal(
+        r_nd.text(),
+        '{"region":"us-east","tier":1}\n{"region":"eu-west","tier":2}\n',
+    )
+
+    # 8. Zero-crypto-duplication MojnJwtClaims[T] (`aud: OneOf[String, List[String]]`)
+    var tok_str = signer.sign_claims_json(
+        '{"sub":"u-1","tenantId":"acme","aud":"api-v1"}'.as_bytes()
+    )
+    var auth_h1 = HeaderMap()
+    auth_h1.append_validated(
+        HeaderId.AUTHORIZATION,
+        Bytes(),
+        Bytes.copy_from(String("Bearer ", tok_str).as_bytes()),
+    )
+    var r_me1 = client.get("/me", headers=auth_h1^)
+    r_me1.assert_status(StatusCode.OK)
+    assert_equal(r_me1.text(), "u-1|acme|str")
+
+    var tok_arr = signer.sign_claims_json(
+        '{"sub":"u-2","tenantId":"globex","aud":["svc-a","svc-b"]}'.as_bytes()
+    )
+    var auth_h2 = HeaderMap()
+    auth_h2.append_validated(
+        HeaderId.AUTHORIZATION,
+        Bytes(),
+        Bytes.copy_from(String("Bearer ", tok_arr).as_bytes()),
+    )
+    var r_me2 = client.get("/me", headers=auth_h2^)
+    r_me2.assert_status(StatusCode.OK)
+    assert_equal(r_me2.text(), "u-2|globex|list")
 
     print("mojn_companion example OK")
