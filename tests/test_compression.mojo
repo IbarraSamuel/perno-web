@@ -17,6 +17,12 @@ from perno_http import (
     Response,
     StatusCode,
 )
+from perno_compress import (
+    BrotliDecoder,
+    BrotliEncoder,
+    ZstdDecoder,
+    ZstdEncoder,
+)
 from perno_web.compression import (
     Adler32,
     CompressionLayer,
@@ -27,11 +33,13 @@ from perno_web.compression import (
     DeflateEncoder,
     GzipDecoder,
     GzipEncoder,
+    NoCompression,
     ZlibDecoder,
     ZlibEncoder,
     adler32,
     crc32,
 )
+from perno_web.metrics import MetricsRegistry
 from perno_web.error import WebErrorCode
 from perno_web.extract import RawBytes
 from perno_web.middleware import (
@@ -535,7 +543,7 @@ def test_decompression_layer_and_bomb_protection() raises:
         Request.builder()
         .method("POST")
         .uri("/echo")
-        .header(HeaderId.CONTENT_ENCODING, "zstd")
+        .header(HeaderId.CONTENT_ENCODING, "lz4-unknown")
         .body("x")
         .build()
     )
@@ -711,6 +719,217 @@ def test_decompression_enforces_outer_body_limit_before_decompress() raises:
     var resp_ok = svc.call(io, req_ok^, tok)
     assert_equal(resp_ok.status, StatusCode.OK)
     assert_equal(resp_ok.take_body().collect(io).as_span(), raw_32)
+
+
+def test_v02_zstd_brotli_breach_optout_and_streaming() raises:
+    def _entry(mut io: FiberIo[SimProactor]) raises -> Bool:
+        var metrics = MetricsRegistry()
+
+        def _h_notransform() -> Response:
+            var resp = _large_json()
+            resp.headers.append_validated(
+                HeaderId.CACHE_CONTROL,
+                Bytes(),
+                Bytes.from_static("private, no-transform"),
+            )
+            return resp^
+
+        def _h_nocomp_ext() -> Response:
+            var resp = _large_json()
+            _ = resp.extensions.insert(NoCompression())
+            return resp^
+
+        def _h_stream() -> Response:
+            var chunks = List[Bytes]()
+            var c1 = BytesMut(capacity=512)
+            for _ in range(16):
+                c1.extend("streaming-perno-compress-payload-".as_bytes())
+            chunks.append(c1^.freeze())
+            chunks.append(
+                Bytes.from_static("final-chunk-for-streaming-zstd-br!")
+            )
+            var hdrs = HeaderMap()
+            hdrs.append_validated(
+                HeaderId.CONTENT_TYPE,
+                Bytes(),
+                Bytes.from_static("text/plain; charset=utf-8"),
+            )
+            return Response(
+                status=StatusCode.OK,
+                headers=hdrs^,
+                body=Body.stream(BodyStream.from_chunks(chunks^)),
+            )
+
+        var r = Router()
+        r.get("/json", _large_json)
+        r.get("/no-transform", _h_notransform)
+        r.get("/no-comp-ext", _h_nocomp_ext)
+        r.get("/stream", _h_stream)
+        r.post("/echo", _echo_bytes)
+
+        var app = App(r^)
+        var comp_layer = CompressionLayer(
+            min_compress_bytes=64, metrics=Optional(metrics.copy())
+        )
+        var decomp_layer = DecompressionLayer(
+            max_compressed_bytes=4096,
+            max_decompressed_bytes=2048,
+            max_expansion_ratio=20,
+            min_ratio_exempt_bytes=64,
+            metrics=Optional(metrics.copy()),
+        )
+        var svc = comp_layer^.layer(decomp_layer^.layer(app^.into_service()))
+        var tok = StopToken()
+
+        # 1. zstd negotiation & decode round-trip
+        var req_z = (
+            Request.builder()
+            .uri("/json")
+            .header(HeaderId.ACCEPT_ENCODING, "zstd, br, gzip")
+            .build()
+        )
+        var resp_z = svc.call(io, req_z^, tok)
+        assert_equal(resp_z.status, StatusCode.OK)
+        assert_equal(
+            String(
+                unsafe_from_utf8=resp_z.headers.get_span(
+                    HeaderId.CONTENT_ENCODING
+                ).value()
+            ),
+            "zstd",
+        )
+        var z_body = resp_z.take_body().collect(io)
+        var z_dec = ZstdDecoder.decode(z_body.as_span())
+        assert_true('{"items":[' in String(unsafe_from_utf8=z_dec.as_span()))
+
+        # 2. brotli (br) negotiation & decode round-trip
+        var req_b = (
+            Request.builder()
+            .uri("/json")
+            .header(HeaderId.ACCEPT_ENCODING, "br, gzip")
+            .build()
+        )
+        var resp_b = svc.call(io, req_b^, tok)
+        assert_equal(resp_b.status, StatusCode.OK)
+        assert_equal(
+            String(
+                unsafe_from_utf8=resp_b.headers.get_span(
+                    HeaderId.CONTENT_ENCODING
+                ).value()
+            ),
+            "br",
+        )
+        var b_body = resp_b.take_body().collect(io)
+        var b_dec = BrotliDecoder.decode(b_body.as_span())
+        assert_true('{"items":[' in String(unsafe_from_utf8=b_dec.as_span()))
+
+        # 3. BREACH opt-out: Cache-Control: no-transform & NoCompression extension MUST skip compression!
+        var req_nt = (
+            Request.builder()
+            .uri("/no-transform")
+            .header(HeaderId.ACCEPT_ENCODING, "zstd, br, gzip")
+            .build()
+        )
+        var resp_nt = svc.call(io, req_nt^, tok)
+        assert_false(Bool(resp_nt.headers.get_span(HeaderId.CONTENT_ENCODING)))
+        resp_nt.take_body().abort()
+
+        var req_nc = (
+            Request.builder()
+            .uri("/no-comp-ext")
+            .header(HeaderId.ACCEPT_ENCODING, "zstd, br, gzip")
+            .build()
+        )
+        var resp_nc = svc.call(io, req_nc^, tok)
+        assert_false(Bool(resp_nc.headers.get_span(HeaderId.CONTENT_ENCODING)))
+        resp_nc.take_body().abort()
+
+        # 4. Streaming Body.Stream compression with zstd & br
+        var req_sz = (
+            Request.builder()
+            .uri("/stream")
+            .header(HeaderId.ACCEPT_ENCODING, "zstd")
+            .build()
+        )
+        var resp_sz = svc.call(io, req_sz^, tok)
+        assert_equal(
+            String(
+                unsafe_from_utf8=resp_sz.headers.get_span(
+                    HeaderId.CONTENT_ENCODING
+                ).value()
+            ),
+            "zstd",
+        )
+        var sz_dec = ZstdDecoder.decode(
+            resp_sz.take_body().collect(io).as_span()
+        )
+        assert_true(
+            "final-chunk-for-streaming-zstd-br!"
+            in String(unsafe_from_utf8=sz_dec.as_span())
+        )
+
+        var req_sb = (
+            Request.builder()
+            .uri("/stream")
+            .header(HeaderId.ACCEPT_ENCODING, "br")
+            .build()
+        )
+        var resp_sb = svc.call(io, req_sb^, tok)
+        assert_equal(
+            String(
+                unsafe_from_utf8=resp_sb.headers.get_span(
+                    HeaderId.CONTENT_ENCODING
+                ).value()
+            ),
+            "br",
+        )
+        var sb_dec = BrotliDecoder.decode(
+            resp_sb.take_body().collect(io).as_span()
+        )
+        assert_true(
+            "final-chunk-for-streaming-zstd-br!"
+            in String(unsafe_from_utf8=sb_dec.as_span())
+        )
+
+        # 5. zstd & br decompression bomb protection (413 + metrics bomb counter)
+        var bomb_raw = List[UInt8](capacity=8192)
+        bomb_raw.resize(8192, UInt8(0x41))
+        var z_bomb = ZstdEncoder.encode(Span(bomb_raw))
+        var req_zb = (
+            Request.builder()
+            .method("POST")
+            .uri("/echo")
+            .header(HeaderId.CONTENT_ENCODING, "zstd")
+            .body(Body.full(z_bomb^))
+            .build()
+        )
+        var resp_zb = svc.call(io, req_zb^, tok)
+        assert_equal(resp_zb.status, StatusCode.PAYLOAD_TOO_LARGE)
+        resp_zb.take_body().abort()
+
+        var b_bomb = BrotliEncoder.encode(Span(bomb_raw))
+        var req_bb = (
+            Request.builder()
+            .method("POST")
+            .uri("/echo")
+            .header(HeaderId.CONTENT_ENCODING, "br")
+            .body(Body.full(b_bomb^))
+            .build()
+        )
+        var resp_bb = svc.call(io, req_bb^, tok)
+        assert_equal(resp_bb.status, StatusCode.PAYLOAD_TOO_LARGE)
+        resp_bb.take_body().abort()
+
+        var snap = metrics.snapshot()
+        assert_true(snap.responses_compressed >= UInt64(4))
+        assert_true(snap.decompression_bombs_blocked >= UInt64(2))
+
+        svc.on_shard_shutdown(io)
+        return True
+
+    var res = sim_run(_entry, seed=503, strict_fds=True)
+    assert_true(res.value)
+    assert_true(res.zero_leaks)
 
 
 def main() raises:

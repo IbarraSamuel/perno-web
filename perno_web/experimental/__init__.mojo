@@ -1,114 +1,14 @@
-"""Tier-3 Experimental (`perno_web.experimental`) — Runtime Stats & Route Catalog Previews."""
+"""Tier-3 Experimental (`perno_web.experimental`) — Runtime Stats & Route Catalog Previews.
+
+`WebRuntimeStats` is promoted to `perno_web.metrics` in v0.2.0 and re-exported
+here for v0.1 source compatibility.
+"""
 
 from std.collections import List
 
 from perno.spi import Send
+from perno_web.metrics import WebRuntimeStats
 from perno_web.router import App, MethodFilter, RouteRecord, Router
-
-
-struct WebRuntimeStats(Copyable, Defaultable, Movable, Writable):
-    """Opt-in shard-local web diagnostic counters (zero global overhead)."""
-
-    var requests_total: UInt64
-    var routes_matched: UInt64
-    var not_found_count: UInt64
-    var method_not_allowed_count: UInt64
-    var rejections_count: UInt64
-    var ws_upgrades: UInt64
-    var sse_streams_opened: UInt64
-    var static_files_served: UInt64
-    var responses_compressed: UInt64
-    var decompression_bombs_blocked: UInt64
-
-    @inline(.always)
-    def __init__(out self):
-        self.requests_total = 0
-        self.routes_matched = 0
-        self.not_found_count = 0
-        self.method_not_allowed_count = 0
-        self.rejections_count = 0
-        self.ws_upgrades = 0
-        self.sse_streams_opened = 0
-        self.static_files_served = 0
-        self.responses_compressed = 0
-        self.decompression_bombs_blocked = 0
-
-    @inline(.always)
-    def reset(mut self):
-        self.requests_total = 0
-        self.routes_matched = 0
-        self.not_found_count = 0
-        self.method_not_allowed_count = 0
-        self.rejections_count = 0
-        self.ws_upgrades = 0
-        self.sse_streams_opened = 0
-        self.static_files_served = 0
-        self.responses_compressed = 0
-        self.decompression_bombs_blocked = 0
-
-    @inline(.always)
-    def record_match(mut self):
-        self.requests_total += 1
-        self.routes_matched += 1
-
-    @inline(.always)
-    def record_not_found(mut self):
-        self.requests_total += 1
-        self.not_found_count += 1
-
-    @inline(.always)
-    def record_method_not_allowed(mut self):
-        self.requests_total += 1
-        self.method_not_allowed_count += 1
-
-    @inline(.always)
-    def record_rejection(mut self):
-        self.rejections_count += 1
-
-    @inline(.always)
-    def record_ws_upgrade(mut self):
-        self.ws_upgrades += 1
-
-    @inline(.always)
-    def record_sse_open(mut self):
-        self.sse_streams_opened += 1
-
-    @inline(.always)
-    def record_static_file(mut self):
-        self.static_files_served += 1
-
-    @inline(.always)
-    def record_compressed(mut self):
-        self.responses_compressed += 1
-
-    @inline(.always)
-    def record_bomb_blocked(mut self):
-        self.decompression_bombs_blocked += 1
-
-    def write_to(self, mut writer: Some[Writer]):
-        writer.write(
-            "WebRuntimeStats(requests=",
-            self.requests_total,
-            ", matched=",
-            self.routes_matched,
-            ", 404=",
-            self.not_found_count,
-            ", 405=",
-            self.method_not_allowed_count,
-            ", rejections=",
-            self.rejections_count,
-            ", ws=",
-            self.ws_upgrades,
-            ", sse=",
-            self.sse_streams_opened,
-            ", static=",
-            self.static_files_served,
-            ", compressed=",
-            self.responses_compressed,
-            ", bombs_blocked=",
-            self.decompression_bombs_blocked,
-            ")",
-        )
 
 
 @fieldwise_init
@@ -171,9 +71,6 @@ struct OpenApiRouteCatalog(
     Copyable, Defaultable, Deinitable, Movable, Send, Sized, Writable
 ):
     """Introspectable catalog over `Router.route_records()` / `App.route_records()`.
-
-    Collects route metadata (`RouteMeta` + `param_names` + `method_mask`) for
-    diagnostics and v0.2 OpenAPI layering without generating OpenAPI schemas.
     """
 
     var entries: List[OpenApiRouteEntry]

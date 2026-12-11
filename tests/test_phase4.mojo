@@ -68,6 +68,7 @@ from perno_http import (
     UpgradeHandler,
     UpgradedIo,
 )
+from perno_ws import WsErrorCode
 from perno_web import (
     App,
     CompressionLayer,
@@ -344,7 +345,7 @@ def _on_ws_recv_timeout(
     try:
         _ = sock.recv_with(wio, timeout=Duration.ms(120))
     except err:
-        if err.code == WebErrorCode.TIMEOUT:
+        if err.code == WsErrorCode.TIMEOUT:
             st.recv_timed_out[] = True
     sock^.close(wio)
 

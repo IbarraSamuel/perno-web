@@ -58,6 +58,7 @@ from perno_http.spi import (
 )
 from perno_web.error import Rejection, WebError, WebErrorCode
 from perno_web.extract import ShardStreamTracker, WebIo
+from perno_web.metrics import MetricsRegistry
 from perno_web.router import MethodFilter, RouteMeta, Router, WebContext
 
 
@@ -1442,6 +1443,7 @@ struct ServeDir(Copyable, Deinitable, Movable, Send, Service):
     var stream_threshold: Int
     var chunk_size: Int
     var cache_control: Optional[String]
+    var _metrics: Optional[MetricsRegistry]
 
     def __init__(
         out self,
@@ -1457,6 +1459,7 @@ struct ServeDir(Copyable, Deinitable, Movable, Send, Service):
         stream_threshold: Int = 16384,
         chunk_size: Int = 65536,
         cache_control: Optional[String] = None,
+        var metrics: Optional[MetricsRegistry] = None,
     ):
         self.root = String(root)
         self.strip_prefix = String(strip_prefix)
@@ -1469,6 +1472,7 @@ struct ServeDir(Copyable, Deinitable, Movable, Send, Service):
         self.stream_threshold = stream_threshold if stream_threshold >= 0 else 0
         self.chunk_size = chunk_size if chunk_size >= 1024 else 65536
         self.cache_control = cache_control.copy()
+        self._metrics = metrics^
 
     def __init__(out self, *, copy: Self):
         self.root = copy.root
@@ -1482,6 +1486,12 @@ struct ServeDir(Copyable, Deinitable, Movable, Send, Service):
         self.stream_threshold = copy.stream_threshold
         self.chunk_size = copy.chunk_size
         self.cache_control = copy.cache_control.copy()
+        self._metrics = copy._metrics.copy()
+
+    def with_metrics(self, metrics: MetricsRegistry) -> Self:
+        var out = self.copy()
+        out._metrics = Optional(metrics.copy())
+        return out^
 
     def with_strip_prefix(self, prefix: StringSpan) -> Self:
         var out = self.copy()
@@ -1559,7 +1569,7 @@ struct ServeDir(Copyable, Deinitable, Movable, Send, Service):
             hide_symlinks=self.hide_symlinks,
             strict_case=self.strict_case,
         )
-        return _serve_opened_file(
+        var resp = _serve_opened_file(
             io,
             method,
             headers,
@@ -1573,6 +1583,9 @@ struct ServeDir(Copyable, Deinitable, Movable, Send, Service):
             self.cache_control,
             tracker,
         )
+        if case .some(ref met) = self._metrics:
+            met.record_static_file(io.io_shard_id())
+        return resp^
 
     def call[
         I: Io

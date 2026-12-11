@@ -4,13 +4,15 @@ from std.collections import Array, List
 from std.memory import MutPointer, Pointer
 from std.testing import TestSuite, assert_equal, assert_false, assert_true
 
-from perno import FiberIo, SockAddr, StopSource, StopToken, sim_run
+from perno import Duration, FiberIo, SockAddr, StopSource, StopToken, sim_run
 from perno.bytes import Bytes, BytesMut
 from perno.io.tcp import TcpListener, TcpStream
 from perno.io.traits import EagerIo, Io, IoGroup
 from perno.proactor import SimProactor
 from perno.service import Service
 from perno_http import (
+    Body,
+    BodyChannel,
     DateCache,
     HeaderId,
     Method,
@@ -18,11 +20,14 @@ from perno_http import (
     Response,
     ServerConfig,
     StatusCode,
+    Uri,
     Version,
 )
+from perno_http.spi import H2ExtendedConnectProtocol
+from perno_ws import WsHeartbeatConfig
 from perno_web.error import WebErrorCode
 from perno_web.extract import WebIo
-from perno_web.router import App, RouterService
+from perno_web.router import App, MethodFilter, Router, RouterService
 from perno_web.server import serve_listener
 from perno_web.ws import (
     WS_OPCODE_BINARY,
@@ -30,12 +35,14 @@ from perno_web.ws import (
     WS_OPCODE_CONTINUATION,
     WS_OPCODE_PING,
     WS_OPCODE_TEXT,
+    PerMessageDeflateConfig,
     WebSocket,
     WebSocketUpgrade,
     WsCloseCode,
     WsCodecError,
     WsConfig,
     WsFrameCodec,
+    WsHeartbeat,
     WsMessage,
     base64_decode,
     base64_encode,
@@ -674,6 +681,98 @@ def test_ws_simd_masking_all_lengths_and_buffer_reuse() raises:
         var m_opt = srv_codec.next_message()
         var m = m_opt.unsafe_take()
         assert_equal(m.as_text(), msg_txt)
+
+
+def test_ws_rfc8441_h2_extended_connect_permessage_deflate_and_heartbeat() raises:
+    def _entry(mut io: FiberIo[SimProactor]) raises -> Bool:
+        def _h2_ws_echo(mut wio: WebIo, var ws: WebSocket) raises:
+            var hb = WsHeartbeat.start(
+                wio,
+                WsHeartbeatConfig(
+                    ping_interval=Duration.secs(10),
+                    pong_timeout=Duration.secs(30),
+                ),
+            )
+            while True:
+                var msg_opt = hb.next_message(ws, wio)
+                if not msg_opt:
+                    break
+                var msg = msg_opt.unsafe_take()
+                if msg.is_text():
+                    ws.send_text(wio, String("h2:", msg.as_text()))
+                elif msg.is_close():
+                    break
+
+        def _h2_route(var up: WebSocketUpgrade) raises -> Response:
+            assert_true(up.is_h2)
+            var u2 = up^.permessage_deflate(
+                PerMessageDeflateConfig(enabled=True)
+            )
+            return u2^.on_upgrade(_h2_ws_echo)
+
+        var r = Router()
+        r.route(MethodFilter.CONNECT, "/ws-h2", _h2_route)
+        var app = App(r^)
+        var svc = app^.into_service()
+        var tok = StopToken()
+
+        # RFC 8441 §4: H2 Extended CONNECT carries `:protocol=websocket` + `Sec-WebSocket-Version: 13`
+        # and MUST NOT require `Sec-WebSocket-Key`!
+        var req_tx, req_body = BodyChannel.open(io, capacity=8)
+        var req = Request(
+            Method.CONNECT,
+            Uri.parse(Bytes.from_static("/ws-h2")),
+            version=Version.HTTP_2_0,
+            body=req_body^,
+        )
+        req.headers.append(HeaderId.SEC_WEBSOCKET_VERSION, "13")
+        req.headers.append(
+            HeaderId.SEC_WEBSOCKET_EXTENSIONS, "permessage-deflate"
+        )
+        _ = req.extensions.insert(
+            H2ExtendedConnectProtocol(Bytes.from_static("websocket"))
+        )
+
+        var resp = svc.call(io, req^, tok)
+        assert_equal(resp.status, StatusCode.OK)
+        var ext_resp = resp.headers.get_span(HeaderId.SEC_WEBSOCKET_EXTENSIONS)
+        assert_true(Bool(ext_resp))
+        assert_true(
+            "permessage-deflate" in String(unsafe_from_utf8=ext_resp.value())
+        )
+
+        # Send masked client text frame + close frame on the H2 DATA stream
+        var mask: Array[UInt8, 4] = [0x12, 0x34, 0x56, 0x78]
+        var wire = BytesMut()
+        WsFrameCodec.encode_frame(
+            wire,
+            True,
+            WS_OPCODE_TEXT,
+            "rfc8441-hello".as_bytes(),
+            Optional(mask.copy()),
+        )
+        WsFrameCodec.encode_message(
+            wire, WsMessage.close(1000, "done"), Optional(mask.copy())
+        )
+        req_tx.send_data(io, wire^.freeze())
+        req_tx.close()
+
+        # Read server response frames from H2 response Body.Stream
+        var out_bytes = resp.take_body().collect(io)
+        var cli_codec = WsFrameCodec(WsConfig(), is_server=False)
+        cli_codec.feed(out_bytes.as_span())
+        var m1_opt = cli_codec.next_message()
+        assert_true(Bool(m1_opt))
+        var m1 = m1_opt.unsafe_take()
+        assert_true(m1.is_text())
+        assert_equal(m1.as_text(), "h2:rfc8441-hello")
+
+        svc.on_shard_shutdown(io)
+        return True
+
+    var res = sim_run(_entry, seed=502, strict_fds=True)
+    assert_true(res.value)
+    assert_true(res.zero_leaks)
 
 
 def main() raises:

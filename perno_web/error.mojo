@@ -70,6 +70,11 @@ struct WebErrorCode(
     comptime UPGRADE_REQUIRED = Self(25)
     comptime IO = Self(26)
     comptime HTTP = Self(27)
+    comptime TOO_MANY_REQUESTS = Self(28)
+    comptime CSRF_FAILED = Self(29)
+    comptime INVALID_TOKEN = Self(30)
+    comptime SESSION_ERROR = Self(31)
+    comptime DISK_SPOOL_LIMIT = Self(32)
 
     @inline(.always)
     def __init__(out self):
@@ -134,6 +139,16 @@ struct WebErrorCode(
                 return "IO"
             case 27:
                 return "HTTP"
+            case 28:
+                return "TOO_MANY_REQUESTS"
+            case 29:
+                return "CSRF_FAILED"
+            case 30:
+                return "INVALID_TOKEN"
+            case 31:
+                return "SESSION_ERROR"
+            case 32:
+                return "DISK_SPOOL_LIMIT"
             case _:
                 return "UNKNOWN"
 
@@ -197,6 +212,16 @@ struct WebErrorCode(
                 return "io"
             case 27:
                 return "http"
+            case 28:
+                return "too_many_requests"
+            case 29:
+                return "csrf_failed"
+            case 30:
+                return "invalid_token"
+            case 31:
+                return "session_error"
+            case 32:
+                return "disk_spool_limit"
             case _:
                 return "unknown"
 
@@ -205,15 +230,15 @@ struct WebErrorCode(
         match self.code:
             case 1 | 9 | 10 | 11 | 12 | 13 | 14 | 16 | 18 | 19 | 20:
                 return StatusCode.BAD_REQUEST
-            case 2:
+            case 2 | 30:
                 return StatusCode.UNAUTHORIZED
-            case 3 | 17:
+            case 3 | 17 | 29:
                 return StatusCode.FORBIDDEN
             case 4:
                 return StatusCode.NOT_FOUND
             case 5:
                 return StatusCode.METHOD_NOT_ALLOWED
-            case 6 | 15 | 21:
+            case 6 | 15 | 21 | 32:
                 return StatusCode.PAYLOAD_TOO_LARGE
             case 7:
                 return StatusCode.UNSUPPORTED_MEDIA_TYPE
@@ -223,6 +248,8 @@ struct WebErrorCode(
                 return StatusCode.REQUEST_TIMEOUT
             case 25:
                 return StatusCode.UPGRADE_REQUIRED
+            case 28:
+                return StatusCode.TOO_MANY_REQUESTS
             case _:
                 return StatusCode.INTERNAL_SERVER_ERROR
 
@@ -301,6 +328,8 @@ struct Rejection(
     var detail: String
     var allow_header: Optional[String]
     var content_range: Optional[String]
+    var retry_after: Optional[String]
+    var www_authenticate: Optional[String]
 
     @inline(.always)
     def __init__(
@@ -311,6 +340,8 @@ struct Rejection(
         var detail: String = String(),
         var allow_header: Optional[String] = None,
         var content_range: Optional[String] = None,
+        var retry_after: Optional[String] = None,
+        var www_authenticate: Optional[String] = None,
     ):
         self.status = status
         self.code = code
@@ -318,6 +349,8 @@ struct Rejection(
         self.detail = detail^
         self.allow_header = allow_header^
         self.content_range = content_range^
+        self.retry_after = retry_after^
+        self.www_authenticate = www_authenticate^
 
     @staticmethod
     @inline(.always)
@@ -338,11 +371,43 @@ struct Rejection(
 
     @staticmethod
     @inline(.always)
-    def unauthorized(message: StaticString = "unauthorized") -> Self:
+    def unauthorized(
+        message: StaticString = "unauthorized",
+        code: WebErrorCode = WebErrorCode.UNAUTHORIZED,
+    ) -> Self:
         return Self(
             status=StatusCode.UNAUTHORIZED,
-            code=WebErrorCode.UNAUTHORIZED,
+            code=code,
             message=message,
+        )
+
+    @staticmethod
+    def unauthorized_bearer(
+        message: StaticString = "unauthorized",
+        code: WebErrorCode = WebErrorCode.UNAUTHORIZED,
+        var realm: Optional[String] = None,
+    ) -> Self:
+        var hdr = String("Bearer")
+        if case .some(ref r) = realm:
+            hdr += String(' realm="', r, '"')
+        return Self(
+            status=StatusCode.UNAUTHORIZED,
+            code=code,
+            message=message,
+            www_authenticate=Optional(hdr^),
+        )
+
+    @staticmethod
+    def too_many_requests(
+        retry_after_secs: UInt64 = 1,
+        message: StaticString = "too many requests",
+    ) -> Self:
+        var secs = retry_after_secs if retry_after_secs > 0 else UInt64(1)
+        return Self(
+            status=StatusCode.TOO_MANY_REQUESTS,
+            code=WebErrorCode.TOO_MANY_REQUESTS,
+            message=message,
+            retry_after=Optional(String(secs)),
         )
 
     @staticmethod
@@ -450,6 +515,8 @@ struct Rejection(
             and self.detail == other.detail
             and self.allow_header == other.allow_header
             and self.content_range == other.content_range
+            and self.retry_after == other.retry_after
+            and self.www_authenticate == other.www_authenticate
         )
 
     def into_response(deinit self) -> Response:
@@ -467,6 +534,16 @@ struct Rejection(
         if case .some(cr) = self.content_range:
             try:
                 hdrs.append(HeaderId.CONTENT_RANGE, cr)
+            except:
+                pass
+        if case .some(ra) = self.retry_after:
+            try:
+                hdrs.append(HeaderId.RETRY_AFTER, ra)
+            except:
+                pass
+        if case .some(wa) = self.www_authenticate:
+            try:
+                hdrs.append(HeaderId.WWW_AUTHENTICATE, wa)
             except:
                 pass
 

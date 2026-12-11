@@ -1,20 +1,44 @@
-"""URL-encoded forms (`Form[T]`) and streaming RFC 7578/2046 multipart (`Multipart`, `MultipartParser`, `UploadedFile`)."""
+"""URL-encoded forms (`Form[T]`) and streaming RFC 7578/2046 multipart (`Multipart`, `SpoolFile`, `UploadedFile`).
+
+Delegates Sans-I/O multipart framing to `perno_http.spi.MultipartParser` and adds
+async off-reactor disk spooling built on `perno.io.{File.create_unique_at, remove_file_at}`
+(`O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`, mode `0o600`, `SimProactor` VFS safe).
+"""
 
 from std.builtin.rebind import downcast, rebind_var
 from std.collections import Array, List, Span
 from std.memory import MutPointer, Pointer
 from std.reflection import reflect
 
-from perno.bytes import Bytes, BytesMut, find_subslice, validate_utf8
+from perno.bytes import Bytes, BytesMut, validate_utf8
+from perno.io import File, OpenOptions, remove_file_at, rename
 from perno.spi import Io, Send
-from perno_http import Body, BodyStream, HeaderId, StatusCode
-from perno_http.spi import (
-    ascii_eq_ignore_case,
-    trim_ows,
-    validate_header_name,
-    validate_header_value,
+from perno_http import (
+    Body,
+    BodyStream,
+    HeaderId,
+    HttpError,
+    HttpErrorCode,
+    StatusCode,
 )
-from perno_web.error import Rejection, WebErrorCode
+from perno_http.spi import (
+    MULTIPART_DEFAULT_MAX_BYTES,
+    MULTIPART_DEFAULT_MAX_FIELD_BYTES,
+    MULTIPART_DEFAULT_MAX_PARTS,
+    MULTIPART_DEFAULT_MAX_PART_HEADERS,
+    MULTIPART_DEFAULT_MAX_PART_HEADER_BYTES,
+    MultipartEvent,
+    MultipartLimits,
+    MultipartPartMeta,
+    MultipartParser as _HttpMultipartParser,
+    PartHeader,
+    ascii_eq_ignore_case,
+    parse_multipart_boundary as _http_parse_multipart_boundary,
+    trim_ows,
+    validate_multipart_boundary as _http_validate_multipart_boundary,
+)
+from perno_web._openapi_schema import OpenApiInput, RouteSchema, SchemaRegistry
+from perno_web.error import Rejection, WebError, WebErrorCode
 from perno_web.extract import (
     FromRequest,
     RequestParts,
@@ -30,29 +54,13 @@ from perno_web.extract import (
 
 comptime FORM_DEFAULT_MAX_BYTES: Int = 2 * 1024 * 1024
 comptime FORM_DEFAULT_MAX_FIELDS: Int = 1024
-
-comptime MULTIPART_DEFAULT_MAX_BYTES: Int = 32 * 1024 * 1024
-comptime MULTIPART_DEFAULT_MAX_PARTS: Int = 128
-comptime MULTIPART_DEFAULT_MAX_PART_HEADERS: Int = 32
-comptime MULTIPART_DEFAULT_MAX_PART_HEADER_BYTES: Int = 8192
-comptime MULTIPART_DEFAULT_MAX_FIELD_BYTES: Int = 1024 * 1024
+comptime MULTIPART_DEFAULT_MAX_DISK_BYTES: Int = 64 * 1024 * 1024
+comptime MULTIPART_DEFAULT_MAX_OPEN_SPOOL_FILES: Int = 16
 
 
 # ===-----------------------------------------------------------------------===#
 # Shared ASCII / Media-Type Helpers
 # ===-----------------------------------------------------------------------===#
-
-
-@inline(.always)
-def _fm_trim_ows[
-    mut: Bool, //, origin: Origin[mut=mut]
-](sp: Span[UInt8, origin]) -> Span[UInt8, origin]:
-    return trim_ows(sp)
-
-
-@inline(.always)
-def _eq_ascii_lower(sp: Span[UInt8, _], lower: StaticString) -> Bool:
-    return ascii_eq_ignore_case(sp, lower)
 
 
 def is_form_content_type(ct: Span[UInt8, _]) -> Bool:
@@ -63,8 +71,8 @@ def is_form_content_type(ct: Span[UInt8, _]) -> Bool:
         if ct[i] == UInt8(ord(";")):
             semi = i
             break
-    var media = _fm_trim_ows(ct.unsafe_subspan(offset=0, length=semi))
-    return _eq_ascii_lower(media, "application/x-www-form-urlencoded")
+    var media = trim_ows(ct.unsafe_subspan(offset=0, length=semi))
+    return ascii_eq_ignore_case(media, "application/x-www-form-urlencoded")
 
 
 # ===-----------------------------------------------------------------------===#
@@ -128,6 +136,7 @@ struct Form[T: Defaultable & Deinitable & Movable](
     Deinitable,
     FromRequest,
     Movable,
+    OpenApiInput,
     Send where conforms_to(T, Send),
 ):
     """`FromRequest` extractor for `application/x-www-form-urlencoded` payloads via `reflect[T]`.
@@ -292,6 +301,11 @@ struct Form[T: Defaultable & Deinitable & Movable](
         return Self(out^)
 
     @staticmethod
+    def openapi_input(mut reg: SchemaRegistry, mut route: RouteSchema):
+        var s = reg.schema_for[Self.T]()
+        route.set_request_body("application/x-www-form-urlencoded", s, True)
+
+    @staticmethod
     def from_request[
         I: Io
     ](
@@ -311,22 +325,25 @@ struct Form[T: Defaultable & Deinitable & Movable](
 
 
 # ===-----------------------------------------------------------------------===#
-# MultipartConfig & RFC 2046 Boundary Validation
+# MultipartConfig & Delegated Sans-I/O `perno_http.spi.MultipartParser`
 # ===-----------------------------------------------------------------------===#
 
 
-struct MultipartConfig(
-    Copyable, Defaultable, Movable, Send, TrivialRegisterPassable
-):
-    """Security caps for streaming `Multipart` / `MultipartParser`."""
+struct MultipartConfig(Copyable, Deinitable, Movable, Send):
+    """Security caps & optional async disk-spool settings for `Multipart` / `MultipartParser`.
+    """
 
     var max_body_bytes: Int
     var max_parts: Int
     var max_part_headers: Int
     var max_part_header_bytes: Int
     var max_field_bytes: Int
+    var disk_spool_threshold: Int
+    var spool_dir: Optional[String]
+    var spool_dirfd: Int32
+    var max_disk_bytes: Int
+    var max_open_spool_files: Int
 
-    @inline(.always)
     def __init__(
         out self,
         max_body_bytes: Int = MULTIPART_DEFAULT_MAX_BYTES,
@@ -334,746 +351,347 @@ struct MultipartConfig(
         max_part_headers: Int = MULTIPART_DEFAULT_MAX_PART_HEADERS,
         max_part_header_bytes: Int = MULTIPART_DEFAULT_MAX_PART_HEADER_BYTES,
         max_field_bytes: Int = MULTIPART_DEFAULT_MAX_FIELD_BYTES,
+        *,
+        disk_spool_threshold: Int = 0,
+        var spool_dir: Optional[String] = None,
+        spool_dirfd: Int32 = -1,
+        max_disk_bytes: Int = MULTIPART_DEFAULT_MAX_DISK_BYTES,
+        max_open_spool_files: Int = MULTIPART_DEFAULT_MAX_OPEN_SPOOL_FILES,
     ):
         self.max_body_bytes = max_body_bytes
         self.max_parts = max_parts
         self.max_part_headers = max_part_headers
         self.max_part_header_bytes = max_part_header_bytes
         self.max_field_bytes = max_field_bytes
+        self.disk_spool_threshold = disk_spool_threshold
+        self.spool_dir = spool_dir^
+        self.spool_dirfd = spool_dirfd
+        self.max_disk_bytes = max_disk_bytes
+        self.max_open_spool_files = max_open_spool_files
+
+    def __init__(out self, *, copy: Self):
+        self.max_body_bytes = copy.max_body_bytes
+        self.max_parts = copy.max_parts
+        self.max_part_headers = copy.max_part_headers
+        self.max_part_header_bytes = copy.max_part_header_bytes
+        self.max_field_bytes = copy.max_field_bytes
+        self.disk_spool_threshold = copy.disk_spool_threshold
+        self.spool_dir = copy.spool_dir.copy()
+        self.spool_dirfd = copy.spool_dirfd
+        self.max_disk_bytes = copy.max_disk_bytes
+        self.max_open_spool_files = copy.max_open_spool_files
+
+    @inline(.always)
+    def to_http_limits(self) -> MultipartLimits:
+        return MultipartLimits(
+            max_body_bytes=self.max_body_bytes,
+            max_parts=self.max_parts,
+            max_part_headers=self.max_part_headers,
+            max_part_header_bytes=self.max_part_header_bytes,
+            max_field_bytes=self.max_field_bytes,
+        )
+
+    @inline(.always)
+    def spooling_enabled(self) -> Bool:
+        return self.disk_spool_threshold > 0 and (
+            Bool(self.spool_dir) or self.spool_dirfd >= 0
+        )
 
 
 @inline(.always)
-def _is_rfc2046_boundary_char(b: UInt8) -> Bool:
-    if b >= UInt8(ord("0")) and b <= UInt8(ord("9")):
-        return True
-    if b >= UInt8(ord("A")) and b <= UInt8(ord("Z")):
-        return True
-    if b >= UInt8(ord("a")) and b <= UInt8(ord("z")):
-        return True
-    return (
-        b == UInt8(ord("'"))
-        or b == UInt8(ord("("))
-        or b == UInt8(ord(")"))
-        or b == UInt8(ord("+"))
-        or b == UInt8(ord("_"))
-        or b == UInt8(ord(","))
-        or b == UInt8(ord("-"))
-        or b == UInt8(ord("."))
-        or b == UInt8(ord("/"))
-        or b == UInt8(ord(":"))
-        or b == UInt8(ord("="))
-        or b == UInt8(ord("?"))
-        or b == UInt8(ord(" "))
-    )
+def _mp_http_err_to_rejection(err: HttpError) -> Rejection:
+    if err.code == HttpErrorCode.BODY_TOO_LARGE:
+        return Rejection.payload_too_large(err.message)
+    return Rejection.bad_request(err.message, WebErrorCode.INVALID_MULTIPART)
 
 
 def validate_multipart_boundary(b: Span[UInt8, _]) raises Rejection:
-    """Validates RFC 2046 Section 5.1.1 boundary (1..70 chars, `bchars`, no trailing space).
-    """
-    var n = len(b)
-    if n < 1 or n > 70:
-        raise Rejection.bad_request(
-            "invalid multipart boundary length",
-            WebErrorCode.INVALID_MULTIPART,
-        )
-    if b[n - 1] == UInt8(ord(" ")):
-        raise Rejection.bad_request(
-            "multipart boundary cannot end with space",
-            WebErrorCode.INVALID_MULTIPART,
-        )
-    for i in range(n):
-        if not _is_rfc2046_boundary_char(b[i]):
-            raise Rejection.bad_request(
-                "invalid character in multipart boundary",
-                WebErrorCode.INVALID_MULTIPART,
-            )
+    """Validates RFC 2046 Section 5.1.1 boundary via `perno_http.spi`."""
+    try:
+        _http_validate_multipart_boundary(b)
+    except err:
+        raise Rejection.bad_request(err.message, WebErrorCode.INVALID_MULTIPART)
 
 
 def parse_multipart_boundary(ct: Span[UInt8, _]) raises Rejection -> String:
     """Validates `multipart/form-data; boundary=...` and extracts the RFC 2046 boundary.
     """
-    var n = len(ct)
-    var semi = -1
-    for i in range(n):
+    var semi = len(ct)
+    for i in range(len(ct)):
         if ct[i] == UInt8(ord(";")):
             semi = i
             break
-    var media_end = semi if semi >= 0 else n
-    var media = _fm_trim_ows(ct.unsafe_subspan(offset=0, length=media_end))
-    if not _eq_ascii_lower(media, "multipart/form-data"):
+    var media = trim_ows(ct.unsafe_subspan(offset=0, length=semi))
+    if not ascii_eq_ignore_case(media, "multipart/form-data"):
         raise Rejection.unsupported_media_type(
             "expected Content-Type: multipart/form-data"
         )
-    if semi < 0:
-        raise Rejection.bad_request(
-            "missing multipart boundary parameter",
-            WebErrorCode.INVALID_MULTIPART,
-        )
-
-    var found_boundary = False
-    var boundary_str = String()
-    var pos = semi + 1
-    while pos < n:
-        while pos < n and (
-            ct[pos] == 0x20 or ct[pos] == 0x09 or ct[pos] == UInt8(ord(";"))
-        ):
-            pos += 1
-        if pos >= n:
-            break
-        var eq = -1
-        var p_end = pos
-        var in_quotes = False
-        while p_end < n:
-            var c = ct[p_end]
-            if c == UInt8(ord('"')):
-                in_quotes = not in_quotes
-            elif c == UInt8(ord("\\")) and in_quotes and p_end + 1 < n:
-                p_end += 2
-                continue
-            elif c == UInt8(ord(";")) and not in_quotes:
-                break
-            elif c == UInt8(ord("=")) and eq < 0 and not in_quotes:
-                eq = p_end
-            p_end += 1
-        if eq > pos:
-            var pname = _fm_trim_ows(
-                ct.unsafe_subspan(offset=pos, length=eq - pos)
-            )
-            var pval = _fm_trim_ows(
-                ct.unsafe_subspan(offset=eq + 1, length=p_end - (eq + 1))
-            )
-            if _eq_ascii_lower(pname, "boundary"):
-                if found_boundary:
-                    raise Rejection.bad_request(
-                        "duplicate multipart boundary parameter",
-                        WebErrorCode.INVALID_MULTIPART,
-                    )
-                if (
-                    len(pval) >= 2
-                    and pval[0] == UInt8(ord('"'))
-                    and pval[len(pval) - 1] == UInt8(ord('"'))
-                ):
-                    var inner = pval.unsafe_subspan(
-                        offset=1, length=len(pval) - 2
-                    )
-                    var unescaped = List[UInt8](capacity=len(inner))
-                    var j = 0
-                    while j < len(inner):
-                        if inner[j] == UInt8(ord("\\")) and j + 1 < len(inner):
-                            unescaped.append(inner[j + 1])
-                            j += 2
-                        else:
-                            unescaped.append(inner[j])
-                            j += 1
-                    validate_multipart_boundary(Span(unescaped))
-                    boundary_str = String(unsafe_from_utf8=Span(unescaped))
-                else:
-                    validate_multipart_boundary(pval)
-                    boundary_str = String(unsafe_from_utf8=pval)
-                found_boundary = True
-        pos = p_end + 1
-
-    if not found_boundary:
-        raise Rejection.bad_request(
-            "missing multipart boundary parameter",
-            WebErrorCode.INVALID_MULTIPART,
-        )
-    return boundary_str^
-
-
-# ===-----------------------------------------------------------------------===#
-# Sans-I/O Streaming MultipartParser (Exposed in perno_web.spi)
-# ===-----------------------------------------------------------------------===#
-
-
-@fieldwise_init
-struct PartHeader(Copyable, Defaultable, Deinitable, Equatable, Movable, Send):
-    var name: String
-    var value: String
-
-    @inline(.always)
-    def __init__(out self):
-        self.name = String()
-        self.value = String()
-
-    def __eq__(self, other: Self) -> Bool:
-        return self.name == other.name and self.value == other.value
-
-
-struct MultipartPartMeta(Copyable, Defaultable, Deinitable, Movable, Send):
-    """Parsed headers and `Content-Disposition` metadata for one multipart part.
-    """
-
-    var name: String
-    var filename: Optional[String]
-    var content_type: Optional[String]
-    var headers: List[PartHeader]
-
-    def __init__(out self):
-        self.name = String()
-        self.filename = None
-        self.content_type = None
-        self.headers = List[PartHeader]()
-
-    def __init__(
-        out self,
-        var name: String,
-        var filename: Optional[String],
-        var content_type: Optional[String],
-        var headers: List[PartHeader],
-    ):
-        self.name = name^
-        self.filename = filename^
-        self.content_type = content_type^
-        self.headers = headers^
-
-    def __init__(out self, *, copy: Self):
-        self.name = copy.name
-        self.filename = copy.filename.copy()
-        self.content_type = copy.content_type.copy()
-        self.headers = copy.headers.copy()
-
-
-struct MultipartEvent(Deinitable, Movable):
-    """Streaming event produced by `MultipartParser.next_event()`."""
-
-    comptime KIND_NEED_MORE: UInt8 = 0
-    comptime KIND_PART_HEADERS: UInt8 = 1
-    comptime KIND_PART_DATA: UInt8 = 2
-    comptime KIND_PART_END: UInt8 = 3
-    comptime KIND_FINISHED: UInt8 = 4
-
-    var kind: UInt8
-    var meta: Optional[MultipartPartMeta]
-    var data: Bytes
-
-    @inline(.always)
-    def __init__(out self, kind: UInt8):
-        self.kind = kind
-        self.meta = None
-        self.data = Bytes()
-
-    @inline(.always)
-    def __init__(out self, var meta: MultipartPartMeta):
-        self.kind = Self.KIND_PART_HEADERS
-        self.meta = Optional(meta^)
-        self.data = Bytes()
-
-    @inline(.always)
-    def __init__(out self, var data: Bytes):
-        self.kind = Self.KIND_PART_DATA
-        self.meta = None
-        self.data = data^
-
-    def __init__(out self, *, deinit move: Self):
-        self.kind = move.kind
-        self.meta = move.meta^
-        self.data = move.data^
-
-    @inline(.always)
-    def take_data(deinit self) -> Bytes:
-        return self.data^
-
-    @inline(.always)
-    def take_meta(deinit self) -> MultipartPartMeta:
-        return self.meta.unsafe_take()
-
-
-@inline(.always)
-def _find_subslice(
-    haystack: Span[UInt8, _], needle: Span[UInt8, _], start: Int = 0
-) -> Int:
-    if start <= 0:
-        return find_subslice(haystack, needle)
-    if start > len(haystack):
-        return -1
-    var idx = find_subslice(
-        haystack.unsafe_subspan(offset=start, length=len(haystack) - start),
-        needle,
-    )
-    return start + idx if idx >= 0 else -1
-
-
-def _parse_content_disposition(
-    val: Span[UInt8, _],
-    mut has_name: Bool,
-    mut name_out: String,
-    mut filename_out: Optional[String],
-) raises Rejection:
-    var n = len(val)
-    var semi = -1
-    for i in range(n):
-        if val[i] == UInt8(ord(";")):
-            semi = i
-            break
-    var disp_end = semi if semi >= 0 else n
-    var disp = _fm_trim_ows(val.unsafe_subspan(offset=0, length=disp_end))
-    if not _eq_ascii_lower(disp, "form-data"):
-        raise Rejection.bad_request(
-            "expected Content-Disposition: form-data",
-            WebErrorCode.INVALID_MULTIPART,
-        )
-    if semi < 0:
-        return
-
-    var pos = semi + 1
-    while pos < n:
-        while pos < n and (
-            val[pos] == 0x20 or val[pos] == 0x09 or val[pos] == UInt8(ord(";"))
-        ):
-            pos += 1
-        if pos >= n:
-            break
-        var eq = -1
-        var p_end = pos
-        var in_quotes = False
-        while p_end < n:
-            var c = val[p_end]
-            if c == UInt8(ord('"')):
-                in_quotes = not in_quotes
-            elif c == UInt8(ord("\\")) and in_quotes and p_end + 1 < n:
-                p_end += 2
-                continue
-            elif c == UInt8(ord(";")) and not in_quotes:
-                break
-            elif c == UInt8(ord("=")) and eq < 0 and not in_quotes:
-                eq = p_end
-            p_end += 1
-        if eq > pos:
-            var pname = _fm_trim_ows(
-                val.unsafe_subspan(offset=pos, length=eq - pos)
-            )
-            var pval = _fm_trim_ows(
-                val.unsafe_subspan(offset=eq + 1, length=p_end - (eq + 1))
-            )
-            var decoded: String
-            if (
-                len(pval) >= 2
-                and pval[0] == UInt8(ord('"'))
-                and pval[len(pval) - 1] == UInt8(ord('"'))
-            ):
-                var inner = pval.unsafe_subspan(offset=1, length=len(pval) - 2)
-                var unesc = List[UInt8](capacity=len(inner))
-                var j = 0
-                while j < len(inner):
-                    if inner[j] == UInt8(ord("\\")) and j + 1 < len(inner):
-                        unesc.append(inner[j + 1])
-                        j += 2
-                    else:
-                        if inner[j] == 0x00:
-                            raise Rejection.bad_request(
-                                "NUL byte in Content-Disposition parameter",
-                                WebErrorCode.INVALID_MULTIPART,
-                            )
-                        unesc.append(inner[j])
-                        j += 1
-                if not validate_utf8(Span(unesc)):
-                    raise Rejection.bad_request(
-                        "invalid UTF-8 in Content-Disposition parameter",
-                        WebErrorCode.INVALID_MULTIPART,
-                    )
-                decoded = String(unsafe_from_utf8=Span(unesc))
-            else:
-                for j in range(len(pval)):
-                    if pval[j] == 0x00:
-                        raise Rejection.bad_request(
-                            "NUL byte in Content-Disposition parameter",
-                            WebErrorCode.INVALID_MULTIPART,
-                        )
-                if not validate_utf8(pval):
-                    raise Rejection.bad_request(
-                        "invalid UTF-8 in Content-Disposition parameter",
-                        WebErrorCode.INVALID_MULTIPART,
-                    )
-                decoded = String(unsafe_from_utf8=pval)
-
-            if _eq_ascii_lower(pname, "name"):
-                has_name = True
-                name_out = decoded^
-            elif _eq_ascii_lower(pname, "filename"):
-                filename_out = Optional(decoded^)
-        pos = p_end + 1
-
-
-def _parse_part_header_block(
-    block: Span[UInt8, _], max_headers: Int
-) raises Rejection -> MultipartPartMeta:
-    var n = len(block)
-    var headers = List[PartHeader]()
-    var has_name = False
-    var field_name = String()
-    var filename: Optional[String] = None
-    var content_type: Optional[String] = None
-
-    var pos = 0
-    while pos < n:
-        var crlf = _find_subslice(block, "\r\n".as_bytes(), pos)
-        var line_end = crlf if crlf >= 0 else n
-        var line = block.unsafe_subspan(offset=pos, length=line_end - pos)
-        pos = (crlf + 2) if crlf >= 0 else n
-        if len(line) == 0:
-            continue
-        if len(headers) >= max_headers:
-            raise Rejection.bad_request(
-                "multipart part exceeds max_part_headers",
-                WebErrorCode.INVALID_MULTIPART,
-            )
-        var colon = -1
-        for i in range(len(line)):
-            if line[i] == UInt8(ord(":")):
-                colon = i
-                break
-        if colon <= 0:
-            raise Rejection.bad_request(
-                "malformed multipart part header",
-                WebErrorCode.INVALID_MULTIPART,
-            )
-        var hname = line.unsafe_subspan(offset=0, length=colon)
-        var hval = _fm_trim_ows(
-            line.unsafe_subspan(
-                offset=colon + 1, length=len(line) - (colon + 1)
-            )
-        )
-        try:
-            validate_header_name(hname)
-            validate_header_value(hval)
-        except:
-            raise Rejection.bad_request(
-                "invalid multipart part header",
-                WebErrorCode.INVALID_MULTIPART,
-            )
-        if not validate_utf8(hval):
-            raise Rejection.bad_request(
-                "invalid UTF-8 in multipart part header",
-                WebErrorCode.INVALID_MULTIPART,
-            )
-
-        var hn_str = String(unsafe_from_utf8=hname)
-        var hv_str = String(unsafe_from_utf8=hval)
-        if _eq_ascii_lower(hname, "content-disposition"):
-            _parse_content_disposition(hval, has_name, field_name, filename)
-        elif _eq_ascii_lower(hname, "content-type"):
-            content_type = Optional(hv_str)
-        headers.append(PartHeader(hn_str^, hv_str^))
-
-    if not has_name:
-        raise Rejection.bad_request(
-            "multipart part missing Content-Disposition name",
-            WebErrorCode.INVALID_MULTIPART,
-        )
-    return MultipartPartMeta(field_name^, filename^, content_type^, headers^)
-
-
-comptime _MP_STATE_PREAMBLE: UInt8 = 0
-comptime _MP_STATE_HEADERS: UInt8 = 1
-comptime _MP_STATE_BODY: UInt8 = 2
-comptime _MP_STATE_EPILOGUE: UInt8 = 3
-comptime _MP_STATE_FINISHED: UInt8 = 4
+    try:
+        return _http_parse_multipart_boundary(ct)
+    except err:
+        raise Rejection.bad_request(err.message, WebErrorCode.INVALID_MULTIPART)
 
 
 struct MultipartParser(Deinitable, Movable):
-    """Streaming incremental RFC 2046/7578 multipart/form-data parser (Sans-I/O, arbitrary chunk splits).
+    """Streaming incremental RFC 2046/7578 multipart parser delegating to `perno_http.spi.MultipartParser`.
     """
 
     var config: MultipartConfig
-    var _dash_boundary: Bytes  # "--" + boundary
-    var _crlf_dash_boundary: Bytes  # "\r\n--" + boundary
-    var _buf: BytesMut
-    var _state: UInt8
-    var _eof_seen: Bool
-    var _total_bytes: Int
-    var _preamble_bytes: Int
-    var _part_count: Int
-    var _current_part_bytes: Int
-    var _current_part_is_file: Bool
+    var _inner: _HttpMultipartParser
 
     def __init__(
         out self,
         boundary: StringSpan,
         config: MultipartConfig = MultipartConfig(),
     ) raises Rejection:
-        validate_multipart_boundary(boundary.as_bytes())
-        self.config = config
-        var db = BytesMut(capacity=2 + boundary.byte_length())
-        db.extend("--".as_bytes())
-        db.extend(boundary.as_bytes())
-        self._dash_boundary = db^.freeze()
-
-        var cdb = BytesMut(capacity=4 + boundary.byte_length())
-        cdb.extend("\r\n--".as_bytes())
-        cdb.extend(boundary.as_bytes())
-        self._crlf_dash_boundary = cdb^.freeze()
-
-        self._buf = BytesMut(capacity=8192)
-        self._state = _MP_STATE_PREAMBLE
-        self._eof_seen = False
-        self._total_bytes = 0
-        self._preamble_bytes = 0
-        self._part_count = 0
-        self._current_part_bytes = 0
-        self._current_part_is_file = False
+        self.config = config.copy()
+        try:
+            self._inner = _HttpMultipartParser(
+                boundary, config.to_http_limits()
+            )
+        except err:
+            raise _mp_http_err_to_rejection(err)
 
     def __init__(out self, *, deinit move: Self):
-        self.config = move.config
-        self._dash_boundary = move._dash_boundary^
-        self._crlf_dash_boundary = move._crlf_dash_boundary^
-        self._buf = move._buf^
-        self._state = move._state
-        self._eof_seen = move._eof_seen
-        self._total_bytes = move._total_bytes
-        self._preamble_bytes = move._preamble_bytes
-        self._part_count = move._part_count
-        self._current_part_bytes = move._current_part_bytes
-        self._current_part_is_file = move._current_part_is_file
+        self.config = move.config^
+        self._inner = move._inner^
 
     @inline(.always)
     def is_finished(self) -> Bool:
-        return self._state == _MP_STATE_FINISHED
+        return self._inner.is_finished()
 
+    @inline(.always)
+    def eof_seen(self) -> Bool:
+        return self._inner.eof_seen()
+
+    @inline(.always)
     def feed(mut self, chunk: Span[UInt8, _]) raises Rejection:
-        """Feeds an incoming body chunk, enforcing `max_body_bytes` incrementally.
-        """
-        var clen = len(chunk)
-        if clen == 0:
-            return
-        if self._total_bytes + clen > self.config.max_body_bytes:
-            raise Rejection.payload_too_large(
-                "multipart body exceeds max_body_bytes",
-                WebErrorCode.PAYLOAD_TOO_LARGE,
-            )
-        self._total_bytes += clen
-        if (
-            self._state != _MP_STATE_EPILOGUE
-            and self._state != _MP_STATE_FINISHED
-        ):
-            self._buf.extend(chunk)
+        try:
+            self._inner.feed(chunk)
+        except err:
+            raise _mp_http_err_to_rejection(err)
 
     @inline(.always)
     def finish_eof(mut self):
-        self._eof_seen = True
+        self._inner.finish_eof()
 
-    def _emit_part_data(
-        mut self, var data: Bytes
-    ) raises Rejection -> MultipartEvent:
-        var dlen = len(data)
-        self._current_part_bytes += dlen
-        if (
-            not self._current_part_is_file
-            and self._current_part_bytes > self.config.max_field_bytes
-        ):
-            raise Rejection.payload_too_large(
-                "multipart field exceeds max_field_bytes",
-                WebErrorCode.PAYLOAD_TOO_LARGE,
-            )
-        return MultipartEvent(data^)
-
+    @inline(.always)
     def next_event(mut self) raises Rejection -> MultipartEvent:
-        """Advances the state machine, returning the next `MultipartEvent` or `KIND_NEED_MORE`.
+        try:
+            return self._inner.next_event()
+        except err:
+            raise _mp_http_err_to_rejection(err)
+
+
+# ===-----------------------------------------------------------------------===#
+# SpoolFile (Async Off-Reactor TOCTOU-Free Disk Spooling + Explicit Cleanup)
+# ===-----------------------------------------------------------------------===#
+
+
+struct SpoolFile(Deinitable, Movable, Send):
+    """Movable async disk-spooled file created with `O_CREAT | O_EXCL | O_NOFOLLOW` (`0o600`).
+
+    All request lifecycle, error, and disconnect paths call `async_cleanup(io)`
+    explicitly rather than relying on `__deinit__` (which remains only as a
+    defensive last-resort guard).
+    """
+
+    var _file: Optional[File]
+    var _dir_file: Optional[File]
+    var _dirfd: Int32
+    var rel_name: String
+    var spool_dir: Optional[String]
+    var size: Int64
+    var _persisted: Bool
+    var _cleaned: Bool
+
+    @doc_hidden
+    def __init__(
+        out self,
+        var file: File,
+        dirfd: Int32,
+        var rel_name: String,
+        size: Int64 = 0,
+        var dir_file: Optional[File] = None,
+        var spool_dir: Optional[String] = None,
+    ):
+        self._file = Optional(file^)
+        self._dir_file = dir_file^
+        self._dirfd = dirfd
+        self.rel_name = rel_name^
+        self.spool_dir = spool_dir^
+        self.size = size
+        self._persisted = False
+        self._cleaned = False
+
+    def __init__(out self, *, deinit move: Self):
+        self._file = move._file^
+        self._dir_file = move._dir_file^
+        self._dirfd = move._dirfd
+        self.rel_name = move.rel_name^
+        self.spool_dir = move.spool_dir^
+        self.size = move.size
+        self._persisted = move._persisted
+        self._cleaned = move._cleaned
+
+    def __deinit__(deinit self):
+        # Defensive last-resort guard only; callers must invoke async_cleanup(io).
+        _ = self._file^
+        _ = self._dir_file^
+
+    @inline(.always)
+    def is_cleaned(self) -> Bool:
+        return self._cleaned
+
+    @inline(.always)
+    def is_persisted(self) -> Bool:
+        return self._persisted
+
+    def read_at[
+        I: Io
+    ](
+        mut self, mut io: I, offset: UInt64, buf: Span[mut=True, UInt8, _]
+    ) raises WebError -> Int:
+        """Reads spooled bytes asynchronously from `offset` off-reactor."""
+        if not self._file or self._cleaned:
+            raise WebError.simple(
+                WebErrorCode.IO, "spool file is already closed"
+            )
+        try:
+            return self._file.unsafe_value().read_at(io, Int64(offset), buf)
+        except err:
+            raise WebError.from_io_error(err, "spool file read_at failed")
+
+    def read_all[
+        I: Io
+    ](
+        mut self, mut io: I, max_bytes: Int = MULTIPART_DEFAULT_MAX_DISK_BYTES
+    ) raises WebError -> Bytes:
+        """Reads the entire spooled file asynchronously (bounded by `max_bytes`).
         """
+        if not self._file or self._cleaned:
+            raise WebError.simple(
+                WebErrorCode.IO, "spool file is already closed"
+            )
+        if self.size > Int64(max_bytes):
+            raise WebError.simple(
+                WebErrorCode.DISK_SPOOL_LIMIT,
+                "spool file exceeds read_all max_bytes",
+            )
+        var cap = Int(self.size) if self.size > 0 else 0
+        var out = BytesMut(capacity=cap)
+        var chunk = List[UInt8](capacity=16384)
+        chunk.resize(16384, UInt8(0))
+        var offset: UInt64 = 0
         while True:
-            if self._state == _MP_STATE_FINISHED:
-                return MultipartEvent(MultipartEvent.KIND_FINISHED)
-
-            if self._state == _MP_STATE_EPILOGUE:
-                self._buf.clear()
-                self._state = _MP_STATE_FINISHED
-                return MultipartEvent(MultipartEvent.KIND_FINISHED)
-
-            if self._state == _MP_STATE_PREAMBLE:
-                var db = self._dash_boundary.as_span()
-                var dblen = len(db)
-                var sp = self._buf.as_span()
-                var pos = _find_subslice(sp, db, 0)
-                if pos < 0:
-                    var keep = (dblen - 1) if len(sp) >= dblen else len(sp)
-                    var drop_len = len(sp) - keep
-                    if drop_len > 0:
-                        self._preamble_bytes += drop_len
-                        if (
-                            self._preamble_bytes
-                            > self.config.max_part_header_bytes * 8
-                        ):
-                            raise Rejection.bad_request(
-                                "multipart preamble exceeds limit",
-                                WebErrorCode.INVALID_MULTIPART,
-                            )
-                        self._buf.advance(drop_len)
-                    if self._eof_seen:
-                        raise Rejection.bad_request(
-                            "unexpected EOF before multipart boundary",
-                            WebErrorCode.INVALID_MULTIPART,
-                        )
-                    return MultipartEvent(MultipartEvent.KIND_NEED_MORE)
-
-                # Must be at start of stream OR preceded by '\n'
-                if pos > 0 and sp[pos - 1] != 0x0A:
-                    self._preamble_bytes += pos + 1
-                    self._buf.advance(pos + 1)
-                    continue
-
-                var after = pos + dblen
-                if len(sp) < after + 2:
-                    if pos > 0:
-                        self._preamble_bytes += pos
-                        self._buf.advance(pos)
-                    if self._eof_seen:
-                        raise Rejection.bad_request(
-                            "truncated multipart boundary",
-                            WebErrorCode.INVALID_MULTIPART,
-                        )
-                    return MultipartEvent(MultipartEvent.KIND_NEED_MORE)
-
-                if sp[after] == UInt8(ord("-")) and sp[after + 1] == UInt8(
-                    ord("-")
-                ):
-                    self._buf.advance(after + 2)
-                    self._state = _MP_STATE_EPILOGUE
-                    continue
-
-                var k = after
-                while k < len(sp) and (sp[k] == 0x20 or sp[k] == 0x09):
-                    k += 1
-                if k >= len(sp):
-                    if pos > 0:
-                        self._buf.advance(pos)
-                    if self._eof_seen:
-                        raise Rejection.bad_request(
-                            "truncated multipart boundary line",
-                            WebErrorCode.INVALID_MULTIPART,
-                        )
-                    return MultipartEvent(MultipartEvent.KIND_NEED_MORE)
-
-                if sp[k] == 0x0D:
-                    if k + 1 >= len(sp):
-                        if pos > 0:
-                            self._buf.advance(pos)
-                        if self._eof_seen:
-                            raise Rejection.bad_request(
-                                "truncated multipart boundary CRLF",
-                                WebErrorCode.INVALID_MULTIPART,
-                            )
-                        return MultipartEvent(MultipartEvent.KIND_NEED_MORE)
-                    if sp[k + 1] == 0x0A:
-                        self._part_count += 1
-                        if self._part_count > self.config.max_parts:
-                            raise Rejection.bad_request(
-                                "multipart exceeds max_parts",
-                                WebErrorCode.INVALID_MULTIPART,
-                            )
-                        self._buf.advance(k + 2)
-                        self._state = _MP_STATE_HEADERS
-                        continue
-
-                # False match in preamble
-                self._preamble_bytes += pos + 1
-                self._buf.advance(pos + 1)
-                continue
-
-            if self._state == _MP_STATE_HEADERS:
-                var sp = self._buf.as_span()
-                var end_hdr = _find_subslice(sp, "\r\n\r\n".as_bytes(), 0)
-                if end_hdr < 0:
-                    if len(sp) > self.config.max_part_header_bytes:
-                        raise Rejection.bad_request(
-                            (
-                                "multipart part headers exceed"
-                                " max_part_header_bytes"
-                            ),
-                            WebErrorCode.INVALID_MULTIPART,
-                        )
-                    if self._eof_seen:
-                        raise Rejection.bad_request(
-                            "unexpected EOF in multipart part headers",
-                            WebErrorCode.INVALID_MULTIPART,
-                        )
-                    return MultipartEvent(MultipartEvent.KIND_NEED_MORE)
-
-                if end_hdr + 4 > self.config.max_part_header_bytes:
-                    raise Rejection.bad_request(
-                        "multipart part headers exceed max_part_header_bytes",
-                        WebErrorCode.INVALID_MULTIPART,
-                    )
-                var meta = _parse_part_header_block(
-                    sp.unsafe_subspan(offset=0, length=end_hdr),
-                    self.config.max_part_headers,
+            var n = self.read_at(io, offset, Span(chunk))
+            if n <= 0:
+                break
+            if len(out) + n > max_bytes:
+                raise WebError.simple(
+                    WebErrorCode.DISK_SPOOL_LIMIT,
+                    "spool file exceeds read_all max_bytes",
                 )
-                self._buf.advance(end_hdr + 4)
-                self._current_part_bytes = 0
-                self._current_part_is_file = Bool(meta.filename)
-                self._state = _MP_STATE_BODY
-                return MultipartEvent(meta^)
+            out.extend(Span(chunk).unsafe_subspan(offset=0, length=n))
+            offset += UInt64(n)
+        return out^.freeze()
 
-            # _MP_STATE_BODY
-            var cdb = self._crlf_dash_boundary.as_span()
-            var cdblen = len(cdb)
-            var sp = self._buf.as_span()
-            var pos = _find_subslice(sp, cdb, 0)
-            if pos < 0:
-                var keep = (cdblen - 1) if len(sp) >= cdblen else len(sp)
-                var safe_len = len(sp) - keep
-                if safe_len > 0:
-                    var chunk = self._buf.split_to(safe_len).freeze()
-                    return self._emit_part_data(chunk^)
-                if self._eof_seen:
-                    raise Rejection.bad_request(
-                        "unexpected EOF inside multipart part body",
-                        WebErrorCode.INVALID_MULTIPART,
+    def persist_to[
+        I: Io
+    ](mut self, mut io: I, dst_path: StringSpan) raises WebError:
+        """Persists the spooled file to `dst_path` off-reactor and closes the temp handle cleanly.
+        """
+        if not self._file or self._cleaned:
+            raise WebError.simple(
+                WebErrorCode.IO, "spool file is already closed"
+            )
+        var dst_str = String(dst_path)
+        var renamed = False
+        if case .some(ref sdir) = self.spool_dir:
+            var src_path = String(sdir, "/", self.rel_name)
+            try:
+                rename(io, src_path, dst_str)
+                renamed = True
+            except:
+                renamed = False
+
+        if not renamed:
+            # Cross-device or dirfd-only fallback: async copy to dst_path + unlink temp.
+            var opts = OpenOptions.create_new(0o600)
+            var dst_file: File
+            try:
+                dst_file = File.open_async(io, dst_str, opts)
+            except err:
+                raise WebError.from_io_error(
+                    err, "failed to create destination file for persist_to"
+                )
+            var buf = List[UInt8](capacity=16384)
+            buf.resize(16384, UInt8(0))
+            var offset: UInt64 = 0
+            try:
+                while True:
+                    var n = self._file.unsafe_value().read_at(
+                        io, Int64(offset), Span(buf)
                     )
-                return MultipartEvent(MultipartEvent.KIND_NEED_MORE)
-
-            if pos > 0:
-                var chunk = self._buf.split_to(pos).freeze()
-                return self._emit_part_data(chunk^)
-
-            # pos == 0: check suffix after "\r\n--" + boundary
-            if len(sp) < cdblen + 2:
-                if self._eof_seen:
-                    raise Rejection.bad_request(
-                        "unexpected EOF at multipart closing boundary",
-                        WebErrorCode.INVALID_MULTIPART,
+                    if n <= 0:
+                        break
+                    _ = dst_file.write_all_at(
+                        io,
+                        Int64(offset),
+                        Span(buf).unsafe_subspan(offset=0, length=n),
                     )
-                return MultipartEvent(MultipartEvent.KIND_NEED_MORE)
+                    offset += UInt64(n)
+            except err:
+                try:
+                    dst_file^.close(io)
+                except:
+                    pass
+                raise WebError.from_io_error(
+                    err, "failed to copy spooled file to destination"
+                )
+            try:
+                dst_file^.close(io)
+            except err:
+                raise WebError.from_io_error(
+                    err, "failed to close destination file for persist_to"
+                )
+            # Temp file still needs unlink since we copied instead of renaming.
+            self._persisted = False
+            self.async_cleanup(io)
+            self._persisted = True
+            return
 
-            if sp[cdblen] == UInt8(ord("-")) and sp[cdblen + 1] == UInt8(
-                ord("-")
-            ):
-                self._buf.advance(cdblen + 2)
-                self._state = _MP_STATE_EPILOGUE
-                return MultipartEvent(MultipartEvent.KIND_PART_END)
+        self._persisted = True
+        self.async_cleanup(io)
 
-            var k = cdblen
-            while k < len(sp) and (sp[k] == 0x20 or sp[k] == 0x09):
-                k += 1
-            if k >= len(sp):
-                if self._eof_seen:
-                    raise Rejection.bad_request(
-                        "unexpected EOF after multipart boundary",
-                        WebErrorCode.INVALID_MULTIPART,
-                    )
-                return MultipartEvent(MultipartEvent.KIND_NEED_MORE)
-
-            if sp[k] == 0x0D:
-                if k + 1 >= len(sp):
-                    if self._eof_seen:
-                        raise Rejection.bad_request(
-                            "unexpected EOF after multipart boundary CR",
-                            WebErrorCode.INVALID_MULTIPART,
-                        )
-                    return MultipartEvent(MultipartEvent.KIND_NEED_MORE)
-                if sp[k + 1] == 0x0A:
-                    self._part_count += 1
-                    if self._part_count > self.config.max_parts:
-                        raise Rejection.bad_request(
-                            "multipart exceeds max_parts",
-                            WebErrorCode.INVALID_MULTIPART,
-                        )
-                    self._buf.advance(k + 2)
-                    self._state = _MP_STATE_HEADERS
-                    return MultipartEvent(MultipartEvent.KIND_PART_END)
-
-            # Not an actual boundary (binary body happened to contain "\r\n--boundary" + non-CRLF/non-"--")
-            var false_chunk = self._buf.split_to(2).freeze()
-            return self._emit_part_data(false_chunk^)
+    def async_cleanup[I: Io](mut self, mut io: I):
+        """Explicitly closes the FD and unlinks via `remove_file_at(dirfd, rel_name)` (idempotent).
+        """
+        if self._cleaned:
+            return
+        self._cleaned = True
+        if self._file:
+            var f = self._file.unsafe_take()
+            try:
+                f^.close(io)
+            except:
+                pass
+        if (
+            not self._persisted
+            and self._dirfd >= 0
+            and self.rel_name.byte_length() > 0
+        ):
+            try:
+                remove_file_at(io, self._dirfd, self.rel_name)
+            except:
+                pass
+        if self._dir_file:
+            var df = self._dir_file.unsafe_take()
+            try:
+                df^.close(io)
+            except:
+                pass
+        self._dirfd = -1
 
 
 # ===-----------------------------------------------------------------------===#
@@ -1081,14 +699,15 @@ struct MultipartParser(Deinitable, Movable):
 # ===-----------------------------------------------------------------------===#
 
 
-@fieldwise_init
-struct UploadedFile(Copyable, Defaultable, Deinitable, Movable, Send):
-    """Materialized uploaded file from a `Multipart` part."""
+struct UploadedFile(Defaultable, Deinitable, Movable, Send):
+    """Materialized uploaded file from a `Multipart` part (in-memory `Bytes` or async `SpoolFile`).
+    """
 
     var name: String
     var filename: Optional[String]
     var content_type: Optional[String]
     var data: Bytes
+    var spool: Optional[SpoolFile]
 
     @inline(.always)
     def __init__(out self):
@@ -1096,19 +715,109 @@ struct UploadedFile(Copyable, Defaultable, Deinitable, Movable, Send):
         self.filename = None
         self.content_type = None
         self.data = Bytes()
+        self.spool = None
 
-    def __init__(out self, *, copy: Self):
-        self.name = copy.name
-        self.filename = copy.filename.copy()
-        self.content_type = copy.content_type.copy()
-        self.data = copy.data.copy()
+    def __init__(
+        out self,
+        var name: String,
+        var filename: Optional[String] = None,
+        var content_type: Optional[String] = None,
+        var data: Bytes = Bytes(),
+        var spool: Optional[SpoolFile] = None,
+    ):
+        self.name = name^
+        self.filename = filename^
+        self.content_type = content_type^
+        self.data = data^
+        self.spool = spool^
+
+    def __init__(out self, *, deinit move: Self):
+        self.name = move.name^
+        self.filename = move.filename^
+        self.content_type = move.content_type^
+        self.data = move.data^
+        self.spool = move.spool^
+
+    @inline(.always)
+    def is_spooled(self) -> Bool:
+        return Bool(self.spool)
+
+    @inline(.always)
+    def size(self) -> Int64:
+        if case .some(ref sf) = self.spool:
+            return sf.size
+        return Int64(len(self.data))
+
+    def read_at[
+        I: Io
+    ](
+        mut self, mut io: I, offset: UInt64, buf: Span[mut=True, UInt8, _]
+    ) raises WebError -> Int:
+        if self.spool:
+            return self.spool.unsafe_value().read_at(io, offset, buf)
+        var sp = self.data.as_span()
+        var off = Int(offset)
+        if off >= len(sp):
+            return 0
+        var avail = len(sp) - off
+        var n = len(buf) if len(buf) < avail else avail
+        for i in range(n):
+            buf[i] = sp[off + i]
+        return n
+
+    def read_all[
+        I: Io
+    ](
+        mut self, mut io: I, max_bytes: Int = MULTIPART_DEFAULT_MAX_DISK_BYTES
+    ) raises WebError -> Bytes:
+        if self.spool:
+            return self.spool.unsafe_value().read_all(io, max_bytes=max_bytes)
+        if len(self.data) > max_bytes:
+            raise WebError.simple(
+                WebErrorCode.DISK_SPOOL_LIMIT, "uploaded file exceeds max_bytes"
+            )
+        return self.data.copy()
+
+    def persist_to[
+        I: Io
+    ](mut self, mut io: I, dst_path: StringSpan) raises WebError:
+        if self.spool:
+            self.spool.value().persist_to(io, dst_path)
+            return
+        var opts = OpenOptions.create_new(0o600)
+        var f: File
+        try:
+            f = File.open_async(io, String(dst_path), opts)
+        except err:
+            raise WebError.from_io_error(
+                err, "failed to create destination file for persist_to"
+            )
+        try:
+            if len(self.data) > 0:
+                _ = f.write_all_at(io, Int64(0), self.data.as_span())
+        except err:
+            try:
+                f^.close(io)
+            except:
+                pass
+            raise WebError.from_io_error(
+                err, "failed to write uploaded file to destination"
+            )
+        try:
+            f^.close(io)
+        except err:
+            raise WebError.from_io_error(
+                err, "failed to close destination file for persist_to"
+            )
+
+    def async_cleanup[I: Io](mut self, mut io: I):
+        """Explicitly cleans up any underlying `SpoolFile` asynchronously."""
+        if self.spool:
+            self.spool.value().async_cleanup(io)
 
 
 struct MultipartField[origin: MutOrigin](Deinitable, Movable):
     """Streaming view over a single multipart part (`read_chunk()`, `bytes()`, `text()`, `into_uploaded_file()`).
-
-    Bound to the owning `Multipart`'s mutable origin so the parent cannot be dropped
-    or moved while a field view is active.
     """
 
     var _mp: MutPointer[Multipart, Self.origin]
@@ -1147,8 +856,6 @@ struct MultipartField[origin: MutOrigin](Deinitable, Movable):
         return self.meta.headers
 
     def read_chunk(mut self) raises Rejection -> Optional[Bytes]:
-        """Streams the next data chunk of this part without buffering the whole payload.
-        """
         if self._eof:
             return None
         var chunk = self._mp[]._read_active_part_chunk()
@@ -1157,8 +864,6 @@ struct MultipartField[origin: MutOrigin](Deinitable, Movable):
         return chunk^
 
     def bytes(mut self) raises Rejection -> Bytes:
-        """Collects all remaining bytes of this part (bounded by `max_field_bytes` / `max_body_bytes`).
-        """
         var first: Optional[Bytes] = None
         var bm = BytesMut()
         while True:
@@ -1181,7 +886,6 @@ struct MultipartField[origin: MutOrigin](Deinitable, Movable):
         return bm^.freeze()
 
     def text(mut self) raises Rejection -> String:
-        """Collects this part as strict UTF-8 `String`."""
         var b = self.bytes()
         if len(b) == 0:
             return String()
@@ -1193,8 +897,111 @@ struct MultipartField[origin: MutOrigin](Deinitable, Movable):
         return String(unsafe_from_utf8=b.as_span())
 
     def into_uploaded_file(deinit self) raises Rejection -> UploadedFile:
+        """Materializes this part into memory or spills to an async `SpoolFile` past `disk_spool_threshold`.
+        """
         var s = self^
-        var data = s.bytes()
+        ref cfg = s._mp[]._parser.config
+        if not cfg.spooling_enabled():
+            var data = s.bytes()
+            return UploadedFile(
+                name=s.meta.name,
+                filename=s.meta.filename.copy(),
+                content_type=s.meta.content_type.copy(),
+                data=data^,
+            )
+
+        var threshold = cfg.disk_spool_threshold
+        var max_disk = cfg.max_disk_bytes
+        var max_files = cfg.max_open_spool_files
+        var mem = BytesMut()
+        var spool_opt: Optional[SpoolFile] = None
+        var write_off: UInt64 = 0
+
+        try:
+            while True:
+                var chunk_opt = s.read_chunk()
+                if not chunk_opt:
+                    break
+                var chunk = chunk_opt.unsafe_take()
+                var csp = chunk.as_span()
+                if len(csp) == 0:
+                    continue
+
+                if not spool_opt:
+                    if len(mem) + len(csp) <= threshold:
+                        mem.extend(csp)
+                        continue
+                    # Exceeded disk_spool_threshold: transition to async SpoolFile.
+                    if s._mp[]._open_spool_files >= max_files:
+                        raise Rejection.payload_too_large(
+                            "multipart exceeds max_open_spool_files",
+                            WebErrorCode.DISK_SPOOL_LIMIT,
+                        )
+                    var needed = len(mem) + len(csp)
+                    if s._mp[]._total_disk_bytes + needed > max_disk:
+                        raise Rejection.payload_too_large(
+                            "multipart exceeds max_disk_bytes",
+                            WebErrorCode.DISK_SPOOL_LIMIT,
+                        )
+                    var sf = s._mp[]._create_spool_file()
+                    s._mp[]._open_spool_files += 1
+                    spool_opt = Optional(sf^)
+                    if len(mem) > 0:
+                        var msp = mem.as_span()
+                        try:
+                            _ = (
+                                spool_opt.unsafe_value()
+                                ._file.unsafe_value()
+                                .write_all_at(s._mp[]._io, Int64(0), msp)
+                            )
+                        except err:
+                            raise Rejection.from_web_error(
+                                WebError.from_io_error(
+                                    err, "multipart spool write failed"
+                                )
+                            )
+                        write_off = UInt64(len(msp))
+                        spool_opt.unsafe_value().size = Int64(write_off)
+                        s._mp[]._total_disk_bytes += len(msp)
+                        mem.clear()
+
+                # Already spooled to disk: check disk quota and write chunk off-reactor.
+                if s._mp[]._total_disk_bytes + len(csp) > max_disk:
+                    raise Rejection.payload_too_large(
+                        "multipart exceeds max_disk_bytes",
+                        WebErrorCode.DISK_SPOOL_LIMIT,
+                    )
+                try:
+                    _ = (
+                        spool_opt.unsafe_value()
+                        ._file.unsafe_value()
+                        .write_all_at(s._mp[]._io, Int64(write_off), csp)
+                    )
+                except err:
+                    raise Rejection.from_web_error(
+                        WebError.from_io_error(
+                            err, "multipart spool write failed"
+                        )
+                    )
+                write_off += UInt64(len(csp))
+                spool_opt.unsafe_value().size = Int64(write_off)
+                s._mp[]._total_disk_bytes += len(csp)
+        except rej:
+            # Explicit async_cleanup(io) on EVERY error / disconnect / quota breach!
+            if spool_opt:
+                spool_opt.unsafe_value().async_cleanup(s._mp[]._io)
+            s._mp[].async_cleanup()
+            raise rej^
+
+        if spool_opt:
+            return UploadedFile(
+                name=s.meta.name,
+                filename=s.meta.filename.copy(),
+                content_type=s.meta.content_type.copy(),
+                data=Bytes(),
+                spool=spool_opt^,
+            )
+        var data = mem^.freeze() if len(mem) > 0 else Bytes()
         return UploadedFile(
             name=s.meta.name,
             filename=s.meta.filename.copy(),
@@ -1203,8 +1010,9 @@ struct MultipartField[origin: MutOrigin](Deinitable, Movable):
         )
 
 
-struct Multipart(Deinitable, FromRequest, Movable):
-    """Streaming `FromRequest` extractor for `multipart/form-data` bodies."""
+struct Multipart(Deinitable, FromRequest, Movable, OpenApiInput):
+    """Streaming `FromRequest` extractor for `multipart/form-data` bodies with optional async disk spooling.
+    """
 
     var _io: WebIo
     var _stream: BodyStream
@@ -1212,6 +1020,8 @@ struct Multipart(Deinitable, FromRequest, Movable):
     var _in_part: Bool
     var _finished: Bool
     var _aborted: Bool
+    var _total_disk_bytes: Int
+    var _open_spool_files: Int
 
     @doc_hidden
     def __init__(
@@ -1226,6 +1036,8 @@ struct Multipart(Deinitable, FromRequest, Movable):
         self._in_part = False
         self._finished = False
         self._aborted = False
+        self._total_disk_bytes = 0
+        self._open_spool_files = 0
 
     def __init__(out self, *, deinit move: Self):
         self._io = move._io.copy()
@@ -1234,9 +1046,77 @@ struct Multipart(Deinitable, FromRequest, Movable):
         self._in_part = move._in_part
         self._finished = move._finished
         self._aborted = move._aborted
+        self._total_disk_bytes = move._total_disk_bytes
+        self._open_spool_files = move._open_spool_files
+
+    def _create_spool_file(mut self) raises Rejection -> SpoolFile:
+        ref cfg = self._parser.config
+        var owned_dir: Optional[File] = None
+        var dirfd = cfg.spool_dirfd
+        if dirfd < 0:
+            guard case .some(ref sdir) = cfg.spool_dir else:
+                raise Rejection.internal("multipart spool_dir not configured")
+            try:
+                var df = File.open_dir(self._io, sdir, no_follow=True)
+                dirfd = df.fd
+                owned_dir = Optional(df^)
+            except err:
+                raise Rejection.from_web_error(
+                    WebError.from_io_error(
+                        err, "failed to open multipart spool directory"
+                    )
+                )
+        try:
+            var f, rel = File.create_unique_at(
+                self._io, dirfd, prefix="perno_spool_", mode=0o600
+            )
+            return SpoolFile(
+                f^,
+                dirfd,
+                rel^,
+                size=0,
+                dir_file=owned_dir^,
+                spool_dir=cfg.spool_dir.copy(),
+            )
+        except err:
+            if owned_dir:
+                var df = owned_dir.unsafe_take()
+                try:
+                    df^.close(self._io)
+                except:
+                    pass
+            raise Rejection.from_web_error(
+                WebError.from_io_error(
+                    err, "failed to create unique multipart spool file"
+                )
+            )
+
+    def async_cleanup(mut self):
+        """Aborts any remaining unread stream cleanly."""
+        if not self._aborted and not self._finished:
+            self._aborted = True
+            self._stream.abort()
+
+    def collect_files(mut self) raises Rejection -> List[UploadedFile]:
+        """Collects all remaining parts as `UploadedFile`s, explicitly cleaning up ALL spooled files on any error/disconnect.
+        """
+        var files = List[UploadedFile]()
+        try:
+            while True:
+                var field_opt = self.next_field()
+                if not field_opt:
+                    break
+                var uf = field_opt.unsafe_take().into_uploaded_file()
+                files.append(uf^)
+        except rej:
+            for i in range(len(files)):
+                files[i].async_cleanup(self._io)
+            self.async_cleanup()
+            raise rej^
+        return files^
 
     def _pump_feed(mut self) raises Rejection:
-        if self._parser._eof_seen:
+        if self._parser.eof_seen():
             return
         var chunk_opt: Optional[Bytes]
         try:
@@ -1277,7 +1157,6 @@ struct Multipart(Deinitable, FromRequest, Movable):
                 self._in_part = False
                 self._finished = True
                 return None
-            # KIND_NEED_MORE
             self._pump_feed()
 
     def next_field(
@@ -1287,7 +1166,6 @@ struct Multipart(Deinitable, FromRequest, Movable):
         """
         if self._aborted or self._finished:
             return None
-        # Drain any unread bytes of the previous part
         while self._in_part:
             _ = self._read_active_part_chunk()
 
@@ -1310,7 +1188,6 @@ struct Multipart(Deinitable, FromRequest, Movable):
             if ev.kind == MultipartEvent.KIND_NEED_MORE:
                 self._pump_feed()
                 continue
-            # Defensive: PART_END / PART_DATA outside active part
             self._in_part = False
 
     @staticmethod
@@ -1364,7 +1241,7 @@ struct Multipart(Deinitable, FromRequest, Movable):
                     "multipart body exceeds limit"
                 )
 
-        var eff_config = config
+        var eff_config = config.copy()
         eff_config.max_body_bytes = eff_max
         var parser: MultipartParser
         try:
@@ -1389,6 +1266,11 @@ struct Multipart(Deinitable, FromRequest, Movable):
             bstream = BodyStream.from_chunks(chunks^)
 
         return Self(WebIo.from_io(io), bstream^, parser^)
+
+    @staticmethod
+    def openapi_input(mut reg: SchemaRegistry, mut route: RouteSchema):
+        _ = reg
+        route.set_request_body("multipart/form-data", '{"type":"object"}', True)
 
     @staticmethod
     def from_request[

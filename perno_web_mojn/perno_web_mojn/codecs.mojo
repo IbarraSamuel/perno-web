@@ -4,20 +4,29 @@ from std.collections import Array, Span
 from std.memory import Pointer, unsafe_memcpy
 
 from mojn import (
+    ByteBufferSink,
     JsonDecoder,
     JsonDeserializable,
     JsonError,
     JsonErrorKind,
+    JsonSchemaOverride,
     JsonSerializable,
     JsonSerializer,
     KindTag,
     Mode,
     ParseLimits,
     parse_json,
+    write_json_to_sink,
+    write_raw_to_sink,
 )
 from perno.bytes import Bytes, BytesMut
 from perno.spi import Send
-from perno_web.spi import base64_decode, base64_encode
+from perno_web.spi import (
+    OpenApiSchema,
+    SchemaRegistry,
+    base64_decode,
+    base64_encode,
+)
 
 from .sink import _BytesMutSink, write_mojn_to_bytes_mut
 
@@ -91,8 +100,10 @@ struct JsonBytes(
     Deinitable,
     Equatable,
     JsonDeserializable,
+    JsonSchemaOverride,
     JsonSerializable,
     Movable,
+    OpenApiSchema,
     Send,
     Sized,
 ):
@@ -170,6 +181,15 @@ struct JsonBytes(
         var decoded = _decode_b64_to_bytes(s.as_bytes())
         return Self(decoded^)
 
+    @staticmethod
+    def write_json_schema[S: ByteBufferSink](mut sink: S) raises JsonError:
+        write_raw_to_sink(sink, '{"type":"string","contentEncoding":"base64"}')
+
+    @staticmethod
+    def openapi_schema(mut reg: SchemaRegistry) -> String:
+        _ = reg
+        return String('{"type":"string","contentEncoding":"base64"}')
+
 
 # ===-----------------------------------------------------------------------===#
 # JsonInlineStr[MAX_LEN] (100% Zero-Alloc Bounded UTF-8 String Codec)
@@ -182,8 +202,10 @@ struct JsonInlineStr[MAX_LEN: Int = 64](
     Deinitable,
     Equatable,
     JsonDeserializable,
+    JsonSchemaOverride,
     JsonSerializable,
     Movable,
+    OpenApiSchema,
     Send,
     Sized,
     Writable,
@@ -264,6 +286,17 @@ struct JsonInlineStr[MAX_LEN: Int = 64](
         out._len = written
         return out^
 
+    @staticmethod
+    def write_json_schema[S: ByteBufferSink](mut sink: S) raises JsonError:
+        write_raw_to_sink(sink, '{"type":"string","maxLength":')
+        write_json_to_sink(Self.MAX_LEN, sink)
+        write_raw_to_sink(sink, "}")
+
+    @staticmethod
+    def openapi_schema(mut reg: SchemaRegistry) -> String:
+        _ = reg
+        return String('{"type":"string","maxLength":', Self.MAX_LEN, "}")
+
 
 # ===-----------------------------------------------------------------------===#
 # JsonRaw (Pre-Validated RFC 8259 Raw JSON Bytes Passthrough)
@@ -339,8 +372,10 @@ struct JsonRaw(
     Deinitable,
     Equatable,
     JsonDeserializable,
+    JsonSchemaOverride,
     JsonSerializable,
     Movable,
+    OpenApiSchema,
     Send,
     Sized,
 ):
@@ -423,3 +458,12 @@ struct JsonRaw(
         var buf = BytesMut(capacity=128)
         _capture_decoder_to_bytes_mut(dec, buf, 0)
         return Self(unsafe_validated=buf^.freeze())
+
+    @staticmethod
+    def write_json_schema[S: ByteBufferSink](mut sink: S) raises JsonError:
+        write_raw_to_sink(sink, "{}")
+
+    @staticmethod
+    def openapi_schema(mut reg: SchemaRegistry) -> String:
+        _ = reg
+        return String("{}")

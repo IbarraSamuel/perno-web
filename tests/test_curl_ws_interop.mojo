@@ -689,7 +689,7 @@ def test_curl_h1_h2_and_python_rfc6455_ws_interop() raises:
             assert_true("data: event-one" in c_sse_h2, c_sse_h2)
             assert_true("data: event-two" in c_sse_h2, c_sse_h2)
 
-            # 6. curl --compressed (Accept-Encoding: deflate, gzip) + gzipped request body decompression + bomb -> 413
+            # 6. curl --compressed (Accept-Encoding: zstd, br, gzip, deflate) + gzipped request body decompression + bomb -> 413
             var c_comp = _run_checked_cmd(
                 String(
                     t"curl --http2 --cacert {ca_path}"
@@ -700,6 +700,29 @@ def test_curl_h1_h2_and_python_rfc6455_ws_interop() raises:
             )
             assert_true('"name":"interop-get"' in c_comp, c_comp)
             assert_true("code=200" in c_comp, c_comp)
+
+            # Live curl br & zstd compression interop when local curl supports them
+            var curl_ver = run("curl --version")
+            if "brotli" in curl_ver:
+                var c_br = _run_checked_cmd(
+                    String(
+                        t"curl --http1.1 -sS -i --compressed"
+                        t" -H 'Accept-Encoding: br'"
+                        t" 'http://127.0.0.1:{pport}/items/7'"
+                    )
+                )
+                assert_true("content-encoding: br" in c_br.lower(), c_br)
+                assert_true('"name":"interop-get"' in c_br, c_br)
+            if "zstd" in curl_ver:
+                var c_zstd = _run_checked_cmd(
+                    String(
+                        t"curl --http1.1 -sS -i --compressed"
+                        t" -H 'Accept-Encoding: zstd'"
+                        t" 'http://127.0.0.1:{pport}/items/7'"
+                    )
+                )
+                assert_true("content-encoding: zstd" in c_zstd.lower(), c_zstd)
+                assert_true('"name":"interop-get"' in c_zstd, c_zstd)
 
             var c_decomp = _run_checked_cmd(
                 String(

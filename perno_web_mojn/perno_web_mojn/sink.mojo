@@ -3,8 +3,11 @@
 from std.memory import MutPointer, Pointer
 
 from mojn import (
+    DEFAULT_SCHEMA_MAX_DEPTH,
     ByteBufferSink,
+    JsonError,
     write_json_pretty_to_sink,
+    write_json_schema,
     write_json_to_sink,
 )
 from perno.bytes import BytesMut
@@ -69,3 +72,25 @@ def write_mojn_pretty_to_bytes_mut[
         Pointer(to=buf).unsafe_origin_cast[MutUntrackedOrigin]()
     )
     write_json_pretty_to_sink[T, _BytesMutSink](val, sink, indent, initial_hint)
+
+
+@inline(.always)
+def write_mojn_schema_to_bytes_mut[
+    T: AnyType
+](
+    mut buf: BytesMut,
+    max_depth: Int = DEFAULT_SCHEMA_MAX_DEPTH,
+    ref_prefix: StringSpan = "#/$defs/",
+    include_schema_uri: Bool = False,
+) raises JsonError:
+    """Emits an OpenAPI 3.1 / JSON Schema 2020-12 schema for `T` directly into `buf` via `ByteBufferSink`.
+    """
+    var sink = _BytesMutSink(
+        Pointer(to=buf).unsafe_origin_cast[MutUntrackedOrigin]()
+    )
+    write_json_schema[T, _BytesMutSink](
+        sink,
+        max_depth=max_depth,
+        ref_prefix=ref_prefix,
+        include_schema_uri=include_schema_uri,
+    )

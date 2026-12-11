@@ -20,13 +20,16 @@ from perno import (
 )
 from perno.bytes import Bytes, BytesMut
 from perno.core.traits import Send
-from perno.io.traits import Io, IoGroup
+from perno.io.traits import EagerIo, Io, IoGroup
 from perno.sched import RuntimeApp
 from perno.service import Service
 from perno.spi import Proactor, Runtime, with_default_runtime
 from perno_http import (
+    ArcConnectionInfo,
     ClientBuilder,
     DateCache,
+    HeaderId,
+    HeaderMap,
     HttpClient,
     HttpServer,
     Method,
@@ -37,13 +40,24 @@ from perno_http import (
 )
 from perno_web.extract import Path, State, StateRef
 from perno_web.json import Json
+from perno_web.metrics import MetricsLayer, MetricsRegistry
 from perno_web.middleware import (
     BodyLimitLayer,
     RequestIdLayer,
     SecurityHeadersLayer,
     TraceLayer,
 )
+from perno_web.openapi import OpenApiBuilder, OpenApiInfo, OpenApiSpec
 from perno_web.router import App, Router
+from perno_web.security import (
+    RateLimitAlgorithm,
+    RateLimitConfig,
+    RateLimitKeyKind,
+    RateLimitLayer,
+    TrustedProxyConfig,
+    TrustedProxyLayer,
+    resolve_client_ip,
+)
 from perno_web.ws import WS_OPCODE_TEXT, WsConfig, WsFrameCodec
 from tests.support.alloc_spy_guard import AllocSpy
 
@@ -510,6 +524,113 @@ def test_upgraded_json_and_ws_codec_zero_alloc() raises:
                 " thread allocs"
             ),
         )
+
+
+def test_v02_security_metrics_and_openapi_zero_alloc() raises:
+    var spy = AllocSpy()
+
+    def _ok_txt() -> StaticString:
+        return "ok"
+
+    var metrics = MetricsRegistry()
+    var r = Router()
+    r.get("/ok", _ok_txt)
+    var spec = OpenApiBuilder.from_router(
+        r, OpenApiInfo(String("AllocSpy API"), String("0.2.0"))
+    )
+    spec.mount(r)
+
+    var tcfg = TrustedProxyConfig(insert_extensions=False)
+    tcfg.trust_cidr("10.0.0.0/8")
+
+    var rl_cfg = RateLimitConfig(
+        rate_per_sec=1_000_000.0,
+        burst=1_000_000,
+        algorithm=RateLimitAlgorithm.GCRA,
+        key_kind=RateLimitKeyKind.CLIENT_IP,
+        max_entries=1024,
+        shared_across_shards=False,
+        metrics=Optional(metrics.copy()),
+    )
+
+    var app = App(r^)
+    app.with_metrics(metrics)
+    var svc = MetricsLayer(metrics).layer(
+        RateLimitLayer(rl_cfg).layer(
+            TrustedProxyLayer(tcfg).layer(app^.into_service())
+        )
+    )
+
+    var io = EagerIo()
+    var tok = StopToken()
+    var peer = SockAddr.parse_ip("10.0.0.1", 443)
+    var local = SockAddr.parse_ip("127.0.0.1", 8080)
+    var ci = ArcConnectionInfo.create(peer, local)
+    var uri_ok = Uri.parse(Bytes.from_static("/ok"))
+    var uri_oa = Uri.parse(Bytes.from_static("/openapi.json"))
+    var xff_hdrs = HeaderMap()
+    xff_hdrs.append(HeaderId.X_FORWARDED_FOR, "198.51.100.10, 10.0.0.2")
+
+    # Warmup (populates per-shard RateLimit slot & scratch pool)
+    for _ in range(16):
+        var req1 = Request(Method.GET, uri_ok.copy())
+        req1.connection_info = Optional(ci.copy())
+        var resp1 = svc.call(io, req1^, tok)
+        assert_equal(resp1.status, StatusCode.OK)
+        resp1.take_body().abort()
+
+        var req2 = Request(Method.GET, uri_oa.copy())
+        req2.connection_info = Optional(ci.copy())
+        var resp2 = svc.call(io, req2^, tok)
+        assert_equal(resp2.status, StatusCode.OK)
+        resp2.take_body().abort()
+
+        var _ip, _proto = resolve_client_ip(peer, False, xff_hdrs, tcfg)
+        _ = _ip^
+
+    if spy.active:
+        spy.reset()
+
+    # Steady-state measured loop: 200 iterations of Metrics + RateLimit + TrustedProxy + cached /openapi.json
+    for _ in range(200):
+        var req1 = Request(Method.GET, uri_ok.copy())
+        req1.connection_info = Optional(ci.copy())
+        var resp1 = svc.call(io, req1^, tok)
+        assert_equal(resp1.status, StatusCode.OK)
+        resp1.take_body().abort()
+
+        var req2 = Request(Method.GET, uri_oa.copy())
+        req2.connection_info = Optional(ci.copy())
+        var resp2 = svc.call(io, req2^, tok)
+        assert_equal(resp2.status, StatusCode.OK)
+        resp2.take_body().abort()
+
+        var _ip, _proto = resolve_client_ip(peer, False, xff_hdrs, tcfg)
+        _ = _ip^
+
+    if spy.active:
+        var cnt = spy.count()
+        var tcnt = spy.thread_count()
+        if cnt != UInt64(0) or tcnt != UInt64(0):
+            spy.dump_recent()
+        assert_equal(
+            cnt,
+            UInt64(0),
+            (
+                "v0.2 Metrics + RateLimit + TrustedProxy + cached OpenAPI hot"
+                " path must hit 0 allocs"
+            ),
+        )
+        assert_equal(
+            tcnt,
+            UInt64(0),
+            (
+                "v0.2 Metrics + RateLimit + TrustedProxy + cached OpenAPI hot"
+                " path must hit 0 thread allocs"
+            ),
+        )
+
+    svc.on_shard_shutdown(io)
 
 
 def main() raises:

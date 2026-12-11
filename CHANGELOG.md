@@ -1,0 +1,53 @@
+# Changelog
+
+All notable changes to `perno-web` are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and `perno-web` adheres to lockstep `0.2.0` minor versioning across the Perno stack (`perno`, `perno-tls`, `perno-http`, `perno-compress`, `perno-ws`, `perno-web`).
+
+## [0.2.0] - 2026-12-11
+
+### Compatibility & Upgrade Notes
+
+- **100% additive Tier-1 surface (`55/55` `+0` exports in `perno_web`)**: all existing v0.1 imports and handler signatures remain source-compatible.
+- All new v0.2 capabilities live in six opt-in feature facades:
+  - `perno_web.openapi`
+  - `perno_web.security`
+  - `perno_web.auth`
+  - `perno_web.session`
+  - `perno_web.metrics`
+  - `perno_web.stream`
+- Core `perno_web` remains **100% `mojn`-free** and introduces **zero** new FFI or `libcrypto` runtime dependencies (all new v0.2 cryptography is pure Mojo).
+
+### Added
+
+- **Lockstep `0.2.0` Upstream Adoption**:
+  - Pinned `perno 0.2.0` (`f5f8a81c06da0c534202d2e49bf2502c3ac63f48`), `perno-tls 0.2.0` (`f2f3fe24c94242913fb7079f05be439078c155a5`), `perno-http 0.2.0`, `perno-compress 0.2.0`, and `perno-ws 0.2.0` (`e06f7f60a8f7686701b723b983879ed337c7c00b`).
+  - `perno_web.compression`: thin `CompressionLayer` & `DecompressionLayer` over `perno_compress` adding `zstd` (level 3) and Brotli `br` (quality 4) alongside `gzip`/`deflate`, streaming `Body.Stream` compression, `Cache-Control: no-transform` + `NoCompression` BREACH opt-out, and pre-limit decompression-bomb protection (`413`).
+  - `perno_web.ws`: thin `WebSocketUpgrade` over `perno_ws` supporting both HTTP/1.1 `101` upgrades and RFC 8441 HTTP/2 Extended CONNECT (`200 OK`, requiring `Sec-WebSocket-Version: 13` without `Sec-WebSocket-Key`), RFC 7692 `permessage-deflate`, and `WsHeartbeat`. (`WebSocket` is now a direct re-export of `perno_ws.WebSocket`, raising `WsError` / `WsErrorCode` directly.)
+  - `perno_web.form_multipart`: delegated Sans-I/O framing to `perno_http.spi.MultipartParser` and added async off-reactor multipart disk spooling (`SpoolFile`, `UploadedFile.{read_at, read_all, persist_to, async_cleanup}`, `File.create_unique_at(dirfd, mode=0o600)` + `O_EXCL`/`O_NOFOLLOW`, `max_disk_bytes = 64 MiB`, `max_open_spool_files = 16`, explicit `async_cleanup(io)` on every error/disconnect path).
+- **Pure-Mojo Constant-Time Cryptography (`perno_web._crypto`, internal)**:
+  - `SHA-256`, `SHA-512` (FIPS 180-4), `HMAC-SHA256` (RFC 4231), `HKDF-SHA256` (RFC 5869), `ChaCha20-Poly1305` (RFC 8439), `XChaCha20-Poly1305` (192-bit `io_fill_random` nonces), strict unpadded `base64url`, and `Ed25519` over `SHA-512` (constant-time scalar multiplication + strict RFC 8032 / Wycheproof malleability rejection for $S \ge L$, small-order points, non-canonical field elements, and negative zero), using `perno.spi.{constant_time_eq, secure_zero}`.
+- **OpenAPI 3.1 (`perno_web.openapi`)**:
+  - Zero-private-API OpenAPI 3.1.0 generation via public `std.reflection.reflect[T]` plus `OpenApiSchema` / `OpenApiInput` / `OpenApiOutput` traits and `SchemaRegistry.register_raw_schema` (enabling `perno_web_mojn` wire-accurate schemas).
+  - Optional 8-byte thin `schema_fn` hook on `RouteRecord` (zero hot-path cost), cycle-guarded (`visiting` + `max_depth = 32`) `OpenApiBuilder.{from_router, from_app}`, pre-rendered cached `Bytes` `GET /openapi.json` (`alloc_spy == 0`), and opt-in CSP-hardened `OpenApiDocsRouter` (disabled by default).
+- **Production Security Middleware (`perno_web.security`)**:
+  - `TrustedProxyLayer` + `ClientIp` + `OriginalProto`: default-deny `perno.io.CidrRange` allowlist, right-to-left RFC 7239 `Forwarded` / `X-Forwarded-For` peeling (`max_hops = 8`), `::ffff:` IPv4-mapped IPv6 unmapping.
+  - `RateLimitLayer`: pre-allocated per-shard open-addressed LRU table (`max_entries = 65_536`, `alloc_spy == 0`) wrapping `perno.resilience.{GcraRateLimiter, TokenBucket}` driven by `io.io_now_ns()`, returning `429` + `Retry-After` + `X-RateLimit-*`, with optional striped cross-shard mode.
+  - `CsrfLayer` + `CsrfToken` + `verify_csrf_form_token`: Fetch Metadata (`Sec-Fetch-Site`) + BREACH XOR-masked HMAC double-submit cookie (`__Host-csrf` + `Secure` by default, configurable for non-TLS dev/tests), zero body buffering on streaming/multipart requests.
+- **Authentication & JWT (`perno_web.auth`)**:
+  - `BearerAuth`, constant-time `ApiKeyAuth[header_name]` / `ApiKeyConfig`, and `JwtAuth[Claims]` / `VerifiedJwt` / `JwtKeyRing` / `JwtSigner` (`HS256` & `EdDSA`, mandatory `alg` allowlist rejecting `alg=none`, `io.io_wall_now_ns()` `exp`/`nbf`/`iat` + `leeway_secs`, `iss`/`aud` string & array validation, `kid` key rotation, zero-copy `VerifiedJwt.claims_bytes()` seam for `perno_web_mojn`).
+- **Signed/Encrypted Cookies & Sessions (`perno_web.session`)**:
+  - `CookieKeyRing` (rotation + `secure_zero` on drop), `SignedCookieJar` (HKDF + HMAC over `name || 0x00 || value`), `EncryptedCookieJar` (`XChaCha20-Poly1305` with 192-bit nonces and `name || 0x00 || scope` AAD, `<= 4096 B`), `trait SessionStore`, TSan-clean sharded `InMemorySessionStore` (DST virtual clock TTL + exact LRU cap), and `SessionLayer` / `Session` (`.regenerate_id()`, `.destroy()`).
+- **All-Shard Metrics & Prometheus Exposition (`perno_web.metrics`)**:
+  - `@align(128)` cache-line-padded per-shard slots with relaxed atomics and `perno.introspect.HdrLatencyHistogram` (`sum_ns`, `count_le_ns`), TSan-clean all-shard `MetricsRegistry.{snapshot, render_prometheus}`, `MetricsLayer` (`alloc_spy == 0` on request hot path), and `Router.with_metrics` / `App.with_metrics` (preserving `size_of[RouterService]() <= 256 B`).
+- **Streaming NDJSON (`perno_web.stream` & `perno_web.spi`)**:
+  - Shared `NdjsonLineReader` + `is_ndjson_content_type` + `WebLimitsConfig.{ndjson_max_line_bytes, ndjson_max_items, ndjson_max_total_bytes}` enforcing `413` while accumulating before `\n`.
+  - `NdjsonStream`, `Ndjson[T]`, `NdjsonSender[T]`, and `NdjsonResponse.{spawn, spawn_ctx}` over `BodyChannel` (safe with `TimeoutLayer` and `on_shard_shutdown` drain).
+- **Optional `perno_web_mojn` `0.2.0` (`mojn 0.3.1`, strictly isolated in `[feature.mojn]`)**:
+  - OpenAPI 3.1 / JSON Schema Draft 2020-12 bridge (`OpenApiSchema`/`OpenApiInput`/`OpenApiOutput` on `Mojn[T]`, `MojnPretty[T]`, `MojnDoc`, `MojnNdjson[T]`, `MojnNdjsonReader[T]`, `MojnNdjsonStream`, `MojnNdjsonResponse`, `MojnJwtClaims[T]`) via `mojn.write_json_schema[T]` + `SchemaRegistry.register_raw_schema` + `JsonSchemaOverride` on `JsonBytes`, `JsonInlineStr[N]`, and `JsonRaw`.
+  - Streaming NDJSON (`MojnNdjson[T]`, `MojnNdjsonReader[T]`, `MojnNdjsonStream`, `MojnNdjsonSender[T]`, `MojnNdjsonResponse`) sharing `perno_web.spi.NdjsonLineReader` (pre-`\n` `413`, per-stream `fill_hash_seed(io)`, `TimeoutLayer`-safe `BodyChannel`, `alloc_spy == 0`).
+  - Zero-crypto-duplication JWT claims decoding (`MojnJwtClaims[T]`, `decode_jwt_claims[T]`) over `perno_web.auth.VerifiedJwt.claims_bytes()` supporting `@__annotation(json_attr.*)` and RFC 7519 `aud: OneOf[String, List[String]]`.
+
+## [0.1.0] - 2026-12-08
+
+- Initial `perno-web` release: radix routing, typed extractors, built-in `Json[T]`, middleware layers, WebSockets, SSE, cookies, forms/multipart, static files, DEFLATE/gzip/zlib compression, live TLS reload, and optional `perno_web_mojn` companion.

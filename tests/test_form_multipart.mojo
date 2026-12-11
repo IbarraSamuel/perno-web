@@ -3,10 +3,12 @@
 from std.collections import List
 from std.testing import TestSuite, assert_equal, assert_false, assert_true
 
+from perno import FiberIo, StopToken, sim_run
 from perno.bytes import Bytes, BytesMut
-from perno.core.stop import StopToken
 from perno.io.traits import EagerIo
+from perno.proactor import SimProactor
 from perno.service import Service
+from perno.spi import create_dir, read_dir, remove_file
 from perno_http import (
     Body,
     BodyStream,
@@ -15,6 +17,7 @@ from perno_http import (
     Request,
     Response,
     StatusCode,
+    Uri,
 )
 from perno_web.error import Rejection, WebErrorCode
 from perno_web.extract import RequestParts
@@ -26,6 +29,7 @@ from perno_web.form_multipart import (
     MultipartConfig,
     MultipartEvent,
     MultipartParser,
+    SpoolFile,
     UploadedFile,
     parse_multipart_boundary,
 )
@@ -408,6 +412,153 @@ def test_multipart_security_caps_and_handler() raises:
     var resp = svc.call(io, req^, tok)
     assert_equal(resp.status, StatusCode.OK)
     assert_equal(resp.take_body().collect(io), Bytes.from_static("x=ok;y=yes"))
+
+
+def test_multipart_disk_spool_sim_proactor_strict_fds() raises:
+    def _entry(mut io: FiberIo[SimProactor]) raises -> Bool:
+        create_dir(io, "/spool")
+        create_dir(io, "/persisted")
+
+        # 1. Spool file exceeding disk_spool_threshold=16 -> O_EXCL unique file, read_at, read_all, persist_to, cleanup
+        var big_payload = BytesMut(capacity=128)
+        for i in range(128):
+            big_payload.push(UInt8(ord("A") + (i % 26)))
+        var payload_bytes = big_payload^.freeze()
+
+        var wire = BytesMut()
+        wire.extend(
+            "--SP\r\nContent-Disposition: form-data;"
+            ' name="small"\r\n\r\nhi\r\n--SP\r\nContent-Disposition: form-data;'
+            ' name="big"; filename="data.bin"\r\nContent-Type:'
+            " application/octet-stream\r\n\r\n".as_bytes()
+        )
+        wire.extend(payload_bytes.as_span())
+        wire.extend("\r\n--SP--\r\n".as_bytes())
+
+        var req1 = Request(
+            Method.POST,
+            Uri.parse(Bytes.from_static("/upload")),
+            body=Body.full(wire^.freeze()),
+        )
+        req1.headers.append(
+            HeaderId.CONTENT_TYPE, "multipart/form-data; boundary=SP"
+        )
+        var parts1, body1 = RequestParts.from_request(req1^)
+        var cfg1 = MultipartConfig(
+            max_body_bytes=4096,
+            disk_spool_threshold=16,
+            spool_dir=Optional(String("/spool")),
+            max_disk_bytes=1024,
+            max_open_spool_files=4,
+        )
+        var mp1 = Multipart.from_request_with_config(io, parts1, body1^, cfg1)
+        var files1 = mp1.collect_files()
+        assert_equal(len(files1), 2)
+        assert_false(files1[0].is_spooled())
+        assert_equal(files1[0].data, Bytes.from_static("hi"))
+        assert_true(files1[1].is_spooled())
+        assert_equal(files1[1].size(), Int64(128))
+
+        # Verify async read_at + read_all
+        var slice_buf = List[UInt8](capacity=10)
+        slice_buf.resize(10, UInt8(0))
+        var n_read = files1[1].read_at(io, UInt64(5), Span(slice_buf))
+        assert_equal(n_read, 10)
+        assert_equal(
+            Span(slice_buf),
+            payload_bytes.as_span().unsafe_subspan(offset=5, length=10),
+        )
+        var full_back = files1[1].read_all(io)
+        assert_equal(full_back, payload_bytes)
+
+        # Persist to /persisted/out.bin & verify temp spool dir is empty!
+        files1[1].persist_to(io, "/persisted/out.bin")
+        var entries_after_persist = read_dir(io, "/spool")
+        assert_equal(len(entries_after_persist), 0)
+        remove_file(io, "/persisted/out.bin")
+        for i in range(len(files1)):
+            files1[i].async_cleanup(io)
+
+        # 2. Disk quota breach (max_disk_bytes=64) -> 413 DISK_SPOOL_LIMIT & ZERO leaked spool files/FDs!
+        var wire2 = BytesMut()
+        wire2.extend(
+            '--SP\r\nContent-Disposition: form-data; name="f1";'
+            ' filename="1.bin"\r\n\r\n'.as_bytes()
+        )
+        for _ in range(40):
+            wire2.push(UInt8(ord("X")))
+        wire2.extend(
+            '\r\n--SP\r\nContent-Disposition: form-data; name="f2";'
+            ' filename="2.bin"\r\n\r\n'.as_bytes()
+        )
+        for _ in range(40):
+            wire2.push(UInt8(ord("Y")))
+        wire2.extend("\r\n--SP--\r\n".as_bytes())
+
+        var req2 = Request(
+            Method.POST,
+            Uri.parse(Bytes.from_static("/upload")),
+            body=Body.full(wire2^.freeze()),
+        )
+        req2.headers.append(
+            HeaderId.CONTENT_TYPE, "multipart/form-data; boundary=SP"
+        )
+        var parts2, body2 = RequestParts.from_request(req2^)
+        var cfg2 = MultipartConfig(
+            max_body_bytes=4096,
+            disk_spool_threshold=16,
+            spool_dir=Optional(String("/spool")),
+            max_disk_bytes=64,
+            max_open_spool_files=4,
+        )
+        var mp2 = Multipart.from_request_with_config(io, parts2, body2^, cfg2)
+        var quota_hit = False
+        var quota_code = WebErrorCode.INTERNAL
+        try:
+            _ = mp2.collect_files()
+        except rej:
+            quota_code = rej.code
+            quota_hit = True
+        assert_true(quota_hit)
+        assert_equal(quota_code, WebErrorCode.DISK_SPOOL_LIMIT)
+        # Explicit async_cleanup(io) MUST have removed BOTH f1 and partial f2!
+        assert_equal(len(read_dir(io, "/spool")), 0)
+
+        # 3. Mid-stream truncation/disconnect error after spooling part 1 -> 0 leaked FDs/files!
+        var wire3 = BytesMut()
+        wire3.extend(
+            '--SP\r\nContent-Disposition: form-data; name="f1";'
+            ' filename="1.bin"\r\n\r\n'.as_bytes()
+        )
+        for _ in range(40):
+            wire3.push(UInt8(ord("Z")))
+        wire3.extend(
+            '\r\n--SP\r\nContent-Disposition: form-data; name="f2";'
+            ' filename="2.bin"\r\n\r\ntruncated-without-end'.as_bytes()
+        )
+        var req3 = Request(
+            Method.POST,
+            Uri.parse(Bytes.from_static("/upload")),
+            body=Body.full(wire3^.freeze()),
+        )
+        req3.headers.append(
+            HeaderId.CONTENT_TYPE, "multipart/form-data; boundary=SP"
+        )
+        var parts3, body3 = RequestParts.from_request(req3^)
+        var mp3 = Multipart.from_request_with_config(io, parts3, body3^, cfg1)
+        var trunc_hit = False
+        try:
+            _ = mp3.collect_files()
+        except:
+            trunc_hit = True
+        assert_true(trunc_hit)
+        assert_equal(len(read_dir(io, "/spool")), 0)
+
+        return True
+
+    var res = sim_run(_entry, seed=501, strict_fds=True)
+    assert_true(res.value)
+    assert_true(res.zero_leaks)
 
 
 def main() raises:

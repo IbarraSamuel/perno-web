@@ -35,6 +35,14 @@ from perno_http import (
     StatusCode,
     Uri,
 )
+from perno_web._openapi_schema import (
+    RouteSchemaFn,
+    capture_route_schema_0,
+    capture_route_schema_1,
+    capture_route_schema_2,
+    capture_route_schema_3,
+    capture_route_schema_4,
+)
 from perno_web.error import IntoResponse, Rejection, WebError, WebErrorCode
 from perno_web.extract import (
     ConnInfo,
@@ -58,6 +66,7 @@ from perno_web.extract import (
     _TypeStateSlot,
     _type_fnv1a_64,
 )
+from perno_web.metrics import MetricsRegistry
 from perno_web.json import Json
 from perno_web.response import (
     BodyLimitAware,
@@ -195,16 +204,31 @@ struct RouteMeta(Copyable, Defaultable, Deinitable, Movable, Send):
         self.response_type = ""
 
 
-@fieldwise_init
 struct RouteRecord(Copyable, Deinitable, Movable, Send):
-    """Registered route catalog entry for runtime inspection and v0.2 OpenAPI.
-    """
+    """Registered route catalog entry for runtime inspection and OpenAPI 3.1."""
 
     var id: Int
     var method_mask: UInt16
     var pattern: String
     var meta: RouteMeta
     var param_names: List[String]
+    var schema_fn: Optional[RouteSchemaFn]
+
+    def __init__(
+        out self,
+        id: Int,
+        method_mask: UInt16,
+        var pattern: String,
+        var meta: RouteMeta,
+        var param_names: List[String],
+        schema_fn: Optional[RouteSchemaFn] = None,
+    ):
+        self.id = id
+        self.method_mask = method_mask
+        self.pattern = pattern^
+        self.meta = meta^
+        self.param_names = param_names^
+        self.schema_fn = schema_fn
 
     def __init__(out self, *, copy: Self):
         self.id = copy.id
@@ -212,6 +236,7 @@ struct RouteRecord(Copyable, Deinitable, Movable, Send):
         self.pattern = copy.pattern
         self.meta = copy.meta.copy()
         self.param_names = copy.param_names.copy()
+        self.schema_fn = copy.schema_fn
 
 
 # ===-----------------------------------------------------------------------===#
@@ -1899,6 +1924,7 @@ struct _RouterInner(Defaultable, Deinitable, Movable, Send):
     var limits: WebLimitsConfig
     var limits_explicit: Bool
     var app_states: List[_TypeStateSlot]
+    var metrics: Optional[MetricsRegistry]
 
     def __init__(out self):
         self.tree = RadixTree()
@@ -1910,6 +1936,7 @@ struct _RouterInner(Defaultable, Deinitable, Movable, Send):
         self.limits = WebLimitsConfig()
         self.limits_explicit = False
         self.app_states = List[_TypeStateSlot]()
+        self.metrics = None
 
     def insert_app_state[
         S: Copyable & Deinitable & Send
@@ -2095,6 +2122,8 @@ struct RouterService(BodyLimitAware, Copyable, Deinitable, Movable, Service):
         var m = shared.tree.match_path(req.uri.path_span(), req.method, params)
 
         if m.kind == RouteMatch.KIND_METHOD_NOT_ALLOWED:
+            if case .some(ref met) = shared.metrics:
+                met.record_method_not_allowed(self._shard_id)
             req.take_body().abort()
             return Rejection.method_not_allowed(
                 m^.take_allow_header()
@@ -2120,6 +2149,8 @@ struct RouterService(BodyLimitAware, Copyable, Deinitable, Movable, Service):
             )
 
         if m.kind == RouteMatch.KIND_NOT_FOUND:
+            if case .some(ref met) = shared.metrics:
+                met.record_not_found(self._shard_id)
             if case .some(ref fb) = shared.fallback_handler:
                 var parts, body = RequestParts.from_request(
                     req^,
@@ -2139,10 +2170,16 @@ struct RouterService(BodyLimitAware, Copyable, Deinitable, Movable, Service):
                 )
                 parts._stream_tracker = rt_ptr[].stream_tracker
                 var wio = WebIo.from_io(io)
+                parts._io = Optional(wio.copy())
                 return _dispatch_entry(fb, rt_ptr, wio, parts^, body^, tok)
             req.take_body().abort()
             return Rejection.not_found().into_response()
 
+        if case .some(ref met) = shared.metrics:
+            met.record_match(self._shard_id)
+        var is_h2_ws_connect = req.method == Method.CONNECT and Bool(
+            req.headers.get_span(HeaderId.SEC_WEBSOCKET_VERSION)
+        )
         ref entry = shared.handlers[m.handler_idx]
         var parts, body = RequestParts.from_request(
             req^,
@@ -2162,7 +2199,22 @@ struct RouterService(BodyLimitAware, Copyable, Deinitable, Movable, Service):
         )
         parts._stream_tracker = rt_ptr[].stream_tracker
         var wio = WebIo.from_io(io)
+        parts._io = Optional(wio.copy())
         var resp = _dispatch_entry(entry, rt_ptr, wio, parts^, body^, tok)
+        if case .some(ref met) = shared.metrics:
+            if resp.status == StatusCode.SWITCHING_PROTOCOLS or (
+                is_h2_ws_connect and resp.status == StatusCode.OK
+            ):
+                met.record_ws_upgrade(self._shard_id)
+            elif resp.status.as_u16() >= 400 and resp.status.as_u16() < 500:
+                met.record_rejection(self._shard_id)
+            if case .some(ct_sp) = resp.headers.get_span(HeaderId.CONTENT_TYPE):
+                if (
+                    len(ct_sp) >= 17
+                    and ct_sp.unsafe_subspan(offset=0, length=17)
+                    == "text/event-stream".as_bytes()
+                ):
+                    met.record_sse_open(self._shard_id)
         if m.effective_head:
             if not resp.status.must_omit_body() and not resp.headers.contains(
                 HeaderId.CONTENT_LENGTH
@@ -2194,6 +2246,7 @@ struct Router(Defaultable, Deinitable, Movable):
         invoke_fn: _HandlerInvokeFn,
         drop_fn: _HandlerDropFn,
         meta: RouteMeta,
+        schema_fn: Optional[RouteSchemaFn] = None,
     ) raises WebError:
         var segs, pnames = _parse_route_pattern(pattern, is_static=True)
         var h_idx = len(self._inner.handlers)
@@ -2212,6 +2265,7 @@ struct Router(Defaultable, Deinitable, Movable):
                 String(pattern),
                 meta.copy(),
                 pnames^,
+                schema_fn,
             )
         )
 
@@ -2223,6 +2277,7 @@ struct Router(Defaultable, Deinitable, Movable):
         invoke_fn: _HandlerInvokeFn,
         drop_fn: _HandlerDropFn,
         meta: RouteMeta,
+        schema_fn: Optional[RouteSchemaFn] = None,
     ) raises WebError:
         var segs, pnames = _parse_route_pattern(pattern, is_static=False)
         var h_idx = len(self._inner.handlers)
@@ -2241,12 +2296,18 @@ struct Router(Defaultable, Deinitable, Movable):
                 String(pattern),
                 meta.copy(),
                 pnames^,
+                schema_fn,
             )
         )
 
     def route_records(ref self) -> ref[self] List[RouteRecord]:
-        """Returns the registered route table for inspection or v0.2 OpenAPI."""
+        """Returns the registered route table for inspection or OpenAPI 3.1."""
         return self._inner.records
+
+    def with_metrics(mut self, metrics: MetricsRegistry):
+        """Attaches an all-shard `MetricsRegistry` to record route stats automatically.
+        """
+        self._inner.metrics = Optional(metrics.copy())
 
     def with_limits(mut self, limits: WebLimitsConfig):
         """Configures `WebLimitsConfig` on this router (preserved across `nest`/`merge`).
@@ -2303,7 +2364,15 @@ struct Router(Defaultable, Deinitable, Movable):
         if m.response_type.byte_length() == 0:
             m.response_type = reflect[R].name()
         var ctx, df = _box_fn(handler^)
-        self._register(method_mask.bits, pattern, ctx, _invoke_req[R, F], df, m)
+        self._register(
+            method_mask.bits,
+            pattern,
+            ctx,
+            _invoke_req[R, F],
+            df,
+            m,
+            Optional[RouteSchemaFn](capture_route_schema_0[R]),
+        )
 
     # --- `WebContext[WebIo]` handler ---
     def route_ctx[
@@ -2322,7 +2391,15 @@ struct Router(Defaultable, Deinitable, Movable):
         if m.response_type.byte_length() == 0:
             m.response_type = reflect[R].name()
         var ctx, df = _box_fn(handler^)
-        self._register(method_mask.bits, pattern, ctx, _invoke_ctx[R, F], df, m)
+        self._register(
+            method_mask.bits,
+            pattern,
+            ctx,
+            _invoke_ctx[R, F],
+            df,
+            m,
+            Optional[RouteSchemaFn](capture_route_schema_0[R]),
+        )
 
     # --- 0..4 Typed Extractor Handlers ---
     def route[
@@ -2341,7 +2418,15 @@ struct Router(Defaultable, Deinitable, Movable):
         if m.response_type.byte_length() == 0:
             m.response_type = reflect[R].name()
         var ctx, df = _box_fn(handler^)
-        self._register(method_mask.bits, pattern, ctx, _invoke_0[R, F], df, m)
+        self._register(
+            method_mask.bits,
+            pattern,
+            ctx,
+            _invoke_0[R, F],
+            df,
+            m,
+            Optional[RouteSchemaFn](capture_route_schema_0[R]),
+        )
 
     def route[
         E: Movable & Deinitable,
@@ -2363,7 +2448,13 @@ struct Router(Defaultable, Deinitable, Movable):
             m.response_type = reflect[R].name()
         var ctx, df = _box_fn(handler^)
         self._register(
-            method_mask.bits, pattern, ctx, _invoke_1[E1, R, F], df, m
+            method_mask.bits,
+            pattern,
+            ctx,
+            _invoke_1[E1, R, F],
+            df,
+            m,
+            Optional[RouteSchemaFn](capture_route_schema_1[E1, R]),
         )
 
     def route[
@@ -2387,7 +2478,13 @@ struct Router(Defaultable, Deinitable, Movable):
             m.response_type = reflect[R].name()
         var ctx, df = _box_fn(handler^)
         self._register(
-            method_mask.bits, pattern, ctx, _invoke_2[E1, E2, R, F], df, m
+            method_mask.bits,
+            pattern,
+            ctx,
+            _invoke_2[E1, E2, R, F],
+            df,
+            m,
+            Optional[RouteSchemaFn](capture_route_schema_2[E1, E2, R]),
         )
 
     def route[
@@ -2412,7 +2509,13 @@ struct Router(Defaultable, Deinitable, Movable):
             m.response_type = reflect[R].name()
         var ctx, df = _box_fn(handler^)
         self._register(
-            method_mask.bits, pattern, ctx, _invoke_3[E1, E2, E3, R, F], df, m
+            method_mask.bits,
+            pattern,
+            ctx,
+            _invoke_3[E1, E2, E3, R, F],
+            df,
+            m,
+            Optional[RouteSchemaFn](capture_route_schema_3[E1, E2, E3, R]),
         )
 
     def route[
@@ -2444,6 +2547,7 @@ struct Router(Defaultable, Deinitable, Movable):
             _invoke_4[E1, E2, E3, E4, R, F],
             df,
             m,
+            Optional[RouteSchemaFn](capture_route_schema_4[E1, E2, E3, E4, R]),
         )
 
     # --- HTTP Method Shorthands (GET/POST/PUT/DELETE/PATCH/OPTIONS/HEAD/ANY) ---
@@ -3172,6 +3276,7 @@ struct Router(Defaultable, Deinitable, Movable):
                     full_pat^,
                     rec.meta.copy(),
                     pnames^,
+                    rec.schema_fn,
                 )
             )
 
@@ -3206,6 +3311,8 @@ struct Router(Defaultable, Deinitable, Movable):
         if not self._inner.limits_explicit and sub._inner.limits_explicit:
             self._inner.limits = sub._inner.limits
             self._inner.limits_explicit = True
+        if not self._inner.metrics and sub._inner.metrics:
+            self._inner.metrics = sub._inner.metrics.copy()
 
         while len(sub._inner.app_states) > 0:
             var st = sub._inner.app_states.pop()
@@ -3600,6 +3707,11 @@ struct App(Defaultable, Deinitable, Movable):
 
     def route_records(ref self) -> ref[self] List[RouteRecord]:
         return self.router.route_records()
+
+    def with_metrics(mut self, metrics: MetricsRegistry):
+        """Attaches an all-shard `MetricsRegistry` to record route stats automatically.
+        """
+        self.router.with_metrics(metrics)
 
     # --- Delegated generic route helpers on `App` ---
     def route_request[

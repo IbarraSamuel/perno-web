@@ -1,15 +1,15 @@
 [workspace]
 name = "perno_web_mojn"
-version = "0.1.0"
-description = "Optional mojn v0.3 JSON extractor, safe dynamic MojnDoc, and ByteBufferSink adapter for Perno-Web."
+version = "0.2.0"
+description = "Optional mojn v0.3.1 JSON/NDJSON/OpenAPI 3.1/JWT-claims companion package for Perno-Web."
 channels = ["https://conda.modular.com/max-nightly/", "conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 preview = ["pixi-build"]
 
 [package]
 name = "perno-web-mojn"
-version = "0.1.0"
-description = "Optional mojn v0.3 JSON extractor, safe dynamic MojnDoc, and ByteBufferSink adapter for Perno-Web."
+version = "0.2.0"
+description = "Optional mojn v0.3.1 JSON/NDJSON/OpenAPI 3.1/JWT-claims companion package for Perno-Web."
 license = "Apache-2.0"
 homepage = "https://github.com/IbarraSamuel/perno-web"
 repository = "https://github.com/IbarraSamuel/perno-web"
@@ -25,16 +25,16 @@ extra-args = ["--Werror"]
 [package.host-dependencies]
 mojo-compiler = "==1.3.0.dev2026120805"
 perno-web = { path = ".." }
-mojn = { git = "https://github.com/IbarraSamuel/mojn", rev = "b9a3fe647d0677ddf455a9ab76d43bced5428f0a" }
+mojn = { git = "https://github.com/IbarraSamuel/mojn", rev = "afed27b06f63aa4f8197700cea24ffd653f18a70" }
 
 [package.run-dependencies]
 perno-web = { path = ".." }
-mojn = { git = "https://github.com/IbarraSamuel/mojn", rev = "b9a3fe647d0677ddf455a9ab76d43bced5428f0a" }
+mojn = { git = "https://github.com/IbarraSamuel/mojn", rev = "afed27b06f63aa4f8197700cea24ffd653f18a70" }
 
 [dependencies]
 mojo = "==1.3.0.dev2026120805"
 perno-web = { path = ".." }
-mojn = { git = "https://github.com/IbarraSamuel/mojn", rev = "b9a3fe647d0677ddf455a9ab76d43bced5428f0a" }
+mojn = { git = "https://github.com/IbarraSamuel/mojn", rev = "afed27b06f63aa4f8197700cea24ffd653f18a70" }
 
 [tasks]
 test = "mojo run --Werror -I .. -I . ../tests/test_perno_web_mojn.mojo"

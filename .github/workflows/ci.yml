@@ -527,7 +527,7 @@ jobs:
         run: |
           rm -rf "$RUNNER_TEMP/_perno" dist-conda
           git clone https://github.com/IbarraSamuel/perno.git "$RUNNER_TEMP/_perno"
-          git -C "$RUNNER_TEMP/_perno" checkout 6a7602876f91839944de0cf213e66b7d03b66d2f
+          git -C "$RUNNER_TEMP/_perno" checkout f5f8a81c06da0c534202d2e49bf2502c3ac63f48
           bash "$RUNNER_TEMP/ci-run.sh" error "package/${{ matrix.os }}/perno" \
             pixi exec rattler-build build \
               --recipe "$RUNNER_TEMP/_perno/conda.recipe/recipe.yaml" \
@@ -539,7 +539,7 @@ jobs:
         run: |
           rm -rf "$RUNNER_TEMP/_perno_tls"
           git clone https://github.com/IbarraSamuel/perno-tls.git "$RUNNER_TEMP/_perno_tls"
-          git -C "$RUNNER_TEMP/_perno_tls" checkout 120513f343a4ad521a07f4e10907510b23179f83
+          git -C "$RUNNER_TEMP/_perno_tls" checkout f2f3fe24c94242913fb7079f05be439078c155a5
           bash "$RUNNER_TEMP/ci-run.sh" error "package/${{ matrix.os }}/perno-tls" \
             pixi exec rattler-build build \
               --recipe "$RUNNER_TEMP/_perno_tls/conda.recipe/recipe.yaml" \
@@ -548,14 +548,28 @@ jobs:
               -c conda-forge \
               --output-dir dist-conda
 
-      - name: Step 3 — Build pinned perno-http conda package against ./dist-conda
+      - name: Step 3 — Build pinned perno-http, perno-compress, and perno-ws conda packages against ./dist-conda
         run: |
           rm -rf "$RUNNER_TEMP/_perno_http"
           git clone https://github.com/IbarraSamuel/perno-http.git "$RUNNER_TEMP/_perno_http"
-          git -C "$RUNNER_TEMP/_perno_http" checkout 41347af2ba6754e33bddb348e4842d3b9912bd85
+          git -C "$RUNNER_TEMP/_perno_http" checkout e06f7f60a8f7686701b723b983879ed337c7c00b
           bash "$RUNNER_TEMP/ci-run.sh" error "package/${{ matrix.os }}/perno-http" \
             pixi exec rattler-build build \
               --recipe "$RUNNER_TEMP/_perno_http/conda.recipe/recipe.yaml" \
+              -c ./dist-conda \
+              -c https://conda.modular.com/max-nightly \
+              -c conda-forge \
+              --output-dir dist-conda
+          bash "$RUNNER_TEMP/ci-run.sh" error "package/${{ matrix.os }}/perno-compress" \
+            pixi exec rattler-build build \
+              --recipe "$RUNNER_TEMP/_perno_http/perno_compress/conda.recipe/recipe.yaml" \
+              -c ./dist-conda \
+              -c https://conda.modular.com/max-nightly \
+              -c conda-forge \
+              --output-dir dist-conda
+          bash "$RUNNER_TEMP/ci-run.sh" error "package/${{ matrix.os }}/perno-ws" \
+            pixi exec rattler-build build \
+              --recipe "$RUNNER_TEMP/_perno_http/perno_ws/conda.recipe/recipe.yaml" \
               -c ./dist-conda \
               -c https://conda.modular.com/max-nightly \
               -c conda-forge \
@@ -595,9 +609,11 @@ jobs:
           data = json.load(open(sys.argv[1]))
           deps = data.get("depends", [])
           assert any(d.startswith("mojo-compiler ==1.3.0.dev2026120805") for d in deps), f"missing exact mojo-compiler ==1.3.0.dev2026120805 in {deps}"
-          assert any(d == "perno" or d.startswith("perno ") for d in deps), f"missing perno in {deps}"
-          assert any(d == "perno-tls" or d.startswith("perno-tls ") for d in deps), f"missing perno-tls in {deps}"
-          assert any(d == "perno-http" or d.startswith("perno-http ") for d in deps), f"missing perno-http in {deps}"
+          assert any(d == "perno >=0.2.0,<0.3" for d in deps), f"missing perno >=0.2.0,<0.3 in {deps}"
+          assert any(d == "perno-tls >=0.2.0,<0.3" for d in deps), f"missing perno-tls >=0.2.0,<0.3 in {deps}"
+          assert any(d == "perno-http >=0.2.0,<0.3" for d in deps), f"missing perno-http >=0.2.0,<0.3 in {deps}"
+          assert any(d == "perno-compress >=0.2.0,<0.3" for d in deps), f"missing perno-compress >=0.2.0,<0.3 in {deps}"
+          assert any(d == "perno-ws >=0.2.0,<0.3" for d in deps), f"missing perno-ws >=0.2.0,<0.3 in {deps}"
           forbidden_optional = ("go", "rust", "fastapi", "granian", "wrk", "libnghttp2", "mojn", "perno-web-mojn")
           for dep in deps:
               pkg_name = dep.split()[0]
@@ -671,6 +687,8 @@ jobs:
           cd "$CONSUMER_DIR"
           pixi install
           test -f "$CONSUMER_DIR/.pixi/envs/default/lib/mojo/perno_web.mojoc"
+          test -f "$CONSUMER_DIR/.pixi/envs/default/lib/mojo/perno_ws.mojoc"
+          test -f "$CONSUMER_DIR/.pixi/envs/default/lib/mojo/perno_compress.mojoc"
           test -f "$CONSUMER_DIR/.pixi/envs/default/lib/mojo/perno_http.mojoc"
           test -f "$CONSUMER_DIR/.pixi/envs/default/lib/mojo/perno_tls.mojoc"
           test -f "$CONSUMER_DIR/.pixi/envs/default/lib/mojo/perno.mojoc"
@@ -679,9 +697,15 @@ jobs:
           if [ "$(uname -s)" = "Darwin" ]; then
             test -f "$CONSUMER_DIR/.pixi/envs/default/lib/libssl.3.dylib"
             test -f "$CONSUMER_DIR/.pixi/envs/default/lib/libcrypto.3.dylib"
+            test -f "$CONSUMER_DIR/.pixi/envs/default/lib/libzstd.1.dylib"
+            test -f "$CONSUMER_DIR/.pixi/envs/default/lib/libbrotlidec.1.dylib"
+            test -f "$CONSUMER_DIR/.pixi/envs/default/lib/libbrotlienc.1.dylib"
           else
             test -f "$CONSUMER_DIR/.pixi/envs/default/lib/libssl.so.3"
             test -f "$CONSUMER_DIR/.pixi/envs/default/lib/libcrypto.so.3"
+            test -f "$CONSUMER_DIR/.pixi/envs/default/lib/libzstd.so.1"
+            test -f "$CONSUMER_DIR/.pixi/envs/default/lib/libbrotlidec.so.1"
+            test -f "$CONSUMER_DIR/.pixi/envs/default/lib/libbrotlienc.so.1"
           fi
           test -f "$CONSUMER_DIR/.pixi/envs/default/ssl/cert.pem" -o -f "$CONSUMER_DIR/.pixi/envs/default/ssl/cacert.pem"
           pixi run openssl version | grep -qE '^OpenSSL 3\.'
@@ -725,28 +749,84 @@ jobs:
           cache-key: pixi-mojn-
           cache-write: ${{ github.ref == 'refs/heads/main' }}
 
+      - name: Install CI diagnostic wrapper
+        run: |
+          cat <<'EOF' > "$RUNNER_TEMP/ci-run.sh"
+          #!/usr/bin/env bash
+          set -uo pipefail
+
+          level="$1"
+          title="$2"
+          shift 2
+
+          log="$(mktemp "${RUNNER_TEMP:-/tmp}/ci-run.XXXXXX")"
+          clean=""
+          trap 'rm -f "$log" "$clean"' EXIT
+
+          if command -v stdbuf >/dev/null 2>&1; then
+            stdbuf -oL -eL "$@" 2>&1 | tee "$log"
+            rc=${PIPESTATUS[0]}
+          else
+            "$@" 2>&1 | tee "$log"
+            rc=${PIPESTATUS[0]}
+          fi
+
+          if [ "$rc" -ne 0 ]; then
+            esc="$(printf '\033')"
+            clean="$(mktemp "${RUNNER_TEMP:-/tmp}/ci-clean.XXXXXX")"
+            tr -d '\r' < "$log" | sed "s/${esc}\[[0-9;?]*[a-zA-Z]//g" > "$clean"
+            summary="$(tail -n 40 "$clean" || true)"
+            if [ -n "$summary" ]; then
+              msg="$(printf '%s\n' "$summary" | awk '
+                BEGIN { ORS = "" }
+                {
+                  line = $0
+                  if (length(line) > 260) line = substr(line, 1, 257) "..."
+                  gsub(/%/, "%25", line)
+                  if (NR > 1) printf "%%0A"
+                  printf "%s", line
+                }
+              ')"
+            else
+              msg="(no command output captured)"
+            fi
+            esc_title="$(printf '%s\n' "$title (exit $rc)" | awk '
+              BEGIN { ORS = "" }
+              {
+                gsub(/%/, "%25")
+                gsub(/:/, "%3A")
+                gsub(/,/, "%2C")
+                printf "%s", $0
+              }
+            ')"
+            printf '::%s title=%s::%s\n' "$level" "$esc_title" "$msg"
+          fi
+          exit "$rc"
+          EOF
+          chmod +x "$RUNNER_TEMP/ci-run.sh"
+
       - name: Unit, DST, lint-guard & alloc_spy == 0 (perno_web_mojn)
-        run: pixi run -e mojn test-mojn
+        run: bash "$RUNNER_TEMP/ci-run.sh" error "mojn-companion/${{ matrix.os }}/test-mojn" pixi run -e mojn test-mojn
 
       - name: Runnable optional companion example (examples/mojn_companion.mojo)
-        run: pixi run -e mojn test-mojn-examples
+        run: bash "$RUNNER_TEMP/ci-run.sh" error "mojn-companion/${{ matrix.os }}/test-mojn-examples" pixi run -e mojn test-mojn-examples
 
       - name: Optional Mojn benchmark compile check (test-mojn-bench-build)
-        run: pixi run -e mojn test-mojn-bench-build
+        run: bash "$RUNNER_TEMP/ci-run.sh" error "mojn-companion/${{ matrix.os }}/test-mojn-bench-build" pixi run -e mojn test-mojn-bench-build
 
       - name: Isolated .mojoc consumer & alloc_spy == 0 (perno_web_mojn)
-        run: pixi run -e mojn test-mojoc-mojn
+        run: bash "$RUNNER_TEMP/ci-run.sh" error "mojn-companion/${{ matrix.os }}/test-mojoc-mojn" pixi run -e mojn test-mojoc-mojn
 
       - name: External local consumer package test (perno-web-mojn pixi-build-mojo)
-        run: pixi run -e mojn test-mojn-pixi-build
+        run: bash "$RUNNER_TEMP/ci-run.sh" error "mojn-companion/${{ matrix.os }}/test-mojn-pixi-build" pixi run -e mojn test-mojn-pixi-build
 
       - name: AddressSanitizer & LeakSanitizer (perno_web_mojn)
         if: matrix.os != 'ubuntu-24.04-arm'
-        run: pixi run -e mojn test-mojn-asan
+        run: bash "$RUNNER_TEMP/ci-run.sh" error "mojn-companion/${{ matrix.os }}/test-mojn-asan" pixi run -e mojn test-mojn-asan
 
       - name: ThreadSanitizer (perno_web_mojn)
         if: matrix.os != 'ubuntu-24.04-arm'
-        run: pixi run -e mojn test-mojn-tsan
+        run: bash "$RUNNER_TEMP/ci-run.sh" error "mojn-companion/${{ matrix.os }}/test-mojn-tsan" pixi run -e mojn test-mojn-tsan
 
   tested-mojo-version:
     name: Weekly Tested Mojo Version

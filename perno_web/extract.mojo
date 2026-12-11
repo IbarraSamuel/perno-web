@@ -34,6 +34,7 @@ from perno_http import (
     Version,
 )
 from perno_http.spi import QueryPairIter, percent_decode_into
+from perno_web._openapi_schema import OpenApiInput, RouteSchema, SchemaRegistry
 from perno_web.error import IntoResponse, Rejection, WebErrorCode
 from perno_web.response import WebLimitsConfig
 from perno_web.scratch import ResponseScratchPool
@@ -533,6 +534,8 @@ struct RequestParts(Deinitable, Movable):
     var _stream_tracker: Optional[
         MutPointer[ShardStreamTracker, MutUntrackedOrigin]
     ]
+    var _io: Optional[WebIo]
+    var _wall_now_ns: UInt64
 
     def __init__(
         out self,
@@ -565,6 +568,41 @@ struct RequestParts(Deinitable, Movable):
         self._shard_states = None
         self._scratch = None
         self._stream_tracker = None
+        self._io = None
+        self._wall_now_ns = 0
+
+    @inline(.always)
+    def wall_now_ns(mut self) -> UInt64:
+        """Returns wall-clock time in nanoseconds from the request's `Io` (`SimProactor` DST safe).
+        """
+        if self._wall_now_ns != 0:
+            return self._wall_now_ns
+        if self._io:
+            return self._io.value().io_wall_now_ns()
+        return 0
+
+    @inline(.always)
+    def mono_now_ns(mut self) -> UInt64:
+        """Returns monotonic time in nanoseconds from the request's `Io` (`SimProactor` DST safe).
+        """
+        if self._io:
+            return self._io.value().io_now_ns()
+        return 0
+
+    @inline(.always)
+    def _find_app_state[
+        S: Copyable & Deinitable & Send
+    ](self) -> Optional[ImmPointer[S, ImmUntrackedOrigin]]:
+        comptime tname = reflect[S].name()
+        comptime thash = _type_fnv1a_64(tname)
+        var raw = _lookup_app_state_ptr(self._app_states, thash, tname)
+        if case .some(p) = raw:
+            return Optional(
+                p.unsafe_bitcast[S]()
+                .unsafe_mut_cast[False]()
+                .unsafe_origin_cast[ImmUntrackedOrigin]()
+            )
+        return None
 
     @staticmethod
     def from_request(
@@ -922,6 +960,7 @@ struct Path[T: Defaultable & Deinitable & Movable](
     Deinitable,
     FromRequestParts,
     Movable,
+    OpenApiInput,
     Send where conforms_to(T, Send),
 ):
     """Typed path parameter extractor (`Path[Int]`, `Path[String]`, or struct via `reflect[T]`).
@@ -936,6 +975,22 @@ struct Path[T: Defaultable & Deinitable & Movable](
     @inline(.always)
     def into_value(deinit self) -> Self.T:
         return self.value^
+
+    @staticmethod
+    def openapi_input(mut reg: SchemaRegistry, mut route: RouteSchema):
+        comptime if _is_scalar_field_type[Self.T]():
+            var s = reg.schema_for[Self.T]()
+            # Empty name marks a scalar single-path-param schema override
+            # merged into `RouteRecord.param_names[0]` by `OpenApiBuilder`.
+            route.add_param("", "path", True, s)
+        elif reflect[Self.T].is_struct():
+            comptime count = reflect[Self.T].field_count()
+            comptime names = reflect[Self.T].field_names()
+            comptime for idx in range(count):
+                comptime fname = materialize[names[idx]]()
+                comptime FT = reflect[Self.T].FieldAt[idx].T
+                var s = reg.schema_for[FT]()
+                route.add_param(fname, "path", True, s)
 
     @staticmethod
     def from_request_parts(mut parts: RequestParts) raises Rejection -> Self:
@@ -1117,6 +1172,7 @@ struct Query[T: Defaultable & Deinitable & Movable](
     Deinitable,
     FromRequestParts,
     Movable,
+    OpenApiInput,
     Send where conforms_to(T, Send),
 ):
     """Typed query-string extractor decoding `application/x-www-form-urlencoded` pairs via `reflect[T]`.
@@ -1131,6 +1187,18 @@ struct Query[T: Defaultable & Deinitable & Movable](
     @inline(.always)
     def into_value(deinit self) -> Self.T:
         return self.value^
+
+    @staticmethod
+    def openapi_input(mut reg: SchemaRegistry, mut route: RouteSchema):
+        comptime if Self.T != QueryParams and reflect[Self.T].is_struct():
+            comptime count = reflect[Self.T].field_count()
+            comptime names = reflect[Self.T].field_names()
+            comptime for idx in range(count):
+                comptime fname = materialize[names[idx]]()
+                comptime FT = reflect[Self.T].FieldAt[idx].T
+                var s = reg.schema_for[FT]()
+                var req_param = not _is_optional_query_type[FT]()
+                route.add_param(fname, "query", req_param, s)
 
     @staticmethod
     def from_request_parts(mut parts: RequestParts) raises Rejection -> Self:
@@ -1560,7 +1628,9 @@ def check_content_length_and_collect[
         raise Rejection.from_http_error(err)
 
 
-struct RawBytes(Copyable, Defaultable, Deinitable, FromRequest, Movable, Send):
+struct RawBytes(
+    Copyable, Defaultable, Deinitable, FromRequest, Movable, OpenApiInput, Send
+):
     """Body-consuming extractor returning raw `Bytes` bounded by `parts.body_limit`.
     """
 
@@ -1579,6 +1649,15 @@ struct RawBytes(Copyable, Defaultable, Deinitable, FromRequest, Movable, Send):
         return self.bytes^
 
     @staticmethod
+    def openapi_input(mut reg: SchemaRegistry, mut route: RouteSchema):
+        _ = reg
+        route.set_request_body(
+            "application/octet-stream",
+            '{"type":"string","format":"binary"}',
+            True,
+        )
+
+    @staticmethod
     def from_request[
         I: Io
     ](
@@ -1590,7 +1669,9 @@ struct RawBytes(Copyable, Defaultable, Deinitable, FromRequest, Movable, Send):
         return Self(b^)
 
 
-struct Text(Copyable, Defaultable, Deinitable, FromRequest, Movable, Send):
+struct Text(
+    Copyable, Defaultable, Deinitable, FromRequest, Movable, OpenApiInput, Send
+):
     """Body-consuming extractor validating strict RFC 3629 UTF-8 into a `String`.
     """
 
@@ -1607,6 +1688,11 @@ struct Text(Copyable, Defaultable, Deinitable, FromRequest, Movable, Send):
     @inline(.always)
     def into_string(deinit self) -> String:
         return self.text^
+
+    @staticmethod
+    def openapi_input(mut reg: SchemaRegistry, mut route: RouteSchema):
+        _ = reg
+        route.set_request_body("text/plain", '{"type":"string"}', True)
 
     @staticmethod
     def from_request[

@@ -44,7 +44,9 @@ from perno_web import (
     RequestIdLayer,
     SecurityHeadersLayer,
 )
-from perno_web.spi import serve_listener
+from perno_web.auth import JwtKeyRing, JwtSigner, JwtValidationConfig
+from perno_web.openapi import OpenApiBuilder, OpenApiInfo
+from perno_web.spi import TestClient, serve_listener
 from perno_web_mojn import (
     CaseStyle,
     JsonBytes,
@@ -52,6 +54,8 @@ from perno_web_mojn import (
     JsonRaw,
     Mojn,
     MojnDoc,
+    MojnJwtClaims,
+    MojnNdjson,
     MojnPretty,
     OneOf,
     json_attr,
@@ -94,6 +98,23 @@ def _doc_ptr_handler(var doc: MojnDoc) -> String:
         return "err"
     except:
         return "err"
+
+
+@__annotation(json_attr.camel_case)
+@fieldwise_init
+struct _MojocClaims(Movable):
+    var sub: String
+    var aud: OneOf[String, List[String]]
+
+
+def _mojoc_ndjson_handler(
+    var batch: MojnNdjson[_MojocOrder],
+) -> MojnNdjson[_MojocOrder]:
+    return batch^
+
+
+def _mojoc_jwt_handler(var auth: MojnJwtClaims[_MojocClaims]) -> String:
+    return auth^.into_claims().sub
 
 
 struct _SrvArg[S: Service & Copyable & Deinitable](Deinitable, Movable):
@@ -249,6 +270,60 @@ def test_mojoc_mojn_sim_roundtrip() raises:
     )
     var presp = pretty^.into_response()
     assert_equal(presp.status, StatusCode.OK)
+
+    # Verify v0.2 OpenAPI 3.1 + MojnNdjson + MojnJwtClaims across precompiled `.mojoc` boundaries!
+    var secret = "mojoc-consumer-jwt-hs256-secret-key"
+    var ring = JwtKeyRing.hs256(
+        secret.as_bytes(),
+        config=JwtValidationConfig(allow_hs256=True, require_exp=False),
+    )
+    var signer = JwtSigner.hs256(secret.as_bytes())
+    var oapi_app = App()
+    oapi_app.with_state(ring.copy())
+    oapi_app.post("/orders", _order_handler)
+    oapi_app.post("/ndjson", _mojoc_ndjson_handler)
+    oapi_app.get("/me", _mojoc_jwt_handler)
+    var spec = OpenApiBuilder.from_app(
+        oapi_app, OpenApiInfo("Mojoc Consumer API", "0.2.0")
+    )
+    var sdoc = MojnDoc.from_bytes(spec.json_bytes())
+    assert_equal(sdoc["openapi"].as_string().value(), "3.1.0")
+    var oref = (
+        sdoc["paths"]["/orders"]["post"]["requestBody"]["content"][
+            "application/json"
+        ]["schema"]["$ref"]
+        .as_string()
+        .value()
+    )
+    assert_true(oref.startswith("#/components/schemas/"))
+    var okey = String(oref[byte=21:])
+    assert_equal(
+        sdoc["components"]["schemas"][okey]["properties"]["traceId"][
+            "maxLength"
+        ]
+        .as_int64()
+        .value(),
+        Int64(64),
+    )
+    assert_equal(
+        len(
+            sdoc["components"]["schemas"][okey]["properties"]["refKey"]["oneOf"]
+        ),
+        2,
+    )
+    var tc = TestClient(oapi_app^.into_service())
+    var jwt_tok = signer.sign_claims_json(
+        '{"sub":"mojoc-user","aud":["a","b"]}'.as_bytes()
+    )
+    var auth_h = HeaderMap()
+    auth_h.append_validated(
+        HeaderId.AUTHORIZATION,
+        Bytes(),
+        Bytes.copy_from(String("Bearer ", jwt_tok).as_bytes()),
+    )
+    var me_r = tc.get("/me", headers=auth_h^)
+    assert_equal(me_r.status, StatusCode.OK)
+    assert_equal(me_r.text(), "mojoc-user")
 
 
 struct _MojocAllocApp(RuntimeApp):

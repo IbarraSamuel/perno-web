@@ -22,6 +22,7 @@ from std.testing import TestSuite, assert_equal, assert_true
 from std.time import sleep
 
 from perno import (
+    Duration,
     FiberIo,
     RuntimeConfig,
     SockAddr,
@@ -88,9 +89,11 @@ from perno_web import (
     WsMessage,
 )
 from perno_web.extract import WebIo
+from perno_web.metrics import MetricsRegistry
 from perno_web.middleware import LayeredMakeService
 from perno_web.scratch import LocalRc, ResponseScratchPool
 from perno_web.server import serve_on_runtime
+from perno_web.session import InMemorySessionStore, SessionData
 from perno_web.spi import WS_OPCODE_TEXT, WsFrameCodec
 from tests.support.test_certs import (
     CA_CERT_PEM,
@@ -778,6 +781,117 @@ def test_multishard_app_make_service_full_lifecycle() raises:
                 rmdir(root)
             except:
                 pass
+
+
+struct _V02TsanArg(Deinitable, not Movable):
+    var shard_id: Int
+    var iters: Int
+    var metrics: MetricsRegistry
+    var store: InMemorySessionStore
+    var ok: Atomic[Int]
+
+    def __init__(
+        out self,
+        shard_id: Int,
+        iters: Int,
+        metrics: MetricsRegistry,
+        store: InMemorySessionStore,
+    ):
+        self.shard_id = shard_id
+        self.iters = iters
+        self.metrics = metrics.copy()
+        self.store = store.copy()
+        self.ok = Atomic[Int](0)
+
+
+def _v02_tsan_worker(
+    arg_opaque: MutOpaquePointer[MutUntrackedOrigin],
+) -> MutOpaquePointer[MutUntrackedOrigin]:
+    var arg = arg_opaque.unsafe_bitcast[_V02TsanArg]()
+    var sh = arg[].shard_id
+    var iters = arg[].iters
+    var io = EagerIo()
+    var tok = StopToken()
+    var d = SessionData()
+    try:
+        d.set("k", "v", 1024)
+    except:
+        pass
+
+    for i in range(iters):
+        arg[].metrics.record_match(sh)
+        arg[].metrics.record_response(sh, StatusCode.OK, UInt64((i + 1) * 1000))
+        if i % 8 == 0:
+            arg[].metrics.record_rate_limited(sh)
+            var prom = arg[].metrics.render_prometheus()
+            if len(prom) > 0:
+                _ = arg[].ok.fetch_add[ordering=Ordering.relaxed](1)
+        var sid = String("s-", sh, "-", i % 16)
+        try:
+            arg[].store.save(io, sid, d, Duration.secs(60), tok)
+            _ = arg[].store.load(io, sid, tok)
+        except:
+            pass
+    _ = arg[].ok.fetch_add[ordering=Ordering.release](1)
+    return arg_opaque
+
+
+def test_v02_multishard_tsan_metrics_and_sessions() raises:
+    var metrics = MetricsRegistry()
+    var store = InMemorySessionStore(max_sessions=64)
+    var iters = 64
+
+    var a0 = _V02TsanArg(0, iters, metrics, store)
+    var a1 = _V02TsanArg(1, iters, metrics, store)
+    var a2 = _V02TsanArg(2, iters, metrics, store)
+    var a3 = _V02TsanArg(3, iters, metrics, store)
+
+    var t0 = Thread.spawn(
+        _v02_tsan_worker,
+        Pointer(to=a0)
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_bitcast[NoneType](),
+    )
+    var t1 = Thread.spawn(
+        _v02_tsan_worker,
+        Pointer(to=a1)
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_bitcast[NoneType](),
+    )
+    var t2 = Thread.spawn(
+        _v02_tsan_worker,
+        Pointer(to=a2)
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_bitcast[NoneType](),
+    )
+    var t3 = Thread.spawn(
+        _v02_tsan_worker,
+        Pointer(to=a3)
+        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_bitcast[NoneType](),
+    )
+
+    # Concurrent main-thread Prometheus scrapes & snapshots while all 4 shards mutate!
+    for _ in range(32):
+        var snap = metrics.snapshot()
+        _ = snap.routes_matched
+        var prom = metrics.render_prometheus()
+        assert_true(len(prom) > 0)
+
+    _ = t0.join()
+    _ = t1.join()
+    _ = t2.join()
+    _ = t3.join()
+    _ = a0^
+    _ = a1^
+    _ = a2^
+    _ = a3^
+
+    var final_snap = metrics.snapshot()
+    assert_equal(final_snap.routes_matched, UInt64(4 * iters))
+    assert_equal(final_snap.status_2xx, UInt64(4 * iters))
+    assert_equal(final_snap.latency_count, UInt64(4 * iters))
+    assert_true(store.len() <= 64)
 
 
 def main() raises:

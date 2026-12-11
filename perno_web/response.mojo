@@ -16,6 +16,12 @@ from perno_http import (
     StatusCode,
 )
 from perno_http.spi import validate_header_value
+from perno_web._openapi_schema import (
+    OpenApiOutput,
+    RouteSchema,
+    SchemaRegistry,
+    describe_response,
+)
 from perno_web.error import IntoResponse, Rejection, WebError, WebErrorCode
 from perno_web.scratch import ResponseScratchPool
 
@@ -41,6 +47,9 @@ struct WebLimitsConfig(
     var multipart_max_part_headers: Int
     var multipart_max_part_header_bytes: Int
     var multipart_max_field_bytes: Int
+    var ndjson_max_line_bytes: Int
+    var ndjson_max_items: Int
+    var ndjson_max_total_bytes: Int
 
     @inline(.always)
     def __init__(
@@ -55,6 +64,9 @@ struct WebLimitsConfig(
         multipart_max_part_headers: Int = 32,
         multipart_max_part_header_bytes: Int = 8192,
         multipart_max_field_bytes: Int = 1024 * 1024,
+        ndjson_max_line_bytes: Int = 1024 * 1024,
+        ndjson_max_items: Int = 100_000,
+        ndjson_max_total_bytes: Int = 32 * 1024 * 1024,
     ):
         self.max_body_bytes = max_body_bytes
         self.json_max_bytes = json_max_bytes
@@ -66,6 +78,9 @@ struct WebLimitsConfig(
         self.multipart_max_part_headers = multipart_max_part_headers
         self.multipart_max_part_header_bytes = multipart_max_part_header_bytes
         self.multipart_max_field_bytes = multipart_max_field_bytes
+        self.ndjson_max_line_bytes = ndjson_max_line_bytes
+        self.ndjson_max_items = ndjson_max_items
+        self.ndjson_max_total_bytes = ndjson_max_total_bytes
 
 
 # ===-----------------------------------------------------------------------===#
@@ -104,7 +119,15 @@ trait BodyLimitAware(Movable):
 # ===-----------------------------------------------------------------------===#
 
 
-struct Html(Copyable, Defaultable, Deinitable, IntoResponse, Movable, Send):
+struct Html(
+    Copyable,
+    Defaultable,
+    Deinitable,
+    IntoResponse,
+    Movable,
+    OpenApiOutput,
+    Send,
+):
     """HTML response (`Content-Type: text/html; charset=utf-8`)."""
 
     var _body: Body
@@ -140,6 +163,11 @@ struct Html(Copyable, Defaultable, Deinitable, IntoResponse, Movable, Send):
     @inline(.always)
     def from_static(content: StaticString) -> Self:
         return Self(content)
+
+    @staticmethod
+    def openapi_output(mut reg: SchemaRegistry, mut route: RouteSchema):
+        _ = reg
+        route.set_response("text/html; charset=utf-8", '{"type":"string"}', 200)
 
     def into_response(deinit self) -> Response:
         var hdrs = HeaderMap()
@@ -255,6 +283,7 @@ struct WithStatus[R: IntoResponse](
     Deinitable where conforms_to(R, Deinitable),
     IntoResponse,
     Movable,
+    OpenApiOutput,
     PooledIntoResponse where conforms_to(R, PooledIntoResponse),
 ):
     """Attaches a custom `StatusCode` to any `IntoResponse` (preserving pooled serialization).
@@ -267,6 +296,10 @@ struct WithStatus[R: IntoResponse](
     def __init__(out self, status: StatusCode, var inner: Self.R):
         self.status = status
         self.inner = inner^
+
+    @staticmethod
+    def openapi_output(mut reg: SchemaRegistry, mut route: RouteSchema):
+        describe_response[Self.R](reg, route)
 
     @inline(.always)
     def into_response(deinit self) -> Response:

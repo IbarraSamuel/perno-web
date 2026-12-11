@@ -60,7 +60,17 @@ from perno_web import (
     SseEvent,
     State,
 )
+from perno_web.auth import BearerAuth, JwtKeyRing
 from perno_web.experimental import OpenApiRouteCatalog, WebRuntimeStats
+from perno_web.metrics import MetricsLayer, MetricsRegistry
+from perno_web.openapi import OpenApiBuilder, OpenApiInfo, OpenApiSpec
+from perno_web.security import (
+    ClientIp,
+    CsrfLayer,
+    RateLimitLayer,
+    TrustedProxyLayer,
+)
+from perno_web.session import CookieKeyRing, InMemorySessionStore, SessionLayer
 from perno_web.spi import (
     PERNO_WEB_VERSION,
     TESTED_MOJO_SNAPSHOT,
@@ -70,6 +80,7 @@ from perno_web.spi import (
     WsFrameCodec,
     serve_listener,
 )
+from perno_web.stream import Ndjson, NdjsonLineReader, is_ndjson_content_type
 
 
 @fieldwise_init
@@ -136,8 +147,27 @@ def _query_shard_route(
 
 
 def test_consumer_tiers_routing_extractors_and_subsystems() raises:
-    assert_equal(PERNO_WEB_VERSION, "0.1.0")
+    assert_equal(PERNO_WEB_VERSION, "0.2.0")
     assert_equal(TESTED_MOJO_SNAPSHOT, "1.3.0.dev2026120805")
+
+    # Verify all 6 v0.2 feature facades load and operate cleanly from precompiled `.mojoc`
+    assert_true(is_ndjson_content_type("application/x-ndjson".as_bytes()))
+    var nd_r = NdjsonLineReader()
+    _ = nd_r^
+    var mreg = MetricsRegistry()
+    mreg.record_match(0)
+    assert_equal(mreg.snapshot().routes_matched, UInt64(1))
+    var sstore = InMemorySessionStore(max_sessions=8)
+    assert_equal(sstore.len(), 0)
+    var r_oa = Router()
+    r_oa.get("/health", _health)
+    var oa_spec = OpenApiBuilder.from_router(
+        r_oa, OpenApiInfo(String("Mojoc API"), String("0.2.0"))
+    )
+    assert_true(
+        '"openapi":"3.1.0"'
+        in String(unsafe_from_utf8=oa_spec.json_bytes().as_span())
+    )
 
     var jar = CookieJar()
     jar.add(

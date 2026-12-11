@@ -2,9 +2,9 @@
 
 This document specifies `perno-web`'s supported platforms, exact Mojo nightly `.mojoc` pinning rules, three-tier API stability contract, zero private upstream import rule, optional `perno_web_mojn` isolation policy, v0.1 vs. v0.2 scope boundaries, and downstream packaging workflows.
 
-`perno-web` (`perno_web`, Apache-2.0) is the high-performance, pure-Mojo web framework layer built on [`perno`](https://github.com/IbarraSamuel/perno) (`6a7602876f91839944de0cf213e66b7d03b66d2f`), [`perno-tls`](https://github.com/IbarraSamuel/perno-tls) (`120513f343a4ad521a07f4e10907510b23179f83`), and [`perno-http`](https://github.com/IbarraSamuel/perno-http) (`41347af2ba6754e33bddb348e4842d3b9912bd85`), targeting exact Mojo nightly **`==1.3.0.dev2026120805`**.
+`perno-web` (`perno_web`, Apache-2.0) is the high-performance, pure-Mojo web framework layer built on [`perno`](https://github.com/IbarraSamuel/perno) (`f5f8a81c06da0c534202d2e49bf2502c3ac63f48`), [`perno-tls`](https://github.com/IbarraSamuel/perno-tls) (`f2f3fe24c94242913fb7079f05be439078c155a5`), and [`perno-http`](https://github.com/IbarraSamuel/perno-http) (`e06f7f60a8f7686701b723b983879ed337c7c00b`, including sibling packages `perno-compress` and `perno-ws`), targeting exact Mojo nightly **`==1.3.0.dev2026120805`** (`0.2.0` lockstep release).
 
-The optional sibling companion package [`perno_web_mojn`](perno_web_mojn/README.md) (`perno-web-mojn`) pins [`mojn`](https://github.com/IbarraSamuel/mojn) (`b9a3fe647d0677ddf455a9ab76d43bced5428f0a`) **exclusively** in `[feature.mojn]` and `perno_web_mojn/pixi.toml`.
+The optional sibling companion package [`perno_web_mojn`](perno_web_mojn/README.md) (`perno-web-mojn`) pins [`mojn`](https://github.com/IbarraSamuel/mojn) (`>=0.3.1,<0.4`) **exclusively** in `[feature.mojn]` and `perno_web_mojn/pixi.toml`.
 
 > **Related Guides:** [README](README.md) · [Getting Started](docs/getting-started.md) · [Architecture](docs/architecture.md) · [Security](docs/security.md) · [Optional `perno_web_mojn`](perno_web_mojn/README.md) · [Design](DESIGN.md)
 
@@ -26,7 +26,7 @@ The optional sibling companion package [`perno_web_mojn`](perno_web_mojn/README.
 
 ### Zero Private Upstream Imports
 
-- Every module in `perno_web/` and `perno_web_mojn/` imports strictly public Tier-1/Tier-2 upstream facades: `perno`, `perno.bytes`, `perno.service`, `perno.spi`, `perno_tls`, `perno_http`, and `perno_http.spi` (plus `mojn` inside `perno_web_mojn/` only).
+- Every module in `perno_web/` and `perno_web_mojn/` imports strictly public Tier-1/Tier-2 upstream facades: `perno`, `perno.bytes`, `perno.io`, `perno.resilience`, `perno.introspect`, `perno.service`, `perno.spi`, `perno_tls`, `perno_http`, `perno_http.spi`, `perno_compress`, and `perno_ws` (plus `mojn` inside `perno_web_mojn/` only).
 - Private upstream submodules (`perno.core.*`, `perno.io.*`, `perno.proactor.*`, `perno.sched.*`, `perno_http.http1.*`, `perno_http.http2.*`, etc.) are never imported by library code.
 
 ### Optional Dependency & Benchmark Toolchain Isolation
@@ -40,10 +40,11 @@ The optional sibling companion package [`perno_web_mojn`](perno_web_mojn/README.
 
 | Tier | Import Path | Primary Exports | Stability Commitment |
 | :---: | :--- | :--- | :--- |
-| **Tier 1** | `perno_web` | Curated application prelude (**55** symbols, strictly `<= 55` enforced by `pixi run test-prelude`; zero Tier-2 SPI leaks) | Core ergonomic API; breaking changes require deprecation & migration notes |
+| **Tier 1** | `perno_web` | Curated application prelude (**55** symbols, strictly `<= 55` enforced by `pixi run test-prelude`; `+0` growth in `0.2.0`; zero Tier-2 SPI leaks) | Core ergonomic API; breaking changes require deprecation & migration notes |
+| **Tier 1 Feature Facades** | `perno_web.{openapi, security, auth, session, metrics, stream}` | Allowlisted `0.2.0` feature facades: OpenAPI 3.1 (`OpenApiBuilder`, `OpenApiSpec`, `OpenApiDocsRouter`), security (`TrustedProxyLayer`, `RateLimitLayer`, `CsrfLayer`), auth (`BearerAuth`, `ApiKeyAuth`, `JwtAuth`, `VerifiedJwt`, `JwtKeyRing`, `JwtSigner`), sessions (`CookieKeyRing`, `SignedCookieJar`, `EncryptedCookieJar`, `SessionLayer`, `SessionStore`, `InMemorySessionStore`), metrics (`MetricsRegistry`, `MetricsLayer`, `WebRuntimeStats`), streaming NDJSON (`Ndjson[T]`, `NdjsonStream`, `NdjsonSender[T]`, `NdjsonResponse`) | Allowlist-gated by `pixi run test-prelude`; zero `mojn` or `libcrypto` dependencies |
 | **Tier 2** | `perno_web.spi` | Sans-I/O & systems interface: `RadixTree`, `PathParams`, `WebLimitsConfig`, `PathSecurity`, `MimeType`, `ResponseScratchPool`, `LocalRc`, `WebUpgradeHandler`, `WebUpgradePayload`, `WebUpgradeSlot`, `ShardStreamTracker`, `WebIo`, `TlsReloadHandle`, `serve_on_runtime`, `serve_tls_on_runtime`, `serve_listener`, `serve_tls_listener`, `TestClient`, `TestResponse`, `StackLayer`, `LayeredMakeService`, `WsFrameCodec`, `WsCodecError`, `sha1`, `base64_encode`, `base64_decode`, `compute_ws_accept`, `WsReadHalf`, `WsWriteHalf`, `MultipartParser`, `MultipartConfig`, `MultipartEvent`, `MultipartPartMeta`, `MultipartField`, `PartHeader`, `FormParams`, `FormField`, `DeflateEncoder`, `DeflateDecoder`, `GzipEncoder`, `GzipDecoder`, `ZlibEncoder`, `ZlibDecoder`, `DecompressionLimits`, `Crc32`, `Adler32`, `CompressionService`, `DecompressionService`, `JsonWriter`, `JsonReader`, `JsonCodec`, `check_content_length_and_collect`, `is_json_content_type`, `PooledIntoResponse`, `BodyLimitAware`, `TraceLayer`, etc. | ABI-locked within `0.x` minor releases |
 | **Tier 3** | `perno_web.experimental` | `WebRuntimeStats`, `OpenApiRouteCatalog`, `OpenApiRouteEntry` (route metadata inspection over `Router.route_records()` / `RouteRecord` without schema codegen) | Evolving diagnostics & previews |
-| **Optional Companion** | `perno_web_mojn` | `Mojn[T]`, `MojnPretty[T]`, `MojnDoc`, `MojnView`, `MojnArray`, `MojnObject`, `JsonBytes`, `JsonInlineStr`, `JsonRaw`, `fill_hash_seed`, `map_json_error_to_rejection`, safe `mojn` schema/codec re-exports | Opt-in sibling package tracking pinned `mojn` `0.3.x` |
+| **Optional Companion** | `perno_web_mojn` | `Mojn[T]`, `MojnPretty[T]`, `MojnDoc`, `MojnView`, `MojnArray`, `MojnObject`, `MojnNdjson[T]`, `MojnNdjsonReader[T]`, `MojnNdjsonStream`, `MojnNdjsonSender[T]`, `MojnNdjsonResponse`, `MojnJwtClaims[T]`, `decode_jwt_claims`, `register_mojn_schema`, `JsonBytes`, `JsonInlineStr`, `JsonRaw`, `fill_hash_seed`, `map_json_error_to_rejection`, safe `mojn` schema/codec re-exports | Opt-in sibling package tracking pinned `mojn` `0.3.1` (`>=0.3.1,<0.4`) |
 | **Internal** | `perno_web._compat` | `PERNO_WEB_VERSION`, `TESTED_MOJO_MIN_VERSION`, `TESTED_MOJO_SNAPSHOT`, compiler shims | Private to `perno-web` |
 
 ---
@@ -65,30 +66,38 @@ The optional sibling companion package [`perno_web_mojn`](perno_web_mojn/README.
 | Forms (`Form[T]` with `Optional[V]`) & streaming `Multipart` (`MultipartParser`, origin-bound `MultipartField[origin]`, `UploadedFile`) | **v0.1** | Strict part/header/field/body caps & SIMD `find_subslice` boundary scanning |
 | Async TOCTOU-free static files (`ServeDir`, `ServeFile`, `sendfile_to`, `BodyChannel`, `ETag`, `If-None-Match`, `If-Range`, `Range`) | **v0.1** | Off-reactor `canonicalize(io, ...)`, dirfd `openat` + `O_NOFOLLOW`, `io_fstat`, 4-slab ring streaming |
 | Pure-Mojo DEFLATE/gzip/zlib (`CompressionLayer`, `DecompressionLayer`) | **v0.1** | Pooled `DeflateEncoder`, `comptime` `DeflateDecoder`, streaming `Body.Stream` compression (`text/event-stream` bypass, `weaken_etag`, `Vary`), pre-limit decompression-bomb protection (`413`/`415`/`400`) |
-| OpenAPI JSON/YAML schema generation | **v0.2** | Deferred; `RouteMeta`, `RouteRecord`, and `OpenApiRouteCatalog` provide hooks |
-| Distributed server-side session stores | **v0.2** | Deferred; v0.1 ships stateless safe cookies (`Cookie`, `CookieJar`) |
-| Reverse-proxy suites | **v0.2** | Deferred |
+| OpenAPI 3.1 JSON schema generation & opt-in CSP docs UI (`perno_web.openapi`) | **v0.2** | Pure `std.reflection` + `OpenApiSchema`/`OpenApiInput`/`OpenApiOutput` + `SchemaRegistry.register_raw_schema` + cycle/depth guards + cached `GET /openapi.json` (`alloc_spy == 0`) |
+| Production security middleware (`perno_web.security`) | **v0.2** | `TrustedProxyLayer` (default-deny CIDR, right-to-left `Forwarded`/`X-Forwarded-For`, `::ffff:` unmapping), `RateLimitLayer` (per-shard `alloc_spy == 0` GCRA/TokenBucket LRU + shared striped mode), `CsrfLayer` (BREACH XOR-mask, `Sec-Fetch-Site`, zero body buffering on streaming/multipart) |
+| Pure-Mojo constant-time crypto, auth, JWT, signed/encrypted cookies & sessions (`perno_web.{auth, session}`) | **v0.2** | Zero `libcrypto` FFI: `SHA-256`/`SHA-512`/`HMAC-SHA256`/`HKDF-SHA256`/`XChaCha20-Poly1305`/`Ed25519` (RFC 8032 + Wycheproof malleability rejection), `BearerAuth`, `ApiKeyAuth`, `JwtAuth` (`HS256`/`EdDSA`), `SignedCookieJar`, `EncryptedCookieJar`, `SessionStore` + `InMemorySessionStore` |
+| All-shard metrics & Prometheus exposition (`perno_web.metrics`) | **v0.2** | `@align(128)` per-shard counters + `HdrLatencyHistogram` + `/metrics` scrape, TSan-clean, `alloc_spy == 0`, `size_of[RouterService]() <= 256 B` |
+| Streaming NDJSON (`perno_web.stream`) & async multipart disk spooling | **v0.2** | `Ndjson[T]`/`NdjsonStream`/`NdjsonResponse` (pre-`\n` `413` cap, `TimeoutLayer`-safe) + `SpoolFile` (`File.create_unique_at(dirfd, mode=0o600)`, explicit `async_cleanup(io)`) |
+| `zstd` / Brotli `br` compression & RFC 8441 H2 Extended CONNECT WebSockets (`permessage-deflate`, `WsHeartbeat`) | **v0.2** | Thin wrappers over `perno_compress` and `perno_ws` |
+| Reverse-proxy suites | **v0.3+** | Deferred beyond `0.2.0` |
 
 ---
 
 ## 4. Local Conda Build (`rattler-build`)
 
-### Core Stack (4 Steps — Zero `mojn` Dependency)
+### Core Stack (6 Steps — Zero `mojn` Dependency)
 
 ```bash
-git clone https://github.com/IbarraSamuel/perno.git /tmp/_perno
-git -C /tmp/_perno checkout 6a7602876f91839944de0cf213e66b7d03b66d2f
+git clone https://github.com/IbarraSamuel/perno /tmp/_perno
+git -C /tmp/_perno checkout f5f8a81c06da0c534202d2e49bf2502c3ac63f48
 pixi exec rattler-build build --recipe /tmp/_perno/conda.recipe/recipe.yaml \
   -c https://conda.modular.com/max-nightly -c conda-forge --output-dir dist-conda
 
-git clone https://github.com/IbarraSamuel/perno-tls.git /tmp/_perno_tls
-git -C /tmp/_perno_tls checkout 120513f343a4ad521a07f4e10907510b23179f83
+git clone https://github.com/IbarraSamuel/perno-tls /tmp/_perno_tls
+git -C /tmp/_perno_tls checkout f2f3fe24c94242913fb7079f05be439078c155a5
 pixi exec rattler-build build --recipe /tmp/_perno_tls/conda.recipe/recipe.yaml \
   -c ./dist-conda -c https://conda.modular.com/max-nightly -c conda-forge --output-dir dist-conda
 
-git clone https://github.com/IbarraSamuel/perno-http.git /tmp/_perno_http
-git -C /tmp/_perno_http checkout 41347af2ba6754e33bddb348e4842d3b9912bd85
+git clone https://github.com/IbarraSamuel/perno-http /tmp/_perno_http
+git -C /tmp/_perno_http checkout e06f7f60a8f7686701b723b983879ed337c7c00b
 pixi exec rattler-build build --recipe /tmp/_perno_http/conda.recipe/recipe.yaml \
+  -c ./dist-conda -c https://conda.modular.com/max-nightly -c conda-forge --output-dir dist-conda
+pixi exec rattler-build build --recipe /tmp/_perno_http/perno_compress/conda.recipe/recipe.yaml \
+  -c ./dist-conda -c https://conda.modular.com/max-nightly -c conda-forge --output-dir dist-conda
+pixi exec rattler-build build --recipe /tmp/_perno_http/perno_ws/conda.recipe/recipe.yaml \
   -c ./dist-conda -c https://conda.modular.com/max-nightly -c conda-forge --output-dir dist-conda
 
 pixi exec rattler-build build --recipe conda.recipe/recipe.yaml \
@@ -99,7 +108,7 @@ pixi exec rattler-build build --recipe conda.recipe/recipe.yaml \
 
 ```bash
 git clone https://github.com/IbarraSamuel/mojn.git /tmp/_mojn
-git -C /tmp/_mojn checkout b9a3fe647d0677ddf455a9ab76d43bced5428f0a
+git -C /tmp/_mojn checkout afed27b06f63aa4f8197700cea24ffd653f18a70
 pixi exec rattler-build build --recipe /tmp/_mojn/conda.recipe/recipe.yaml \
   -c https://conda.modular.com/max-nightly -c conda-forge --output-dir dist-conda
 

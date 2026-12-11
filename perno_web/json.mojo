@@ -38,6 +38,12 @@ from perno_web._json_num import (
     write_i64_into,
     write_u64_into,
 )
+from perno_web._openapi_schema import (
+    OpenApiInput,
+    OpenApiOutput,
+    RouteSchema,
+    SchemaRegistry,
+)
 from perno_web.error import IntoResponse, Rejection, WebErrorCode
 from perno_web.extract import (
     FromRequest,
@@ -1633,6 +1639,8 @@ struct Json[T: Deinitable & Movable](
     FromRequest,
     IntoResponse,
     Movable,
+    OpenApiInput,
+    OpenApiOutput,
     PooledIntoResponse,
     Send where conforms_to(T, Send),
 ):
@@ -1649,6 +1657,16 @@ struct Json[T: Deinitable & Movable](
     @inline(.always)
     def __init__(out self, var value: Self.T):
         self.value = value^
+
+    @staticmethod
+    def openapi_input(mut reg: SchemaRegistry, mut route: RouteSchema):
+        var s = reg.schema_for[Self.T]()
+        route.set_request_body("application/json", s, True)
+
+    @staticmethod
+    def openapi_output(mut reg: SchemaRegistry, mut route: RouteSchema):
+        var s = reg.schema_for[Self.T]()
+        route.set_response("application/json; charset=utf-8", s, status=200)
 
     @inline(.always)
     def into_value(deinit self) -> Self.T:

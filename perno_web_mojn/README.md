@@ -1,6 +1,6 @@
-# `perno_web_mojn` — Optional `mojn` v0.3 Companion for Perno-Web
+# `perno_web_mojn` — Optional `mojn` v0.3.1 Companion for Perno-Web (`0.2.0`)
 
-`perno_web_mojn` (`perno-web-mojn`) is the **opt-in** sibling package that bridges [**Perno-Web**](../README.md) with [**`mojn`**](https://github.com/IbarraSamuel/mojn) (`b9a3fe647d0677ddf455a9ab76d43bced5428f0a`) on exact Mojo nightly **`==1.3.0.dev2026120805`**.
+`perno_web_mojn` (`perno-web-mojn`) is the **opt-in** sibling package that bridges [**Perno-Web**](../README.md) with [**`mojn`**](https://github.com/IbarraSamuel/mojn) (`afed27b06f63aa4f8197700cea24ffd653f18a70`, `v0.3.1`) on exact Mojo nightly **`==1.3.0.dev2026120805`**.
 
 > **Related Guides:** [Root README](../README.md) · [Design Specification](../DESIGN.md) · [Security Policy](../docs/security.md) · [Compatibility](../COMPATIBILITY.md) · [Runnable Example](../examples/mojn_companion.mojo)
 
@@ -19,7 +19,10 @@ Opt into `perno_web_mojn` whenever you want:
 - Tagged `__union` and `OneOf[...]` sum types.
 - Pretty-printed pooled JSON responses (`MojnPretty[T, indent]`).
 - Safe, non-trapping dynamic JSON documents (`MojnDoc`, `MojnView`, `MojnArray`, `MojnObject`) with RFC 6901 `query_pointer`.
-- Custom `JsonSerializable` / `JsonDeserializable` codecs (`JsonBytes`, `JsonInlineStr[MAX_LEN]`, `JsonRaw`).
+- Wire-accurate OpenAPI 3.1 / JSON Schema Draft 2020-12 emission (`OpenApiSchema`/`OpenApiInput`/`OpenApiOutput` via `mojn.write_json_schema[T]` + `SchemaRegistry.register_raw_schema` and `JsonSchemaOverride` on `JsonBytes`/`JsonInlineStr[N]`/`JsonRaw`).
+- Streaming NDJSON (`MojnNdjson[T]`, `MojnNdjsonReader[T]`, `MojnNdjsonStream`, `MojnNdjsonSender[T]`, `MojnNdjsonResponse`) sharing `perno_web.spi.NdjsonLineReader` (pre-`\n` `413`, per-stream `fill_hash_seed(io)`, `TimeoutLayer`-safe `BodyChannel`, `alloc_spy == 0`).
+- Zero-crypto-duplication JWT claims decoding (`MojnJwtClaims[T]`, `decode_jwt_claims[T]`) over `perno_web.auth.VerifiedJwt.claims_bytes()` supporting `json_attr.*` and RFC 7519 `aud: OneOf[String, List[String]]`.
+- Custom `JsonSerializable` / `JsonDeserializable` / `JsonSchemaOverride` codecs (`JsonBytes`, `JsonInlineStr[MAX_LEN]`, `JsonRaw`).
 
 ---
 

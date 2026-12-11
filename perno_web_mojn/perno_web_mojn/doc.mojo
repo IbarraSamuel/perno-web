@@ -36,8 +36,13 @@ from perno_web import (
     WebErrorCode,
 )
 from perno_web.spi import (
+    OpenApiInput,
+    OpenApiOutput,
+    OpenApiSchema,
     PooledIntoResponse,
     ResponseScratchPool,
+    RouteSchema,
+    SchemaRegistry,
     check_content_length_and_collect,
     is_json_content_type,
 )
@@ -677,6 +682,9 @@ struct MojnDoc(
     FromRequest,
     IntoResponse,
     Movable,
+    OpenApiInput,
+    OpenApiOutput,
+    OpenApiSchema,
     PooledIntoResponse,
     Sized,
     Writable,
@@ -1004,3 +1012,18 @@ struct MojnDoc(
             headers=hdrs^,
             body=Body.full(body_bytes^),
         )
+
+    @staticmethod
+    def openapi_schema(mut reg: SchemaRegistry) -> String:
+        _ = reg
+        return String("{}")
+
+    @staticmethod
+    def openapi_input(mut reg: SchemaRegistry, mut route: RouteSchema):
+        _ = reg
+        route.set_request_body("application/json", "{}", True)
+
+    @staticmethod
+    def openapi_output(mut reg: SchemaRegistry, mut route: RouteSchema):
+        _ = reg
+        route.set_response("application/json; charset=utf-8", "{}", status=200)

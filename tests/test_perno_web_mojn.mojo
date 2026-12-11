@@ -24,7 +24,7 @@ Covers:
 """
 
 from std.atomic import Atomic, Ordering
-from std.collections import Dict, List, Span
+from std.collections import Array, Dict, List, Span
 from std.memory import MutOpaquePointer, MutPointer, Pointer
 from std.os import listdir
 from std.os.path import isdir
@@ -32,6 +32,7 @@ from std.testing import TestSuite, assert_equal, assert_false, assert_true
 
 from mojn import Mode, write_json_to_sink
 from perno import (
+    Duration,
     FiberIo,
     RuntimeConfig,
     SockAddr,
@@ -50,6 +51,7 @@ from perno.spi import Proactor, Runtime, with_default_runtime
 from perno.sys.thread import Thread
 from perno_http import (
     Body,
+    BodyStream,
     ClientBuilder,
     DateCache,
     HeaderId,
@@ -66,12 +68,24 @@ from perno_web import (
     App,
     BodyLimitLayer,
     RequestIdLayer,
+    RequestParts,
     SecurityHeadersLayer,
+    TimeoutLayer,
+    WebContext,
+    WebError,
     WebErrorCode,
 )
+from perno_web.auth import (
+    JwtKeyRing,
+    JwtSigner,
+    JwtValidationConfig,
+    VerifiedJwt,
+)
+from perno_web.openapi import OpenApiBuilder, OpenApiInfo
 from perno_web.spi import (
     ResponseScratchPool,
     TestClient,
+    WebIo,
     WebLimitsConfig,
     serve_listener,
 )
@@ -85,10 +99,17 @@ from perno_web_mojn import (
     KindTag,
     Mojn,
     MojnDoc,
+    MojnJwtClaims,
+    MojnNdjson,
+    MojnNdjsonReader,
+    MojnNdjsonResponse,
+    MojnNdjsonSender,
+    MojnNdjsonStream,
     MojnPretty,
     OneOf,
     ParseLimits,
     Result,
+    decode_jwt_claims,
     fill_hash_seed,
     json_attr,
     map_json_error_to_rejection,
@@ -1299,6 +1320,716 @@ def test_perno_web_mojn_safety_lint_guard() raises:
             "perno_web_mojn" in code_only,
             String("Core perno_web leaked perno_web_mojn import in ", path),
         )
+
+
+# ===-----------------------------------------------------------------------===#
+# 11. Wave 4B: OpenAPI 3.1, MojnNdjson Streaming/DST/alloc_spy, & MojnJwtClaims
+# ===-----------------------------------------------------------------------===#
+
+
+@__annotation(json_attr.kebab_case)
+__enum _OapiRole(Copyable, Equatable, Movable, Writable):
+    case super_admin
+    case service_bot
+
+
+@__annotation(json_attr.tag("kind"), json_attr.content("data"))
+__union _OapiEvent(Copyable, Movable):
+    case ping()
+    case metric(Int64)
+
+
+@__annotation(json_attr.camel_case, json_attr.deny_unknown_fields)
+@fieldwise_init
+struct _OapiMojnDto(Movable):
+    @__annotation(json_attr.rename("order_code"), json_attr.alias("code"))
+    var serial_code: String
+    var blob_payload: JsonBytes
+    var trace_id: JsonInlineStr[32]
+    var raw_ext: JsonRaw
+    var target: OneOf[Int64, String]
+    var role: _OapiRole
+    var event: _OapiEvent
+
+    @__annotation(json_attr.default(True))
+    var is_active: Bool
+
+    @__annotation(json_attr.skip)
+    var internal_secret: String
+
+
+@fieldwise_init
+struct _OapiTreeNode(Movable):
+    var label: String
+    var children: List[_OapiTreeNode]
+
+
+@__annotation(json_attr.camel_case)
+@fieldwise_init
+struct _OidcMojnClaims(Movable):
+    var sub: String
+    var tenant_id: String
+    var aud: OneOf[String, List[String]]
+    var exp: Int64
+
+
+def _oapi_order_handler(
+    var body: Mojn[_OapiMojnDto],
+) -> MojnPretty[_OapiMojnDto, 2]:
+    return MojnPretty[_OapiMojnDto, 2](body^.into_value())
+
+
+def _oapi_tree_handler(
+    var body: Mojn[_OapiTreeNode],
+) -> Mojn[_OapiTreeNode]:
+    return Mojn(body^.into_value())
+
+
+def _oapi_generic_oneof_handler(
+    var body: Mojn[OneOf[Int64, _OapiTreeNode]],
+) -> Mojn[OneOf[Int64, _OapiTreeNode]]:
+    return Mojn(body^.into_value())
+
+
+def _oapi_doc_handler(var doc: MojnDoc) -> MojnDoc:
+    return doc^
+
+
+def _oapi_ndjson_batch_handler(
+    var batch: MojnNdjson[_StrictDto],
+) -> MojnNdjson[_StrictDto]:
+    return batch^
+
+
+def _oapi_ndjson_reader_handler(
+    var reader: MojnNdjsonReader[_StrictDto],
+) -> String:
+    var count = 0
+    try:
+        while True:
+            var item = reader.next()
+            if not item:
+                break
+            count += 1
+    except:
+        return "err"
+    return String(count)
+
+
+def _oapi_jwt_handler(var auth: MojnJwtClaims[_OidcMojnClaims]) -> String:
+    var c = auth^.into_claims()
+    var aud_kind = "str" if c.aud.isa[String]() else "list"
+    return String(c.sub, "|", c.tenant_id, "|", aud_kind)
+
+
+def test_openapi_31_mojn_schema_and_codecs() raises:
+    var app = App()
+    app.post("/orders", _oapi_order_handler)
+    app.post("/tree", _oapi_tree_handler)
+    app.post("/oneof", _oapi_generic_oneof_handler)
+    app.post("/doc", _oapi_doc_handler)
+    app.post("/ndjson/batch", _oapi_ndjson_batch_handler)
+    app.post("/ndjson/stream", _oapi_ndjson_reader_handler)
+    app.get("/me", _oapi_jwt_handler)
+
+    var spec = OpenApiBuilder.from_app(
+        app, OpenApiInfo("Mojn Companion API", "0.2.0")
+    )
+    var doc = MojnDoc.from_bytes(spec.json_bytes())
+    assert_equal(doc["openapi"].as_string().value(), "3.1.0")
+    assert_equal(doc["info"]["title"].as_string().value(), "Mojn Companion API")
+
+    # Verify wire-accurate json_attr.*, custom JsonSchemaOverride codecs, OneOf, __enum, tagged __union
+    var dto_ref = (
+        doc["paths"]["/orders"]["post"]["requestBody"]["content"][
+            "application/json"
+        ]["schema"]["$ref"]
+        .as_string()
+        .value()
+    )
+    assert_true(dto_ref.startswith("#/components/schemas/"))
+    var dto_key = String(dto_ref[byte=21:])
+    var dto_s = doc["components"]["schemas"][dto_key]
+    assert_false(dto_s["additionalProperties"].as_bool().value())
+    assert_true("order_code" in dto_s["properties"])
+    assert_equal(
+        dto_s["properties"]["order_code"]["x-aliases"][0].as_string().value(),
+        "code",
+    )
+    assert_equal(
+        dto_s["properties"]["blobPayload"]["contentEncoding"]
+        .as_string()
+        .value(),
+        "base64",
+    )
+    assert_equal(
+        dto_s["properties"]["traceId"]["maxLength"].as_int64().value(),
+        Int64(32),
+    )
+    assert_equal(len(dto_s["properties"]["rawExt"]), 0)
+    assert_equal(len(dto_s["properties"]["target"]["oneOf"]), 2)
+    assert_equal(
+        dto_s["properties"]["role"]["enum"][0].as_string().value(),
+        "super-admin",
+    )
+    assert_equal(
+        dto_s["properties"]["event"]["discriminator"]["propertyName"]
+        .as_string()
+        .value(),
+        "kind",
+    )
+    assert_true(dto_s["properties"]["isActive"]["default"].as_bool().value())
+    assert_false("internalSecret" in dto_s["properties"])
+    assert_false("internal_secret" in dto_s["properties"])
+
+    # Verify recursive struct `$defs`/`$ref` resolves cleanly under `#/components/schemas/<Key>/$defs/`
+    var tree_ref = (
+        doc["paths"]["/tree"]["post"]["requestBody"]["content"][
+            "application/json"
+        ]["schema"]["$ref"]
+        .as_string()
+        .value()
+    )
+    assert_true(tree_ref.startswith("#/components/schemas/"))
+    var tree_key = String(tree_ref[byte=21:])
+    var tree_s = doc["components"]["schemas"][tree_key]
+    var inner_ref = tree_s["$ref"].as_string().value()
+    assert_true(
+        inner_ref.startswith(
+            String("#/components/schemas/", tree_key, "/$defs/")
+        )
+    )
+    assert_true(len(tree_s["$defs"]) >= 1)
+
+    # Verify generic component key sanitization is idempotent (no dot-truncation)
+    # and `$defs` prefix resolves cleanly for `Mojn[OneOf[Int64, _OapiTreeNode]]`
+    var oneof_req_ref = (
+        doc["paths"]["/oneof"]["post"]["requestBody"]["content"][
+            "application/json"
+        ]["schema"]["$ref"]
+        .as_string()
+        .value()
+    )
+    var oneof_resp_ref = (
+        doc["paths"]["/oneof"]["post"]["responses"]["200"]["content"][
+            "application/json; charset=utf-8"
+        ]["schema"]["$ref"]
+        .as_string()
+        .value()
+    )
+    assert_equal(oneof_req_ref, oneof_resp_ref)
+    assert_true(oneof_req_ref.startswith("#/components/schemas/"))
+    var oneof_key = String(oneof_req_ref[byte=21:])
+    assert_false("." in oneof_key)
+    assert_true(oneof_key in doc["components"]["schemas"])
+    var oneof_s = doc["components"]["schemas"][oneof_key]
+    assert_equal(len(oneof_s["oneOf"]), 2)
+    assert_true(len(oneof_s["$defs"]) >= 1)
+
+    # Verify MojnDoc -> open `{}` schema
+    var doc_req_s = doc["paths"]["/doc"]["post"]["requestBody"]["content"][
+        "application/json"
+    ]["schema"]
+    assert_equal(len(doc_req_s), 0)
+
+    # Verify MojnNdjson[T] & MojnNdjsonReader[T] emit `application/x-ndjson`
+    var nd_schema = doc["paths"]["/ndjson/batch"]["post"]["requestBody"][
+        "content"
+    ]["application/x-ndjson"]["schema"]
+    assert_equal(nd_schema["type"].as_string().value(), "array")
+    assert_true(
+        nd_schema["items"]["$ref"]
+        .as_string()
+        .value()
+        .startswith("#/components/schemas/")
+    )
+    var ndr_schema = doc["paths"]["/ndjson/stream"]["post"]["requestBody"][
+        "content"
+    ]["application/x-ndjson"]["schema"]
+    assert_equal(ndr_schema["type"].as_string().value(), "array")
+
+    # Verify MojnJwtClaims[T] registers Bearer security scheme
+    assert_equal(
+        doc["components"]["securitySchemes"]["bearerAuth"]["scheme"]
+        .as_string()
+        .value(),
+        "bearer",
+    )
+
+
+def _ndjson_stream_echo_handler(
+    mut ctx: WebContext[WebIo],
+) raises WebError -> MojnNdjsonResponse:
+    var reader: MojnNdjsonReader[_StrictDto]
+    try:
+        reader = ctx.extract_body[MojnNdjsonReader[_StrictDto]]()
+    except rej:
+        raise WebError.simple(rej.code, rej.message)
+
+    var count = 0
+    var base_id: Int32 = 0
+    try:
+        while True:
+            var item = reader.next()
+            if not item:
+                break
+            var v = item.unsafe_take()
+            if count == 0:
+                base_id = v.id
+            count += 1
+    except rej:
+        raise WebError.simple(rej.code, rej.message)
+
+    def _produce(
+        mut wio: WebIo, mut tx: MojnNdjsonSender[_StrictDto]
+    ) raises {var count, var base_id}:
+        for i in range(count):
+            try:
+                wio.io_sleep_ns(UInt64(2_000_000))
+                var dto = _StrictDto(base_id + Int32(100 + i), String("ok"))
+                tx.send(wio, dto)
+            except:
+                break
+
+    return MojnNdjsonResponse.spawn_ctx[_StrictDto](ctx, _produce)
+
+
+def test_mojn_ndjson_streaming_dst_timeout_and_alloc_spy() raises:
+    # 1. SimProactor DST: batch, streaming reader + BodyChannel spawn_ctx under TimeoutLayer,
+    #    mid-stream client abort + shard shutdown drain, multi-chunk pre-'\n' 413, 415, and line-2 diagnostics!
+    def _dst_entry(mut io: FiberIo[SimProactor]) raises -> Bool:
+        var limits = WebLimitsConfig()
+        limits.ndjson_max_line_bytes = 64
+        limits.ndjson_max_items = 10
+        limits.ndjson_max_total_bytes = 4096
+
+        var app = App()
+        app.with_limits(limits)
+        app.post("/nd/batch", _oapi_ndjson_batch_handler)
+        app.post_ctx("/nd/stream", _ndjson_stream_echo_handler)
+        var svc = TimeoutLayer(Duration.secs(5)).layer(app^.into_service())
+        var tok = StopToken()
+
+        # 1a. Materialized MojnNdjson[T] with \r\n, empty lines, and final line without \n
+        var h1 = HeaderMap()
+        h1.append_validated(
+            HeaderId.CONTENT_TYPE,
+            Bytes(),
+            Bytes.from_static("application/x-ndjson"),
+        )
+        var r1 = svc.call(
+            io,
+            Request(
+                method=Method.POST,
+                uri=Uri.parse(Bytes.from_static("/nd/batch")),
+                headers=h1^,
+                body=Body.full(
+                    Bytes.from_static(
+                        '{"id":1,"name":"a"}\r\n\n{"id":2,"name":"b"}'
+                    )
+                ),
+            ),
+            tok,
+        )
+        assert_equal(r1.status, StatusCode.OK)
+        assert_equal(
+            r1.take_body().collect(io),
+            Bytes.from_static('{"id":1,"name":"a"}\n{"id":2,"name":"b"}\n'),
+        )
+
+        # 1b. Streaming MojnNdjsonReader + MojnNdjsonResponse.spawn_ctx through TimeoutLayer
+        #     (TimeoutLayer's stack frame pops BEFORE consumer drains BodyChannel -> zero stack-UAF!)
+        var h2 = HeaderMap()
+        h2.append_validated(
+            HeaderId.CONTENT_TYPE,
+            Bytes(),
+            Bytes.from_static("application/ndjson; charset=utf-8"),
+        )
+        var r2 = svc.call(
+            io,
+            Request(
+                method=Method.POST,
+                uri=Uri.parse(Bytes.from_static("/nd/stream")),
+                headers=h2^,
+                body=Body.full(
+                    Bytes.from_static(
+                        '{"id":7,"name":"x"}\n{"id":8,"name":"y"}\n'
+                    )
+                ),
+            ),
+            tok,
+        )
+        assert_equal(r2.status, StatusCode.OK)
+        assert_equal(
+            r2.take_body().collect(io),
+            Bytes.from_static(
+                '{"id":107,"name":"ok"}\n{"id":108,"name":"ok"}\n'
+            ),
+        )
+
+        # 1c. Mid-stream client disconnect (abort body early) + clean shard shutdown drain
+        var h2b = HeaderMap()
+        h2b.append_validated(
+            HeaderId.CONTENT_TYPE,
+            Bytes(),
+            Bytes.from_static("application/x-ndjson"),
+        )
+        var r2b = svc.call(
+            io,
+            Request(
+                method=Method.POST,
+                uri=Uri.parse(Bytes.from_static("/nd/stream")),
+                headers=h2b^,
+                body=Body.full(
+                    Bytes.from_static(
+                        '{"id":1,"name":"a"}\n{"id":2,"name":"b"}\n{"id":3,"name":"c"}\n'
+                    )
+                ),
+            ),
+            tok,
+        )
+        assert_equal(r2b.status, StatusCode.OK)
+        r2b.take_body().abort()
+
+        # 1d. Multi-chunk split-line streaming decode + pre-'\n' 413 Payload Too Large
+        #     BEFORE '\n' arrives + ndjson_max_items 413
+        var split_chunks = List[Bytes]()
+        split_chunks.append(Bytes.from_static('{"id":'))
+        split_chunks.append(Bytes.from_static('55,"name":'))
+        split_chunks.append(Bytes.from_static('"split"}\n'))
+        var h_split = HeaderMap()
+        h_split.append_validated(
+            HeaderId.CONTENT_TYPE,
+            Bytes(),
+            Bytes.from_static("application/jsonl"),
+        )
+        var r_split = svc.call(
+            io,
+            Request(
+                method=Method.POST,
+                uri=Uri.parse(Bytes.from_static("/nd/batch")),
+                headers=h_split^,
+                body=Body.stream(BodyStream.from_chunks(split_chunks^)),
+            ),
+            tok,
+        )
+        assert_equal(r_split.status, StatusCode.OK)
+        assert_equal(
+            r_split.take_body().collect(io),
+            Bytes.from_static('{"id":55,"name":"split"}\n'),
+        )
+
+        # Multi-chunk pre-'\n' 413: chunk1 (40B no '\n') + chunk2 (40B no '\n') > 64B cap
+        var over_chunks = List[Bytes]()
+        over_chunks.append(
+            Bytes.from_static('{"id":1,"name":"012345678901234567890123')
+        )
+        over_chunks.append(
+            Bytes.from_static("4567890123456789012345678901234567890123")
+        )
+        over_chunks.append(Bytes.from_static('"}\n'))
+        var h3 = HeaderMap()
+        h3.append_validated(
+            HeaderId.CONTENT_TYPE,
+            Bytes(),
+            Bytes.from_static("application/x-ndjson"),
+        )
+        var r3 = svc.call(
+            io,
+            Request(
+                method=Method.POST,
+                uri=Uri.parse(Bytes.from_static("/nd/batch")),
+                headers=h3^,
+                body=Body.stream(BodyStream.from_chunks(over_chunks^)),
+            ),
+            tok,
+        )
+        assert_equal(r3.status, StatusCode.PAYLOAD_TOO_LARGE)
+        _ = r3.take_body().collect(io)
+
+        # Exceeding ndjson_max_items (10) -> 413 Payload Too Large
+        var many_lines = String()
+        for i in range(11):
+            many_lines.write('{"id":', i, ',"name":"n"}\n')
+        var h3_items = HeaderMap()
+        h3_items.append_validated(
+            HeaderId.CONTENT_TYPE,
+            Bytes(),
+            Bytes.from_static("application/x-ndjson"),
+        )
+        var r3_items = svc.call(
+            io,
+            Request(
+                method=Method.POST,
+                uri=Uri.parse(Bytes.from_static("/nd/batch")),
+                headers=h3_items^,
+                body=Body.full(Bytes.copy_from(many_lines.as_bytes())),
+            ),
+            tok,
+        )
+        assert_equal(r3_items.status, StatusCode.PAYLOAD_TOO_LARGE)
+        _ = r3_items.take_body().collect(io)
+
+        # 1e. 415 Unsupported Media Type on non-NDJSON Content-Type
+        var h4 = HeaderMap()
+        h4.append_validated(
+            HeaderId.CONTENT_TYPE,
+            Bytes(),
+            Bytes.from_static("application/json"),
+        )
+        var r4 = svc.call(
+            io,
+            Request(
+                method=Method.POST,
+                uri=Uri.parse(Bytes.from_static("/nd/batch")),
+                headers=h4^,
+                body=Body.full(Bytes.from_static('{"id":1,"name":"a"}')),
+            ),
+            tok,
+        )
+        assert_equal(r4.status, StatusCode.UNSUPPORTED_MEDIA_TYPE)
+        _ = r4.take_body().collect(io)
+
+        # 1f. Malformed line 2 -> 400 with "ndjson line 2:" diagnostic
+        var h5 = HeaderMap()
+        h5.append_validated(
+            HeaderId.CONTENT_TYPE,
+            Bytes(),
+            Bytes.from_static("application/x-ndjson"),
+        )
+        var r5 = svc.call(
+            io,
+            Request(
+                method=Method.POST,
+                uri=Uri.parse(Bytes.from_static("/nd/batch")),
+                headers=h5^,
+                body=Body.full(
+                    Bytes.from_static('{"id":1,"name":"ok"}\n{bad}\n')
+                ),
+            ),
+            tok,
+        )
+        assert_equal(r5.status, StatusCode.BAD_REQUEST)
+        _ = r5.take_body().collect(io)
+
+        # Verify Rejection.detail carries 1-based "ndjson line 2:" diagnostic directly
+        var h5_direct = HeaderMap()
+        h5_direct.append_validated(
+            HeaderId.CONTENT_TYPE,
+            Bytes(),
+            Bytes.from_static("application/x-ndjson"),
+        )
+        var parts_5, body_5 = RequestParts.from_request(
+            Request(
+                method=Method.POST,
+                uri=Uri.parse(Bytes.from_static("/nd/batch")),
+                headers=h5_direct^,
+                body=Body.full(
+                    Bytes.from_static('{"id":1,"name":"ok"}\n{bad}\n')
+                ),
+            )
+        )
+        var saw_line2 = False
+        try:
+            _ = MojnNdjson[_StrictDto].from_request(io, parts_5, body_5^)
+        except rej:
+            saw_line2 = (
+                rej.status == StatusCode.BAD_REQUEST
+                and "ndjson line 2:" in rej.detail
+            )
+        assert_true(
+            saw_line2, "expected 400 Rejection.detail with 'ndjson line 2:'"
+        )
+
+        svc.on_shard_shutdown(io)
+        _ = svc^
+        _ = tok^
+        return True
+
+    assert_true(sim_run(_dst_entry, seed=202602, strict_fds=True).into_value())
+
+    # 2. Steady-state alloc_spy == 0 for MojnNdjson[T] pooled response serialization
+    var spy = AllocSpy()
+    var pool = ResponseScratchPool()
+    var item = _ZeroAllocDto(
+        id=42,
+        score=1.5,
+        active=True,
+        trace_id=JsonInlineStr[64].from_str(
+            "ndjson-trace-0123456789abcdef-0123456789"
+        ),
+        extra=JsonRaw(),
+    )
+    var nd_buf = BytesMut(capacity=1024)
+    for _ in range(16):
+        nd_buf.clear()
+        write_mojn_to_bytes_mut(item, nd_buf)
+        nd_buf.push(UInt8(0x0A))
+        var slab = pool.acquire_slab(1024)
+        write_mojn_to_bytes_mut(item, slab[])
+        slab[].push(UInt8(0x0A))
+        var frame = slab[].split_to(len(slab[])).freeze()
+        _ = frame^
+
+    if spy.active:
+        spy.reset()
+    for _ in range(128):
+        var slab = pool.acquire_slab(1024)
+        write_mojn_to_bytes_mut(item, slab[])
+        slab[].push(UInt8(0x0A))
+        var frame = slab[].split_to(len(slab[])).freeze()
+        assert_true(len(frame) > 10)
+        _ = frame^
+    if spy.active:
+        var cnt = spy.count()
+        var tcnt = spy.thread_count()
+        if cnt != UInt64(0) or tcnt != UInt64(0):
+            spy.dump_recent()
+        assert_equal(
+            cnt, UInt64(0), "MojnNdjson pooled frame must hit 0 allocs"
+        )
+        assert_equal(
+            tcnt, UInt64(0), "MojnNdjson pooled frame must hit 0 thread allocs"
+        )
+
+    # Also verify MojnNdjson[T].into_response_pooled(pool) hits 0 allocs in steady state
+    var batch_items = List[MojnNdjson[_ZeroAllocDto]](capacity=16)
+    for _ in range(16):
+        var ls = List[_ZeroAllocDto](capacity=2)
+        ls.append(item.copy())
+        ls.append(item.copy())
+        batch_items.append(MojnNdjson[_ZeroAllocDto](ls^))
+    # Warmup pooled response path
+    var warm_ls = List[_ZeroAllocDto](capacity=2)
+    warm_ls.append(item.copy())
+    var warm_resp = MojnNdjson[_ZeroAllocDto](warm_ls^).into_response_pooled(
+        pool
+    )
+    _ = warm_resp^
+    if spy.active:
+        spy.reset()
+    for _ in range(16):
+        var b = batch_items.pop()
+        var resp = b^.into_response_pooled(pool)
+        assert_equal(resp.status, StatusCode.OK)
+        _ = resp^
+    if spy.active:
+        var cnt2 = spy.count()
+        var tcnt2 = spy.thread_count()
+        if cnt2 != UInt64(0) or tcnt2 != UInt64(0):
+            spy.dump_recent()
+        assert_equal(
+            cnt2, UInt64(0), "MojnNdjson.into_response_pooled must hit 0 allocs"
+        )
+        assert_equal(
+            tcnt2,
+            UInt64(0),
+            "MojnNdjson.into_response_pooled must hit 0 thread allocs",
+        )
+    _ = batch_items^
+    _ = nd_buf^
+    _ = pool^
+
+
+def test_mojn_jwt_claims_oneof_aud_and_json_attr() raises:
+    var secret = "super-secret-mojn-jwt-hs256-key-32b"
+    var val_cfg = JwtValidationConfig(allow_hs256=True, require_exp=False)
+    var ring = JwtKeyRing.hs256(secret.as_bytes(), kid="k1", config=val_cfg)
+    var signer = JwtSigner.hs256(secret.as_bytes(), kid="k1")
+
+    var app = App()
+    app.with_state(ring.copy())
+    app.get("/me", _oapi_jwt_handler)
+    var client = TestClient(app^.into_service())
+
+    # 1. Single-string `aud` + camelCase `tenantId`
+    var tok_str = signer.sign_claims_json(
+        '{"sub":"u-1","tenantId":"acme","aud":"api-v1","exp":4102444800}'
+        .as_bytes()
+    )
+    var h1 = HeaderMap()
+    h1.append_validated(
+        HeaderId.AUTHORIZATION,
+        Bytes(),
+        Bytes.copy_from(String("Bearer ", tok_str).as_bytes()),
+    )
+    var r1 = client.get("/me", headers=h1^)
+    assert_equal(r1.status, StatusCode.OK)
+    assert_equal(r1.text(), "u-1|acme|str")
+
+    # 2. Array `aud` (`OneOf[String, List[String]]`)
+    var tok_arr = signer.sign_claims_json(
+        '{"sub":"u-2","tenantId":"globex","aud":["svc-a","svc-b"],"exp":4102444800}'
+        .as_bytes()
+    )
+    var h2 = HeaderMap()
+    h2.append_validated(
+        HeaderId.AUTHORIZATION,
+        Bytes(),
+        Bytes.copy_from(String("Bearer ", tok_arr).as_bytes()),
+    )
+    var r2 = client.get("/me", headers=h2^)
+    assert_equal(r2.status, StatusCode.OK)
+    assert_equal(r2.text(), "u-2|globex|list")
+
+    # 3. Missing required claim (`tenantId`) -> 401 UNAUTHORIZED + WWW-Authenticate: Bearer
+    var tok_missing = signer.sign_claims_json(
+        '{"sub":"u-3","aud":"api-v1","exp":4102444800}'.as_bytes()
+    )
+    var h3 = HeaderMap()
+    h3.append_validated(
+        HeaderId.AUTHORIZATION,
+        Bytes(),
+        Bytes.copy_from(String("Bearer ", tok_missing).as_bytes()),
+    )
+    var r3 = client.get("/me", headers=h3^)
+    assert_equal(r3.status, StatusCode.UNAUTHORIZED)
+    assert_equal(
+        String(
+            unsafe_from_utf8=r3.headers.get_span(
+                HeaderId.WWW_AUTHENTICATE
+            ).value()
+        ),
+        "Bearer",
+    )
+
+    # 4. Tampered signature -> 401 UNAUTHORIZED rejected by VerifiedJwt before mojn decode
+    var tampered = String(tok_str, "x")
+    var h4 = HeaderMap()
+    h4.append_validated(
+        HeaderId.AUTHORIZATION,
+        Bytes(),
+        Bytes.copy_from(String("Bearer ", tampered).as_bytes()),
+    )
+    var r4 = client.get("/me", headers=h4^)
+    assert_equal(r4.status, StatusCode.UNAUTHORIZED)
+    assert_equal(
+        String(
+            unsafe_from_utf8=r4.headers.get_span(
+                HeaderId.WWW_AUTHENTICATE
+            ).value()
+        ),
+        "Bearer",
+    )
+
+    # 5. EdDSA (Ed25519) signed JWT verified by core JwtKeyRing + direct decode_jwt_claims
+    var ed_seed = Array[UInt8, 32](fill=UInt8(0x42))
+    var ed_signer = JwtSigner.eddsa(Span(ed_seed), kid="ed-1")
+    var ed_pub = ed_signer.ed25519_public_key_bytes()
+    var ed_ring = JwtKeyRing.eddsa(
+        ed_pub,
+        kid="ed-1",
+        config=JwtValidationConfig(allow_eddsa=True, require_exp=False),
+    )
+    var ed_tok = ed_signer.sign_claims_json(
+        '{"sub":"ed-u","tenantId":"ed-org","aud":["x","y"],"exp":4102444800}'
+        .as_bytes()
+    )
+    var verified = ed_ring.verify_token(ed_tok.as_bytes(), Int64(1_700_000_000))
+    var decoded_ed = decode_jwt_claims[_OidcMojnClaims](verified)
+    assert_equal(decoded_ed.sub, "ed-u")
+    assert_equal(decoded_ed.tenant_id, "ed-org")
+    assert_true(decoded_ed.aud.isa[List[String]]())
 
 
 def main() raises:

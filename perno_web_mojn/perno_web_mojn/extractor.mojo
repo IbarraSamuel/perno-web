@@ -15,13 +15,19 @@ from perno_web import (
     WebErrorCode,
 )
 from perno_web.spi import (
+    OpenApiInput,
+    OpenApiOutput,
+    OpenApiSchema,
     PooledIntoResponse,
     ResponseScratchPool,
+    RouteSchema,
+    SchemaRegistry,
     check_content_length_and_collect,
     is_json_content_type,
 )
 
 from .error import fill_hash_seed, map_json_error_to_rejection
+from .schema import register_mojn_schema
 from .sink import write_mojn_pretty_to_bytes_mut, write_mojn_to_bytes_mut
 
 
@@ -32,6 +38,9 @@ struct Mojn[T: Deinitable & Movable](
     FromRequest,
     IntoResponse,
     Movable,
+    OpenApiInput,
+    OpenApiOutput,
+    OpenApiSchema,
     PooledIntoResponse,
     Send where conforms_to(T, Send),
 ):
@@ -145,6 +154,24 @@ struct Mojn[T: Deinitable & Movable](
             body=Body.full(body_bytes^),
         )
 
+    @staticmethod
+    def openapi_schema(mut reg: SchemaRegistry) -> String:
+        return register_mojn_schema[Self.T](reg)
+
+    @staticmethod
+    def openapi_input(mut reg: SchemaRegistry, mut route: RouteSchema):
+        route.set_request_body(
+            "application/json", register_mojn_schema[Self.T](reg), True
+        )
+
+    @staticmethod
+    def openapi_output(mut reg: SchemaRegistry, mut route: RouteSchema):
+        route.set_response(
+            "application/json; charset=utf-8",
+            register_mojn_schema[Self.T](reg),
+            status=200,
+        )
+
 
 struct MojnPretty[T: Deinitable & Movable, indent: Int = 2](
     Copyable where conforms_to(T, Copyable),
@@ -152,6 +179,8 @@ struct MojnPretty[T: Deinitable & Movable, indent: Int = 2](
     Deinitable,
     IntoResponse,
     Movable,
+    OpenApiOutput,
+    OpenApiSchema,
     PooledIntoResponse,
     Send where conforms_to(T, Send),
 ):
@@ -212,4 +241,16 @@ struct MojnPretty[T: Deinitable & Movable, indent: Int = 2](
             status=StatusCode.OK,
             headers=hdrs^,
             body=Body.full(body_bytes^),
+        )
+
+    @staticmethod
+    def openapi_schema(mut reg: SchemaRegistry) -> String:
+        return register_mojn_schema[Self.T](reg)
+
+    @staticmethod
+    def openapi_output(mut reg: SchemaRegistry, mut route: RouteSchema):
+        route.set_response(
+            "application/json; charset=utf-8",
+            register_mojn_schema[Self.T](reg),
+            status=200,
         )
