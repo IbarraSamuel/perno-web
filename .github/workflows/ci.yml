@@ -715,6 +715,7 @@ jobs:
 
   mojn-companion:
     name: Optional Mojn Companion (${{ matrix.label }})
+    needs: [sanitizers]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
