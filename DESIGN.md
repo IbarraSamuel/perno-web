@@ -1,6 +1,6 @@
 # `perno-web` — Design & Architecture Specification (`DESIGN.md`)
 
-> **Repository**: `/Users/samuel/coding/mojo/perno-web` (`https://github.com/IbarraSamuel/perno-web`)  
+> **Repository**: `https://github.com/IbarraSamuel/perno-web`  
 > **Release**: `0.2.0` (lockstep stack) · **Mojo Baseline**: `==1.3.0`  
 > **Pinned Core Stack**: [`perno`](https://github.com/IbarraSamuel/perno) (`d839428eb5e2684244b9b1ed4fa287af25576ca0`) · [`perno-tls`](https://github.com/IbarraSamuel/perno-tls) (`cac2fa978261487ae4610eb13d381228838d7d36`) · [`perno-http`](https://github.com/IbarraSamuel/perno-http) + `perno-compress` + `perno-ws` (`2f5477e453e0d2d3ec4e2711dd626d17cb706429`)  
 > **Optional Companion (`[feature.mojn]`)**: [`mojn`](https://github.com/IbarraSamuel/mojn) (`d14d7cd36edd3cdab972a5ca002e53f2d5be2c87`, `>=0.3.1,<0.4`) via [`perno_web_mojn/`](perno_web_mojn/README.md)  
@@ -63,8 +63,11 @@ Lives in an isolated sibling package (`perno_web_mojn/pixi.toml`, `perno_web_moj
 | `perno_web_mojn/sink.mojo` | `_BytesMutSink` implementing `mojn.ByteBufferSink` over `BytesMut.{writable_spare_span, commit_written}`, plus `write_mojn_to_bytes_mut` and `write_mojn_pretty_to_bytes_mut`. |
 | `perno_web_mojn/extractor.mojo` | `Mojn[T]` and `MojnPretty[T, indent]` (`FromRequest`, `IntoResponse`, `PooledIntoResponse`, `alloc_spy == 0`). |
 | `perno_web_mojn/doc.mojo` | Safe, non-trapping `Mode.strict` `MojnDoc`, `MojnView`, `MojnArray`, `MojnObject`, iterators, and RFC 6901 `query_pointer` / `try_query_pointer` / `query_pointer_as[T]`. |
-| `perno_web_mojn/codecs.mojo` | Custom `JsonSerializable`/`JsonDeserializable` codecs: `JsonBytes` (Base64), `JsonInlineStr[MAX_LEN]` (`read_string_into`), and `JsonRaw` (`write_raw_json`). |
+| `perno_web_mojn/codecs.mojo` | Custom `JsonSerializable`/`JsonDeserializable`/`JsonSchemaOverride` codecs: `JsonBytes` (Base64), `JsonInlineStr[MAX_LEN]` (`read_string_into`), and `JsonRaw` (`write_raw_json`). |
 | `perno_web_mojn/error.mojo` | Deterministic `fill_hash_seed(io)` (`io.io_fill_random`) and `map_json_error_to_rejection` (`422` / `413` / `400`). |
+| `perno_web_mojn/schema.mojo` | OpenAPI 3.1 / JSON Schema Draft 2020-12 bridge (`register_mojn_schema`) via `mojn.write_json_schema[T]` and `perno_web.spi.SchemaRegistry.register_raw_schema_str`. |
+| `perno_web_mojn/ndjson.mojo` | Streaming NDJSON (`MojnNdjsonStream`, `MojnNdjsonReader[T]`, `MojnNdjson[T]`, `MojnNdjsonSender[T]`, `MojnNdjsonResponse`) sharing `perno_web.spi.NdjsonLineReader` (`alloc_spy == 0`). |
+| `perno_web_mojn/jwt.mojo` | Zero-crypto-duplication JWT claims decoding (`MojnJwtClaims[T]`, `decode_jwt_claims[T]`) over `perno_web.auth.VerifiedJwt.claims_bytes()`. |
 
 ---
 

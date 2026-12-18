@@ -47,6 +47,7 @@ tests:
 about:
   homepage: https://github.com/IbarraSamuel/perno-web
   repository: https://github.com/IbarraSamuel/perno-web
+  documentation: https://github.com/IbarraSamuel/perno-web/tree/main/perno_web_mojn
   license: Apache-2.0
   license_file: LICENSE
   summary: Optional mojn v0.3.1 JSON/NDJSON/OpenAPI 3.1/JWT-claims companion package for Perno-Web.

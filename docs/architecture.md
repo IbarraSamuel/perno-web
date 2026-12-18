@@ -4,7 +4,7 @@
 
 Every core module in `perno_web/` imports strictly public Tier-1/Tier-2 upstream facades (`perno`, `perno.{spi,bytes,io,resilience,introspect,service}`, `perno_tls`, `perno_http`, `perno_http.spi`, `perno_compress`, `perno_ws`) — zero private upstream imports (statically enforced by `pixi run test-prelude`).
 
-> **Related Guides:** [Getting Started](getting-started.md) · [Security](security.md) · [Compatibility](compatibility.md) · [Optional `perno_web_mojn`](../perno_web_mojn/README.md) · [Design](../DESIGN.md)
+> **Related Guides:** [README](../README.md) · [Getting Started](getting-started.md) · [Security](security.md) · [Benchmarks](benchmarks.md) · [Compatibility](compatibility.md) · [Optional `perno_web_mojn`](../perno_web_mojn/README.md) · [Design](../DESIGN.md)
 
 ---
 

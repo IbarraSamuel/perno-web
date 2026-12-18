@@ -21,7 +21,7 @@ Built on Perno, Perno-TLS, and Perno-HTTP (`==1.3.0`).
   `DeflateEncoder`/`GzipDecoder`, `JsonWriter`/`JsonReader`, `TraceLayer`, etc.
 - **Tier 3 (`perno_web.experimental`)**: Evolving previews (`WebRuntimeStats`,
   `OpenApiRouteCatalog`, `OpenApiRouteEntry`).
-- **Internal (`perno_web._compat`)**: Isolated Mojo nightly shims.
+- **Internal (`perno_web._compat`)**: Isolated Mojo 1.3.0 compiler shims.
 """
 
 from perno_http import Request, Response, StatusCode

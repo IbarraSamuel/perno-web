@@ -2,7 +2,7 @@
 
 **Perno-Web** (`perno_web`, **`0.2.0`**) is a high-performance, zero-allocation core web framework in pure Mojo built on [`perno`](https://github.com/IbarraSamuel/perno) (`d839428eb5e2684244b9b1ed4fa287af25576ca0`), [`perno-tls`](https://github.com/IbarraSamuel/perno-tls) (`cac2fa978261487ae4610eb13d381228838d7d36`), and [`perno-http`](https://github.com/IbarraSamuel/perno-http) (`2f5477e453e0d2d3ec4e2711dd626d17cb706429`, including sibling `perno-compress` and `perno-ws`).
 
-> **Related Guides:** [README](../README.md) · [Architecture](architecture.md) · [Security](security.md) · [Compatibility](compatibility.md) · [Optional `perno_web_mojn`](../perno_web_mojn/README.md)
+> **Related Guides:** [README](../README.md) · [Architecture](architecture.md) · [Security](security.md) · [Benchmarks](benchmarks.md) · [Compatibility](compatibility.md) · [Optional `perno_web_mojn`](../perno_web_mojn/README.md)
 
 ---
 
@@ -20,14 +20,51 @@ preview = ["pixi-build"]
 
 [dependencies]
 mojo = "==1.3.0"
-perno-web = { git = "https://github.com/IbarraSamuel/perno-web", rev = "<commit-sha>" }
+perno-web = { git = "https://github.com/IbarraSamuel/perno-web", tag = "v1.3.0" }
 ```
 
 `pixi install` compiles `perno_web.mojoc`, `perno_ws.mojoc`, `perno_compress.mojoc`, `perno_http.mojoc`, `perno_tls.mojoc`, and `perno.mojoc`, and resolves OpenSSL 3.x, `libzstd`, `libbrotli`, and `ca-certificates` automatically with **zero** `mojn` dependency. If you also want `mojn >=0.3.1,<0.4` schema annotations, tagged unions, wire-accurate OpenAPI JSON Schema emission, `MojnNdjson`, `MojnJwtClaims`, or `MojnDoc` + RFC 6901 `query_pointer`, see the optional [`perno_web_mojn`](../perno_web_mojn/README.md) companion package.
 
 ---
 
-## 2. Routing, Typed Extractors, Non-`Defaultable` JSON & `TestClient`
+## 2. Running a Multi-Shard Server (`serve`), Routing, Typed Extractors & `TestClient`
+
+Start a multi-shard HTTP/1.1 + HTTP/2 server with Tier-1 `serve(...)`. Pass `RuntimeConfig(enable_signal_handler=True)` for graceful `SIGINT`/`SIGTERM` shutdown drain (by default `serve()` uses `RuntimeConfig(enable_signal_handler=False)` so embedded callers control signal handling explicitly):
+
+```mojo
+from perno import RuntimeConfig, SockAddr
+from perno_web import (
+    App,
+    Json,
+    Path,
+    RequestIdLayer,
+    SecurityHeadersLayer,
+    serve,
+)
+
+
+@fieldwise_init
+struct ItemOut(Deinitable, Movable):
+    var id: Int
+    var ok: Bool
+
+
+def _get_item(var id: Path[Int]) -> Json[ItemOut]:
+    return Json(ItemOut(id.value, True))
+
+
+def main() raises:
+    var app = App()
+    app.get("/items/{id}", _get_item)
+
+    var layers = RequestIdLayer() | SecurityHeadersLayer()
+    serve(
+        app^,
+        layers^,
+        SockAddr.loopback(8080),
+        runtime_config=RuntimeConfig(enable_signal_handler=True),
+    )
+```
 
 `Router` and `App` support full method parity (`get`, `post`, `put`, `delete`, `patch`, `options`, `head`, `any`, `route`, `route_ctx`, `route_request`) with 0..4 typed extractor parameters (`E1..E(n-1): FromRequestParts`, final `En: FromRequest`).
 
@@ -379,4 +416,4 @@ def main() raises:
     assert_true("perno_web_routes_matched_total" in prom.text())
 ```
 
-See [`examples/`](../examples) for complete async servers covering `TestClient`, non-`Defaultable` JSON & `StateRef`, v0.2 production batteries ([`examples/production_api_v02.mojo`](../examples/production_api_v02.mojo)), WebSockets (`close_timeout`, `into_split(io)`, RFC 8441 H2), SSE (`BodyChannel`), async TOCTOU-free `ServeDir` + `zstd`/`br` compression, live mTLS `TlsReloadHandle`, and optional [`examples/mojn_companion.mojo`](../examples/mojn_companion.mojo).
+See [`examples/`](../examples) for runnable async servers covering `TestClient`, non-`Defaultable` JSON & `StateRef`, v0.2 production batteries ([`examples/production_api_v02.mojo`](../examples/production_api_v02.mojo): OpenAPI 3.1, `HS256` JWT, `TrustedProxyLayer`, `RateLimitLayer`, `CsrfLayer`, `SessionLayer`, Prometheus `/metrics`, & NDJSON), HTTP/1.1 WebSockets (`close_timeout`, `into_split(io)`) & SSE (`BodyChannel`), async TOCTOU-free `ServeDir` + `gzip` compression, live mTLS `TlsReloadHandle`, and optional [`examples/mojn_companion.mojo`](../examples/mojn_companion.mojo). (`zstd`/`br` compression, RFC 8441 HTTP/2 Extended CONNECT WebSockets, and `EdDSA` JWT are exercised in `tests/`.)

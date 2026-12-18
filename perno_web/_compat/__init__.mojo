@@ -1,7 +1,7 @@
-"""Internal Mojo Nightly Compatibility Shim (`perno_web._compat`).
+"""Internal Mojo 1.3.0 Compatibility Shim (`perno_web._compat`).
 
-Centralizes volatile Mojo nightly compiler/stdlib bindings and tested toolchain
-version metadata so nightly upgrades touch one isolated compatibility layer.
+Centralizes Mojo 1.3.0 compiler/stdlib compatibility bindings and tested
+toolchain version metadata so toolchain upgrades touch one isolated layer.
 """
 
 from std.builtin._enum import EnumLike

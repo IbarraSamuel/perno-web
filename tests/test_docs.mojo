@@ -1,15 +1,21 @@
-"""CI doc-snippet & example compiler (`pixi run test-docs`).
+"""CI doc-snippet & example compiler (`pixi run test-docs` / `pixi run -e mojn test-mojn-docs`).
 
-Extracts every fenced `mojo` code block across `README.md` and `docs/*.md` and verifies:
-  - Normal fenced `mojo` blocks compile cleanly via `mojo build --Werror`.
-  - Blocks preceded by `<!-- doc-test: compile-fail -->` fail to compile cleanly.
-  - Blocks preceded by `<!-- doc-test: fragment -->` are counted as syntax fragments.
-  - All runnable examples in `examples/*.mojo` compile cleanly via `mojo build --Werror`.
+Default mode (100% `mojn`-free):
+  Extracts every fenced `mojo` code block across `README.md` and `docs/*.md` and verifies:
+    - Normal fenced `mojo` blocks compile cleanly via `mojo build --Werror`.
+    - Blocks preceded by `<!-- doc-test: compile-fail -->` fail to compile cleanly.
+    - Blocks preceded by `<!-- doc-test: fragment -->` are counted as syntax fragments.
+    - All core runnable examples in `examples/*.mojo` (excluding `mojn_*.mojo`) compile cleanly.
+
+`--mojn` mode (run inside `-e mojn`):
+  Extracts and compiles every normal fenced `mojo` block in `perno_web_mojn/README.md`
+  with `-I . -I perno_web_mojn` via `mojo build --Werror`.
 """
 
 from std.os import listdir, remove
 from std.os.path import exists
 from std.subprocess import run
+from std.sys.arg import argv
 from std.testing import assert_true
 
 
@@ -26,6 +32,7 @@ def _compile_doc_block(
     block_idx: Int,
     code: String,
     expect_fail: Bool,
+    include_flags: String,
 ) raises:
     var src_path = String(t"/tmp/perno_web_doc_{block_idx}.mojo")
     var out_bin = String(t"/tmp/perno_web_doc_{block_idx}_bin")
@@ -34,7 +41,7 @@ def _compile_doc_block(
         with open(src_path, "w") as f:
             f.write(code)
         var cmd = String(
-            t"mojo build --Werror -O1 -I . {src_path} -o {out_bin}"
+            t"mojo build --Werror -O1 {include_flags} {src_path} -o {out_bin}"
             t" 2>&1; echo \"{marker}$?\""
         )
         var output = run(cmd)
@@ -101,23 +108,14 @@ def _compile_example(ex_path: String, ex_idx: Int) raises:
         _cleanup_file(out_bin)
 
 
-def main() raises:
-    var md_files = List[String]()
-    if exists("README.md"):
-        md_files.append("README.md")
-
-    var entries = listdir("docs")
-    for entry in entries:
-        if entry.endswith(".md"):
-            md_files.append(String("docs/", entry))
-
-    assert_true(len(md_files) >= 5, "expected README.md + >= 4 docs/*.md files")
-
-    var compiled_ok = 0
-    var compile_fail_ok = 0
-    var fragments = 0
+def _scan_markdown_files(
+    md_files: List[String],
+    include_flags: String,
+    mut compiled_ok: Int,
+    mut compile_fail_ok: Int,
+    mut fragments: Int,
+) raises:
     var block_idx = 0
-
     for doc_path in md_files:
         var content: String
         with open(doc_path, "r") as f:
@@ -159,10 +157,14 @@ def main() raises:
                     if is_fragment:
                         fragments += 1
                     elif is_compile_fail:
-                        _compile_doc_block(doc_path, block_idx, buf, True)
+                        _compile_doc_block(
+                            doc_path, block_idx, buf, True, include_flags
+                        )
                         compile_fail_ok += 1
                     else:
-                        _compile_doc_block(doc_path, block_idx, buf, False)
+                        _compile_doc_block(
+                            doc_path, block_idx, buf, False, include_flags
+                        )
                         compiled_ok += 1
                 else:
                     buf += line
@@ -172,6 +174,66 @@ def main() raises:
             not in_mojo,
             String(t"unclosed ```mojo fence in {doc_path}"),
         )
+
+
+def main() raises:
+    var mojn_mode = False
+    var args = argv()
+    for i in range(1, len(args)):
+        if String(args[i]) == "--mojn":
+            mojn_mode = True
+
+    var compiled_ok = 0
+    var compile_fail_ok = 0
+    var fragments = 0
+
+    if mojn_mode:
+        var mojn_files = List[String]()
+        var mojn_readme = String("perno_web_mojn/README.md")
+        assert_true(
+            exists(mojn_readme),
+            "expected perno_web_mojn/README.md in --mojn mode",
+        )
+        mojn_files.append(mojn_readme)
+        _scan_markdown_files(
+            mojn_files,
+            String("-I . -I perno_web_mojn"),
+            compiled_ok,
+            compile_fail_ok,
+            fragments,
+        )
+        assert_true(
+            compiled_ok >= 1,
+            String(t"expected >= 1 compiled mojn doc block, got {compiled_ok}"),
+        )
+        print(
+            "test_docs (--mojn) OK: compiled=",
+            compiled_ok,
+            "compile_fail=",
+            compile_fail_ok,
+            "fragments=",
+            fragments,
+        )
+        return
+
+    var md_files = List[String]()
+    if exists("README.md"):
+        md_files.append("README.md")
+
+    var entries = listdir("docs")
+    for entry in entries:
+        if entry.endswith(".md"):
+            md_files.append(String("docs/", entry))
+
+    assert_true(len(md_files) >= 5, "expected README.md + >= 4 docs/*.md files")
+
+    _scan_markdown_files(
+        md_files,
+        String("-I ."),
+        compiled_ok,
+        compile_fail_ok,
+        fragments,
+    )
 
     var ex_entries = listdir("examples")
     var examples_ok = 0

@@ -5,7 +5,7 @@ on:
     branches: [main, "feat/**", "fix/**", "ci/**"]
   pull_request:
   schedule:
-    # Weekly Mojo nightly ABI/stdlib drift check (Monday 06:00 UTC)
+    # Weekly Mojo 1.3.0 ABI/stdlib drift check (Monday 06:00 UTC)
     - cron: "0 6 * * 1"
   workflow_dispatch:
 
@@ -807,6 +807,9 @@ jobs:
 
       - name: Unit, DST, lint-guard & alloc_spy == 0 (perno_web_mojn)
         run: bash "$RUNNER_TEMP/ci-run.sh" error "mojn-companion/${{ matrix.os }}/test-mojn" pixi run -e mojn test-mojn
+
+      - name: Docs fenced Mojo snippet compilation (perno_web_mojn/README.md)
+        run: bash "$RUNNER_TEMP/ci-run.sh" error "mojn-companion/${{ matrix.os }}/test-mojn-docs" pixi run -e mojn test-mojn-docs
 
       - name: Runnable optional companion example (examples/mojn_companion.mojo)
         run: bash "$RUNNER_TEMP/ci-run.sh" error "mojn-companion/${{ matrix.os }}/test-mojn-examples" pixi run -e mojn test-mojn-examples

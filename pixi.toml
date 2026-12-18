@@ -8,11 +8,12 @@ preview = ["pixi-build"]
 [package]
 name = "perno-web"
 version = "0.2.0"
-description = "High-performance, zero-alloc core web framework in pure Mojo built on Perno, Perno-TLS, and Perno-HTTP."
+description = "Fast, zero-allocation web framework in pure Mojo — typed extractors, HTTP/2, WebSockets, SSE, OpenAPI 3.1 & auth."
 license = "Apache-2.0"
 license-file = "LICENSE"
 homepage = "https://github.com/IbarraSamuel/perno-web"
 repository = "https://github.com/IbarraSamuel/perno-web"
+documentation = "https://github.com/IbarraSamuel/perno-web/tree/main/docs"
 readme = "README.md"
 
 [package.build]
@@ -70,6 +71,7 @@ mojn = { git = "https://github.com/IbarraSamuel/mojn", rev = "d14d7cd36edd3cdab9
 
 [feature.mojn.tasks]
 build-mojn-package = { cmd = "sh -c 'mkdir -p package && mojo precompile --Werror -I package perno_web_mojn/perno_web_mojn -o package/perno_web_mojn.mojoc'", depends-on = ["build-package"] }
+test-mojn-docs = "mojo run --Werror -I . tests/test_docs.mojo --mojn"
 test-mojn-examples = "sh -c 'set -e; for f in examples/mojn_*.mojo; do if [ -f \"$f\" ]; then mojo run --Werror -I . -I perno_web_mojn \"$f\" && mojo build --Werror -O2 -I . -I perno_web_mojn \"$f\" -o /tmp/perno_web_mojn_ex_bin && /tmp/perno_web_mojn_ex_bin && rm -f /tmp/perno_web_mojn_ex_bin; fi; done'"
 test-mojn-bench-build = "sh -c 'set -e; mojo build --Werror -O1 -I . -I perno_web_mojn bench/bench_perno_web_mojn.mojo -o /tmp/perno_web_mojn_bench_chk; rm -f /tmp/perno_web_mojn_bench_chk'"
 test-mojn = { cmd = "sh -c 'set -e; mojo run --Werror -I . -I perno_web_mojn tests/test_perno_web_mojn.mojo; mojo build --Werror -O2 -I . -I perno_web_mojn tests/test_perno_web_mojn.mojo -o /tmp/perno_web_test_mojn && if [ \"$(uname -s)\" = \"Darwin\" ]; then PERNO_REQUIRE_ALLOC_SPY=1 DYLD_INSERT_LIBRARIES=/tmp/libperno_web_alloc_spy.dylib /tmp/perno_web_test_mojn; else PERNO_REQUIRE_ALLOC_SPY=1 LD_PRELOAD=/tmp/libperno_web_alloc_spy.so /tmp/perno_web_test_mojn; fi && rm -f /tmp/perno_web_test_mojn'", depends-on = ["build-alloc-spy"] }

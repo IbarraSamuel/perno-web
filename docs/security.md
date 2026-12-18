@@ -2,7 +2,7 @@
 
 `perno-web` enforces strict security caps across every parser and transport boundary at runtime, alongside compile-time origin lifetimes, `Send`/`Sync` guarantees, and Tier-1 prelude isolation.
 
-> **Related Guides:** [Getting Started](getting-started.md) · [Architecture](architecture.md) · [Compatibility](compatibility.md) · [Optional `perno_web_mojn`](../perno_web_mojn/README.md)
+> **Related Guides:** [README](../README.md) · [Getting Started](getting-started.md) · [Architecture](architecture.md) · [Benchmarks](benchmarks.md) · [Compatibility](compatibility.md) · [Security Policy](../SECURITY.md) · [Optional `perno_web_mojn`](../perno_web_mojn/README.md)
 
 ---
 

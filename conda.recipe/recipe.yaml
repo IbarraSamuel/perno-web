@@ -59,9 +59,10 @@ tests:
 about:
   homepage: https://github.com/IbarraSamuel/perno-web
   repository: https://github.com/IbarraSamuel/perno-web
+  documentation: https://github.com/IbarraSamuel/perno-web/tree/main/docs
   license: Apache-2.0
   license_file: LICENSE
-  summary: High-performance, zero-alloc core web framework in Mojo built on Perno, Perno-TLS, and Perno-HTTP.
+  summary: Fast, zero-allocation web framework in pure Mojo — typed extractors, HTTP/2, WebSockets, SSE, OpenAPI 3.1 & auth.
 
 extra:
   maintainers:
