@@ -174,6 +174,25 @@ Invalid claim payloads raise `401 Unauthorized` (`WebErrorCode.INVALID_TOKEN`) w
 
 ---
 
+## W3 JSON Round-Trip Benchmarks (`Mojo 1.3.0 (421b1046)`)
+
+Measured on `2026-12-18` on an Apple M1 (`4` P-cores, macOS 27.2.1 ARM64, `Mojo 1.3.0 (421b1046)` `--Werror -O3`, `mojn@d14d7cd3`, `3s` warmup + `10s` window, `0` errors; `pixi run -e bench bench-w3`, `POST /api/v1/echo`):
+
+| Framework | 1-Core RPS | 4-Core RPS | Open-Loop p50 / p99 / p99.9 (µs) |
+| :--- | :---: | :---: | :---: |
+| **`perno-web-mojn` (`Mojn[T]`)** | **223,782** | **207,379** | 221.2 / 393.2 / 426.0 |
+| `perno-web` (`Json[T]`) | 219,070 | 206,769 | 221.2 / 393.2 / 409.6 |
+| `perno-http` *(raw baseline)* | 251,917 | 208,994 | 221.2 / 376.8 / 409.6 |
+| `actix` *(Rust `rustc 1.100.1`)* | 166,044 | 203,010 | 221.2 / 393.2 / 426.0 |
+| `fiber` *(Go `1.27.5`)* | 146,692 | 195,164 | 229.4 / 376.8 / 409.6 |
+| `axum` *(Rust `rustc 1.100.1`)* | 147,362 | 191,746 | 221.2 / 393.2 / 426.0 |
+| `nethttp` *(Go `1.27.5`)* | 89,719 | 165,266 | 229.4 / 393.2 / 442.4 |
+| `fastapi` *(`granian 2.8.10`)* | 4,385 | 12,680 | 48234.5 / 82778.0 / 82778.0 |
+
+See **[`../bench/BENCHMARK_REPORT.md`](../bench/BENCHMARK_REPORT.md)** for full W1–W5 results and methodology.
+
+---
+
 ## Runnable Example
 
 Run the complete end-to-end companion example ([`examples/mojn_companion.mojo`](../examples/mojn_companion.mojo)):

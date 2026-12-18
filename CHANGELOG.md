@@ -4,6 +4,18 @@ All notable changes to `perno-web` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and `perno-web` adheres to lockstep `0.2.0` minor versioning across the Perno stack (`perno`, `perno-tls`, `perno-http`, `perno-compress`, `perno-ws`, `perno-web`).
 
+## [Unreleased]
+
+### Changed
+
+- **Stable Mojo `1.3.0` (`421b1046`) Toolchain Upgrade**:
+  - Upgraded core `perno-web` and optional `perno_web_mojn` to stable Mojo **`==1.3.0`** (`421b1046`) on `https://conda.modular.com/max/` across `pixi.toml`, `perno_web_mojn/pixi.toml`, Conda recipes, CI workflows, `perno_web._compat`, and documentation.
+  - Updated pinned upstream dependencies to their Mojo `1.3.0` commits: `perno` (`d839428eb5e2684244b9b1ed4fa287af25576ca0`), `perno-tls` (`cac2fa978261487ae4610eb13d381228838d7d36`), `perno-http` / `perno-compress` / `perno-ws` (`2f5477e453e0d2d3ec4e2711dd626d17cb706429`), and optional `mojn` (`d14d7cd36edd3cdab972a5ca002e53f2d5be2c87`).
+  - Isolated `EnumLike` (`std.builtin._enum`) in `perno_web._compat`, updated `perno_web/json.mojo` enum reflection to wrap `!kgen.string` case names via `StaticString(StringLiteral[case_names[i]]())`, and migrated declarations across source, tests, examples, and docs to stabilized `enum`/`union` syntax.
+- **Documentation & Benchmarks**:
+  - Cleaned up stale prerelease references across `COMPATIBILITY.md`, `README.md`, `DESIGN.md`, `docs/*.md`, and `perno_web_mojn/README.md`.
+  - Refreshed W1–W5 comparative benchmarks (including optional `perno-web-mojn` W3 and competitor comparisons) in `bench/BENCHMARK_REPORT.md` (and benchmark highlights in `README.md` and `perno_web_mojn/README.md`) on Mojo `1.3.0 (421b1046)`.
+
 ## [0.2.0] - 2026-12-11
 
 ### Compatibility & Upgrade Notes

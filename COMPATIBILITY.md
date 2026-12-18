@@ -1,6 +1,6 @@
 # Compatibility, Security Policy, Stability Tiers & Packaging Policy
 
-This document specifies `perno-web`'s supported platforms, exact Mojo nightly `.mojoc` pinning rules, three-tier API stability contract, zero private upstream import rule, optional `perno_web_mojn` isolation policy, v0.1 vs. v0.2 scope boundaries, and downstream packaging workflows.
+This document specifies `perno-web`'s supported platforms, exact Mojo `==1.3.0` `.mojoc` pinning rules, three-tier API stability contract, zero private upstream import rule, optional `perno_web_mojn` isolation policy, v0.1 vs. v0.2 scope boundaries, and downstream packaging workflows.
 
 `perno-web` (`perno_web`, Apache-2.0) is the high-performance, pure-Mojo web framework layer built on [`perno`](https://github.com/IbarraSamuel/perno) (`d839428eb5e2684244b9b1ed4fa287af25576ca0`), [`perno-tls`](https://github.com/IbarraSamuel/perno-tls) (`cac2fa978261487ae4610eb13d381228838d7d36`), and [`perno-http`](https://github.com/IbarraSamuel/perno-http) (`2f5477e453e0d2d3ec4e2711dd626d17cb706429`, including sibling packages `perno-compress` and `perno-ws`), targeting exact Mojo **`==1.3.0`** (`0.2.0` lockstep release).
 
@@ -22,7 +22,7 @@ The optional sibling companion package [`perno_web_mojn`](perno_web_mojn/README.
 
 - Precompiled `.mojoc` archives preserve non-elaborated IR and require an **exact `mojo-compiler` version match** across the entire stack (`perno`, `perno-tls`, `perno-http`, `perno-web`, and optionally `mojn`/`perno-web-mojn`).
 - All manifests (`pixi.toml`, `conda.recipe/recipe.yaml`, `perno_web_mojn/pixi.toml`, `perno_web_mojn/conda.recipe/recipe.yaml`, `.github/workflows/ci.yml`, `perno_web/_compat/__init__.mojo`) pin **`==1.3.0`** with zero version ranges (`pin_compatible('mojo-compiler', exact=true)` in both recipes).
-- Volatile Mojo nightly internals (`downcast`, `rebind_var`, `forget_deinit`, `optimization_level`, `sanitize_address`, `TESTED_MOJO_MIN_VERSION`, `TESTED_MOJO_SNAPSHOT`) live exclusively in `perno_web._compat`.
+- Compiler/stdlib compatibility shims (`EnumLike`, `downcast`, `rebind_var`, `forget_deinit`, `optimization_level`, `sanitize_address`, `TESTED_MOJO_MIN_VERSION`, `TESTED_MOJO_SNAPSHOT`) live exclusively in `perno_web._compat`.
 
 ### Zero Private Upstream Imports
 

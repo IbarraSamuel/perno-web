@@ -25,7 +25,7 @@
 
 | Module | Layer | Responsibility |
 | :--- | :---: | :--- |
-| `perno_web/_compat/` | Internal | Isolated Mojo `1.3.0` shims (`downcast`, `rebind_var`, `forget_deinit`, version constants). |
+| `perno_web/_compat/` | Internal | Isolated Mojo `1.3.0` compiler compatibility shims (`EnumLike`, `downcast`, `rebind_var`, `forget_deinit`, `optimization_level`, `sanitize_address`, version constants). |
 | `perno_web/_json_num.mojo` | Internal | Zero-alloc fast 2-digit LUT `itoa`, pure-integer Dragonbox `Float64` formatting, and exact Clinger + Eisel-Lemire + stack-`Decimal` `Float64` parsing. |
 | `perno_web/error.mojo` | Core | `WebErrorCode`, `WebError`, `Rejection` (zero-alloc static hot-path JSON bodies), `IntoResponse`. |
 | `perno_web/scratch.mojo` | Core | `perno.LocalRc` re-export, `BytesSlabPool`-backed `ResponseScratchPool` (ring of 64 KiB `BytesMut` slabs reclaimed in place via `BytesMut.reclaim_if_unique()`), inline 32-byte hex `RequestId` formatting seeded via `io.io_fill_random` / `perno.spi.random_u64`. |

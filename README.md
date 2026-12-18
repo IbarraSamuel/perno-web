@@ -32,7 +32,7 @@
 | **Tier 2** *(Systems Interface)* | `perno_web.spi` | `RadixTree`, `PathParams`, `WebLimitsConfig`, `PathSecurity`, `MimeType`, `ResponseScratchPool`, `LocalRc`, `WebUpgradeHandler`, `WebUpgradePayload`, `WebUpgradeSlot`, `ShardStreamTracker`, `WebIo` (`perno.spi.AnyIo`), `TlsReloadHandle`, `serve_on_runtime`, `serve_tls_on_runtime`, `serve_listener`, `serve_tls_listener`, `TestClient`, `TestResponse`, `StackLayer`, `LayeredMakeService`, `WsFrameCodec`, `WsCodecError`, `WsHeartbeat`, `PerMessageDeflateConfig`, `WsReadHalf`, `WsWriteHalf`, `MultipartParser`, `MultipartConfig`, `SpoolFile`, `DeflateEncoder`, `GzipDecoder`, `NoCompression`, `DecompressionLimits`, `JsonWriter`, `JsonReader`, `JsonCodec`, `OpenApiSchema`, `OpenApiInput`, `OpenApiOutput`, `SchemaRegistry`, `RouteSchema`, `NdjsonLineReader`, `is_ndjson_content_type`, `PooledIntoResponse`, `BodyLimitAware`, `TraceLayer` | Sans-I/O codecs, OpenAPI/NDJSON/spool seams, test harness & scratch pools |
 | **Tier 3** *(Experimental)* | `perno_web.experimental` | `WebRuntimeStats`, `OpenApiRouteCatalog`, `OpenApiRouteEntry` | Opt-in shard stats & route metadata inspection |
 | **Optional Companion** *(Opt-In)* | `perno_web_mojn` | `Mojn[T]`, `MojnPretty[T]`, `MojnDoc`, `MojnView`, `MojnArray`, `MojnObject`, `MojnNdjson[T]`, `MojnNdjsonStream`, `MojnNdjsonResponse`, `MojnJwtClaims[T]`, `JsonBytes`, `JsonInlineStr`, `JsonRaw`, `json_attr`, `OneOf`, `CaseStyle`, `ParseLimits` | Opt-in `mojn >=0.3.1,<0.4` integration; core `perno_web` remains 100% `mojn`-free |
-| **Internal** | `perno_web._compat` | `PERNO_WEB_VERSION`, `TESTED_MOJO_MIN_VERSION`, `TESTED_MOJO_SNAPSHOT` | Isolated Mojo nightly compiler shims |
+| **Internal** | `perno_web._compat` | `PERNO_WEB_VERSION`, `TESTED_MOJO_MIN_VERSION`, `TESTED_MOJO_SNAPSHOT` | Isolated Mojo `1.3.0` compiler compatibility shims |
 
 ---
 
@@ -160,6 +160,24 @@ def _extract_label(var doc: MojnDoc) -> String:
 ```
 
 See **[`perno_web_mojn/README.md`](perno_web_mojn/README.md)** for full API details, safety guarantees (`Mode.strict`, `ParseLimits.web`, deterministic `io_fill_random` seeding, `alloc_spy == 0`), installation instructions, and the runnable example **[`examples/mojn_companion.mojo`](examples/mojn_companion.mojo)** (`pixi run -e mojn test-mojn-examples`).
+
+---
+
+## Benchmarks (`Mojo 1.3.0 (421b1046)`)
+
+Measured on `2026-12-18` on an Apple M1 (`4` P-cores, macOS 27.2.1 ARM64, `Mojo 1.3.0 (421b1046)` `--Werror -O3`, `rustc 1.100.1`, `go 1.27.5`, `Python 3.12.16` / `fastapi 0.168.2` / `granian 2.8.10`, `OpenSSL 3.6.5`, `3s` warmup + `10s` window, `0` errors across all workloads; `pixi run -e bench bench-all`):
+
+| Workload | `perno-web` (1c / 4c) | Open-Loop p50 / p99 / p99.9 (µs) | `perno-http` (1c / 4c) | Rust `axum` / `actix` (4c) | Go `fiber` / `nethttp` (4c) | Python `fastapi` (4c) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **W1** Plaintext H1.1 (`GET /`) | **256,636** / **203,162** RPS | 229.4 / 393.2 / 409.6 | 171,241 / 201,755 | 201,774 / 209,578 | 191,750 / 181,644 | 27,160 |
+| **W2** 50-Route Radix + Path/Query | **216,321** / **167,011** RPS | 221.2 / 393.2 / 442.4 | 239,832 / 169,102 | 198,191 / 95,911 | 200,290 / 163,589 | 21,394 |
+| **W3** JSON Round-Trip (`Json[T]`) | **219,070** / **206,769** RPS | 221.2 / 393.2 / 409.6 | 251,917 / 208,994 | 191,746 / 203,010 | 195,164 / 165,266 | 12,680 |
+| **W3** JSON Round-Trip (`Mojn[T]`) | **223,782** / **207,379** RPS | 221.2 / 393.2 / 426.0 | *(baseline above)* | *(same)* | *(same)* | *(same)* |
+| **W4** Middleware Stack (H1.1) | **235,189** / **210,569** RPS | 221.2 / 393.2 / 409.6 | 264,801 / 209,451 | 195,519 / 205,636 | 200,249 / 172,142 | 22,742 |
+| **W4** Middleware Stack (H2 TLS 1.3) | **150,531** / **439,133** RPS | 237.6 / 393.2 / 393.2 | 253,347 / 665,582 | 344,097 / 569,165 | N/A / 124,053 | 20,451 |
+| **W5** WebSocket Echo (32 B) | **276,760** / **250,041** msg/s | 229.4 / 393.2 / 442.4 | 277,691 / 248,099 | 217,868 / 250,823 | 228,744 / 229,590 | 158,456 |
+
+Full methodology, 1-core & 4-core competitor breakdowns, pinned stack SHAs, and architectural notes are in **[`bench/BENCHMARK_REPORT.md`](bench/BENCHMARK_REPORT.md)**.
 
 ---
 
