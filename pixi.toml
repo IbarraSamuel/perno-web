@@ -1,7 +1,7 @@
 [workspace]
 name = "perno-web"
 version = "0.2.0"
-channels = ["https://conda.modular.com/max-nightly/", "conda-forge"]
+channels = ["https://conda.modular.com/max/", "conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 preview = ["pixi-build"]
 
@@ -24,27 +24,27 @@ path = "perno_web"
 extra-args = ["--Werror"]
 
 [package.host-dependencies]
-mojo-compiler = "==1.3.0.dev2026120805"
-perno = { git = "https://github.com/IbarraSamuel/perno", rev = "f5f8a81c06da0c534202d2e49bf2502c3ac63f48" }
-perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", rev = "f2f3fe24c94242913fb7079f05be439078c155a5" }
-perno-http = { git = "https://github.com/IbarraSamuel/perno-http", rev = "e06f7f60a8f7686701b723b983879ed337c7c00b" }
-perno-compress = { git = "https://github.com/IbarraSamuel/perno-http", rev = "e06f7f60a8f7686701b723b983879ed337c7c00b", subdirectory = "perno_compress" }
-perno-ws = { git = "https://github.com/IbarraSamuel/perno-http", rev = "e06f7f60a8f7686701b723b983879ed337c7c00b", subdirectory = "perno_ws" }
+mojo-compiler = "==1.3.0"
+perno = { git = "https://github.com/IbarraSamuel/perno", rev = "d839428eb5e2684244b9b1ed4fa287af25576ca0" }
+perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", rev = "cac2fa978261487ae4610eb13d381228838d7d36" }
+perno-http = { git = "https://github.com/IbarraSamuel/perno-http", rev = "2f5477e453e0d2d3ec4e2711dd626d17cb706429" }
+perno-compress = { git = "https://github.com/IbarraSamuel/perno-http", rev = "2f5477e453e0d2d3ec4e2711dd626d17cb706429", subdirectory = "perno_compress" }
+perno-ws = { git = "https://github.com/IbarraSamuel/perno-http", rev = "2f5477e453e0d2d3ec4e2711dd626d17cb706429", subdirectory = "perno_ws" }
 
 [package.run-dependencies]
-perno = { git = "https://github.com/IbarraSamuel/perno", rev = "f5f8a81c06da0c534202d2e49bf2502c3ac63f48" }
-perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", rev = "f2f3fe24c94242913fb7079f05be439078c155a5" }
-perno-http = { git = "https://github.com/IbarraSamuel/perno-http", rev = "e06f7f60a8f7686701b723b983879ed337c7c00b" }
-perno-compress = { git = "https://github.com/IbarraSamuel/perno-http", rev = "e06f7f60a8f7686701b723b983879ed337c7c00b", subdirectory = "perno_compress" }
-perno-ws = { git = "https://github.com/IbarraSamuel/perno-http", rev = "e06f7f60a8f7686701b723b983879ed337c7c00b", subdirectory = "perno_ws" }
+perno = { git = "https://github.com/IbarraSamuel/perno", rev = "d839428eb5e2684244b9b1ed4fa287af25576ca0" }
+perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", rev = "cac2fa978261487ae4610eb13d381228838d7d36" }
+perno-http = { git = "https://github.com/IbarraSamuel/perno-http", rev = "2f5477e453e0d2d3ec4e2711dd626d17cb706429" }
+perno-compress = { git = "https://github.com/IbarraSamuel/perno-http", rev = "2f5477e453e0d2d3ec4e2711dd626d17cb706429", subdirectory = "perno_compress" }
+perno-ws = { git = "https://github.com/IbarraSamuel/perno-http", rev = "2f5477e453e0d2d3ec4e2711dd626d17cb706429", subdirectory = "perno_ws" }
 
 [dependencies]
-mojo = "==1.3.0.dev2026120805"
-perno = { git = "https://github.com/IbarraSamuel/perno", rev = "f5f8a81c06da0c534202d2e49bf2502c3ac63f48" }
-perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", rev = "f2f3fe24c94242913fb7079f05be439078c155a5" }
-perno-http = { git = "https://github.com/IbarraSamuel/perno-http", rev = "e06f7f60a8f7686701b723b983879ed337c7c00b" }
-perno-compress = { git = "https://github.com/IbarraSamuel/perno-http", rev = "e06f7f60a8f7686701b723b983879ed337c7c00b", subdirectory = "perno_compress" }
-perno-ws = { git = "https://github.com/IbarraSamuel/perno-http", rev = "e06f7f60a8f7686701b723b983879ed337c7c00b", subdirectory = "perno_ws" }
+mojo = "==1.3.0"
+perno = { git = "https://github.com/IbarraSamuel/perno", rev = "d839428eb5e2684244b9b1ed4fa287af25576ca0" }
+perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", rev = "cac2fa978261487ae4610eb13d381228838d7d36" }
+perno-http = { git = "https://github.com/IbarraSamuel/perno-http", rev = "2f5477e453e0d2d3ec4e2711dd626d17cb706429" }
+perno-compress = { git = "https://github.com/IbarraSamuel/perno-http", rev = "2f5477e453e0d2d3ec4e2711dd626d17cb706429", subdirectory = "perno_compress" }
+perno-ws = { git = "https://github.com/IbarraSamuel/perno-http", rev = "2f5477e453e0d2d3ec4e2711dd626d17cb706429", subdirectory = "perno_ws" }
 
 [feature.bench.dependencies]
 go = ">=1.23"
@@ -66,7 +66,7 @@ bench-w4 = "sh -c 'bash bench/run_benchmarks.sh w4'"
 bench-w5 = "sh -c 'bash bench/run_benchmarks.sh w5'"
 
 [feature.mojn.dependencies]
-mojn = { git = "https://github.com/IbarraSamuel/mojn", rev = "afed27b06f63aa4f8197700cea24ffd653f18a70" }
+mojn = { git = "https://github.com/IbarraSamuel/mojn", rev = "d14d7cd36edd3cdab972a5ca002e53f2d5be2c87" }
 
 [feature.mojn.tasks]
 build-mojn-package = { cmd = "sh -c 'mkdir -p package && mojo precompile --Werror -I package perno_web_mojn/perno_web_mojn -o package/perno_web_mojn.mojoc'", depends-on = ["build-package"] }
@@ -84,12 +84,12 @@ cat <<EOF > "$TMP_DIR/pixi.toml"
 [workspace]
 name = "perno-web-mojn-pixi-build-consumer"
 version = "0.1.0"
-channels = ["https://conda.modular.com/max-nightly/", "conda-forge"]
+channels = ["https://conda.modular.com/max/", "conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 preview = ["pixi-build"]
 
 [dependencies]
-mojo = "==1.3.0.dev2026120805"
+mojo = "==1.3.0"
 perno-web-mojn = { path = "$REPO_DIR/perno_web_mojn" }
 EOF
 
@@ -407,12 +407,12 @@ cat <<EOF > "$TMP_DIR/pixi.toml"
 [workspace]
 name = "perno-web-pixi-build-consumer"
 version = "0.1.0"
-channels = ["https://conda.modular.com/max-nightly/", "conda-forge"]
+channels = ["https://conda.modular.com/max/", "conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 preview = ["pixi-build"]
 
 [dependencies]
-mojo = "==1.3.0.dev2026120805"
+mojo = "==1.3.0"
 perno-web = { path = "$REPO_DIR" }
 EOF
 

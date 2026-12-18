@@ -1,9 +1,9 @@
 # Perno-Web
 
-**Perno-Web** (`perno_web`, **`0.2.0`**) is a production-ready, zero-allocation core web framework in pure Mojo built on [**Perno**](https://github.com/IbarraSamuel/perno) (`f5f8a81c06da0c534202d2e49bf2502c3ac63f48`), [**Perno-TLS**](https://github.com/IbarraSamuel/perno-tls) (`f2f3fe24c94242913fb7079f05be439078c155a5`), and [**Perno-HTTP**](https://github.com/IbarraSamuel/perno-http) (`e06f7f60a8f7686701b723b983879ed337c7c00b`, including sibling packages `perno-compress` and `perno-ws`), targeting exact Mojo nightly **`==1.3.0.dev2026120805`**.
+**Perno-Web** (`perno_web`, **`0.2.0`**) is a production-ready, zero-allocation core web framework in pure Mojo built on [**Perno**](https://github.com/IbarraSamuel/perno) (`d839428eb5e2684244b9b1ed4fa287af25576ca0`), [**Perno-TLS**](https://github.com/IbarraSamuel/perno-tls) (`cac2fa978261487ae4610eb13d381228838d7d36`), and [**Perno-HTTP**](https://github.com/IbarraSamuel/perno-http) (`2f5477e453e0d2d3ec4e2711dd626d17cb706429`, including sibling packages `perno-compress` and `perno-ws`), targeting exact Mojo **`==1.3.0`**.
 
 - **Zero Steady-State Heap Allocations (`alloc_spy == 0`):** Core routed hot paths (radix matching over `Uri.path_span()`, `PathParams` with 8 inline slots, compact `RouterService <= 256 B` via `perno.LocalRc` + `ArcPointer`, zero-vtable `perno.service.Layer` middleware, shard-local `RequestIdLayer`, and pooled `Json[T]` responses via `BytesSlabPool`-backed `ResponseScratchPool`) execute with zero steady-state allocations (`count() == 0`, `thread_count() == 0`).
-- **Upgraded Built-In Pure-Mojo JSON (Zero Extra Dependencies):** `perno_web/json.mojo` uses `MaybeUninit[T]` (dropping `Defaultable` on DTOs), borrowed `Span[UInt8]` key and enum-variant matching, Clinger + Eisel-Lemire float parsing, fast 2-digit LUT `itoa` + Dragonbox float formatting, portable 16-byte SIMD string scanning & escaping, reflection serde for structs, `Optional`, `List`, `Dict[String, V]`, `Array[T, N]`, `Tuple`, fieldless `__enum`, and custom `JsonCodec`, plus `line:col`/field-path diagnostics and full `WebLimitsConfig` propagation.
+- **Upgraded Built-In Pure-Mojo JSON (Zero Extra Dependencies):** `perno_web/json.mojo` uses `MaybeUninit[T]` (dropping `Defaultable` on DTOs), borrowed `Span[UInt8]` key and enum-variant matching, Clinger + Eisel-Lemire float parsing, fast 2-digit LUT `itoa` + Dragonbox float formatting, portable 16-byte SIMD string scanning & escaping, reflection serde for structs, `Optional`, `List`, `Dict[String, V]`, `Array[T, N]`, `Tuple`, fieldless `enum`, and custom `JsonCodec`, plus `line:col`/field-path diagnostics and full `WebLimitsConfig` propagation.
 - **Ergonomic Typed Extractors, Multi-State & Testing:** Separates non-body extractors (`FromRequestParts`: `Path`, `Query` with `Optional[V]`, `Headers`, `Cookies`, `State`, zero-copy `StateRef`, `!Send` `ShardState`, `Extension`, 14-accessor mTLS `ConnInfo`) from body-consuming extractors (`FromRequest`: `Json`, `Form` with `Optional[V]`, `Multipart`, `RawBytes`, `Text`, `WebSocketUpgrade`), with 0..4 arity handlers across full `App` method parity (`get`, `post`, `put`, `delete`, `patch`, `options`, `head`, `any`, `route`, `route_ctx`, `route_request`), typed `IntoResponse` error mapping, per-route `Router.layer`/`App.layer`, atomic `nest`/`merge`, and an ergonomic in-process `TestClient` harness.
 - **Zero-Vtable `perno.service` Middleware & Multi-Shard Lifecycle:** All middleware layers (`RequestIdLayer`, `CorsLayer`, `BodyLimitLayer`, `TimeoutLayer` via `TimeoutStopGuard`, `SecurityHeadersLayer`, `CompressionLayer`, `DecompressionLayer`, `TrustedProxyLayer`, `RateLimitLayer`, `CsrfLayer`, `SessionLayer`, `MetricsLayer`, `TraceLayer`) are `Send + Sync`, compose statically via `|` (`perno.service.StackLayer` / `LayeredMakeService`), initialize per-shard via `layer_for_shard` (with deterministic `io.io_fill_random` seeding under `SimProactor` DST), and drain active streams gracefully on `on_shard_shutdown` (`ShardStreamTracker.wait_all`).
 - **Six Opt-In `0.2.0` Feature Facades (`+0` Tier-1 Growth, Pure-Mojo Crypto, Zero `libcrypto` FFI):**
@@ -38,18 +38,18 @@
 
 ## Installation (`pixi-build-mojo`)
 
-Add `perno-web` to your `pixi.toml` with the exact pinned Mojo nightly **`==1.3.0.dev2026120805`**:
+Add `perno-web` to your `pixi.toml` with the exact pinned Mojo **`==1.3.0`**:
 
 ```toml
 [workspace]
 name = "my-web-app"
 version = "0.1.0"
-channels = ["https://conda.modular.com/max-nightly/", "conda-forge"]
+channels = ["https://conda.modular.com/max/", "conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 preview = ["pixi-build"]
 
 [dependencies]
-mojo = "==1.3.0.dev2026120805"
+mojo = "==1.3.0"
 perno-web = { git = "https://github.com/IbarraSamuel/perno-web", rev = "<commit-sha>" }
 ```
 
@@ -130,7 +130,7 @@ def main() raises:
 
 Core `perno-web` stays **100% `mojn`-free** (CI-enforced against both default `pixi-build-mojo` installs and `.conda` `info/index.json` metadata): the built-in `perno_web/json.mojo` covers standard typed DTOs with zero extra dependencies and `alloc_spy == 0`.
 
-When you also want schema annotations (`@__annotation(json_attr.camel_case, json_attr.deny_unknown_fields, ...)`), tagged `__union` / `OneOf[...]` serialization, wire-accurate OpenAPI 3.1 JSON Schema generation (`mojn.write_json_schema[T]` + `JsonSchemaOverride`), `MojnNdjson[T]`, `MojnJwtClaims[T]`, safe non-trapping dynamic JSON documents with RFC 6901 `query_pointer`, or custom `JsonSerializable`/`JsonDeserializable` codecs (`JsonBytes`, `JsonInlineStr`, `JsonRaw`), opt into the sibling **`perno_web_mojn`** package (pinned to [`mojn`](https://github.com/IbarraSamuel/mojn) `afed27b06f63aa4f8197700cea24ffd653f18a70` exclusively in `[feature.mojn]`):
+When you also want schema annotations (`@__annotation(json_attr.camel_case, json_attr.deny_unknown_fields, ...)`), tagged `union` / `OneOf[...]` serialization, wire-accurate OpenAPI 3.1 JSON Schema generation (`mojn.write_json_schema[T]` + `JsonSchemaOverride`), `MojnNdjson[T]`, `MojnJwtClaims[T]`, safe non-trapping dynamic JSON documents with RFC 6901 `query_pointer`, or custom `JsonSerializable`/`JsonDeserializable` codecs (`JsonBytes`, `JsonInlineStr`, `JsonRaw`), opt into the sibling **`perno_web_mojn`** package (pinned to [`mojn`](https://github.com/IbarraSamuel/mojn) `d14d7cd36edd3cdab972a5ca002e53f2d5be2c87` exclusively in `[feature.mojn]`):
 
 <!-- doc-test: fragment -->
 ```mojo
@@ -170,7 +170,7 @@ See **[`perno_web_mojn/README.md`](perno_web_mojn/README.md)** for full API deta
 | **[Getting Started](docs/getting-started.md)** | Installation (`pixi-build-mojo`), three-tier APIs, non-`Defaultable` JSON, `TestClient`, multi-state & `StateRef`, `!Send` `ShardState`, typed `IntoResponse` errors, `|` middleware stacking, per-route `Router.layer`, `TlsReloadHandle`/mTLS `ConnInfo`, cookies, WebSockets & SSE. |
 | **[Architecture & Zero-Alloc Memory](docs/architecture.md)** | `RadixTree`, `PathParams`, `RouterService <= 256 B`, `AnyIo`, `perno.LocalRc`, `BytesSlabPool`-backed `ResponseScratchPool`, upgraded `json.mojo`, `perno.service` `StackLayer`/`LayeredMakeService`, `on_shard_shutdown` drain, `BodyChannel` streaming & `WebUpgradeSlot` handoff. |
 | **[Security & Resource Caps](docs/security.md)** | `WebLimitsConfig` propagation, `DecompressionLayer` pre-limit & `Vary`, async TOCTOU-free `openat`/`canonicalize` `ServeDir` + `If-Range`, bounded `WebSocket.close()` timeout & SIMD masking, `MultipartField` origin lifetimes, `perno_web_mojn` safety guarantees & Tier-1 compile-fail guards. |
-| **[Compatibility & Packaging](docs/compatibility.md)** | Platform matrix, exact `==1.3.0.dev2026120805` & lockstep SHA policy, stability tiers, zero private upstream imports, optional `perno_web_mojn` isolation & `rattler-build`. |
+| **[Compatibility & Packaging](docs/compatibility.md)** | Platform matrix, exact `==1.3.0` & lockstep SHA policy, stability tiers, zero private upstream imports, optional `perno_web_mojn` isolation & `rattler-build`. |
 | **[Optional `perno_web_mojn` Companion](perno_web_mojn/README.md)** | Opt-in `mojn` v0.3 integration: `Mojn[T]`, `MojnPretty[T]`, safe non-trapping `MojnDoc` + RFC 6901 `query_pointer`, custom codecs (`JsonBytes`, `JsonInlineStr`, `JsonRaw`), `Mode.strict` + `ParseLimits.web` + `alloc_spy == 0`. |
 | **[Design Specification](DESIGN.md)** | Full acyclic module DAG, Phase 0–4 architecture & optional `perno_web_mojn` design. |
 | **[Comparative Benchmarks](bench/BENCHMARK_REPORT.md)** | W1–W5 throughput & open-loop latency vs. `perno-http`, Rust `axum`/`actix`, Go `fiber`/`net/http`, Python `fastapi`/`granian`, plus W3 `Json[T]` vs. `Mojn[T]`. |
@@ -181,11 +181,11 @@ See **[`perno_web_mojn/README.md`](perno_web_mojn/README.md)** for full API deta
 
 - [`examples/production_api_v02.mojo`](examples/production_api_v02.mojo) — Core `0.2.0` batteries under `SimProactor` (`strict_fds=True`): OpenAPI 3.1 (`OpenApiBuilder.from_app`), `EdDSA` JWT (`JwtKeyRing`/`JwtSigner`/`JwtAuth`), default-deny `TrustedProxyLayer`, `RateLimitLayer`, zero-body-buffering `CsrfLayer`, `SessionLayer`, all-shard Prometheus `/metrics`, & streaming `Ndjson`.
 - [`examples/hello_web.mojo`](examples/hello_web.mojo) — Radix routing, `Path`, `layer_a | layer_b` middleware stacking, per-route `Router.layer`, zero-socket `TestClient`, & live `serve_listener`.
-- [`examples/rest_json_api.mojo`](examples/rest_json_api.mojo) — Non-`Defaultable` JSON DTOs & fieldless `__enum`, multi-state + zero-copy `StateRef`, per-shard `!Send` `ShardState`, `App` method parity (`post`/`patch`/`delete`), `Query[T]` `Optional[V]`, typed `IntoResponse` errors, `Form[T]`, & safe `CookieJar`.
+- [`examples/rest_json_api.mojo`](examples/rest_json_api.mojo) — Non-`Defaultable` JSON DTOs & fieldless `enum`, multi-state + zero-copy `StateRef`, per-shard `!Send` `ShardState`, `App` method parity (`post`/`patch`/`delete`), `Query[T]` `Optional[V]`, typed `IntoResponse` errors, `Form[T]`, & safe `CookieJar`.
 - [`examples/ws_sse_realtime.mojo`](examples/ws_sse_realtime.mojo) — RFC 6455 WebSockets over preserved `req.extensions` (`WsConfig.close_timeout`, `recv_with`, full-duplex `into_split(io)`) & `BodyChannel`-backed Server-Sent Events (`Sse.spawn_ctx`) with `on_shard_shutdown` drain.
 - [`examples/static_and_compression.mojo`](examples/static_and_compression.mojo) — Async TOCTOU-free `ServeDir` (`Body.Stream`, `ETag`, `If-Range`, `Range`, traversal defense) + streaming `CompressionLayer` (`Vary: Accept-Encoding`, weak `ETag`) & `DecompressionLayer`.
 - [`examples/tls_mtls_reload.mojo`](examples/tls_mtls_reload.mojo) — Live HTTPS mTLS (`serve_tls_listener`), `TlsReloadHandle` cert `.reload()` + `.rotate_ticket_keys_random()`, & typed mTLS `ConnInfo` accessors.
-- [`examples/mojn_companion.mojo`](examples/mojn_companion.mojo) *(optional `mojn` env)* — `Mojn[T]` (`json_attr`, tagged `__union`, `OneOf`), `MojnPretty[T]`, safe `MojnDoc` + RFC 6901 `query_pointer`, custom codecs (`JsonBytes`, `JsonInlineStr`, `JsonRaw`), & `WebLimitsConfig` error mapping.
+- [`examples/mojn_companion.mojo`](examples/mojn_companion.mojo) *(optional `mojn` env)* — `Mojn[T]` (`json_attr`, tagged `union`, `OneOf`), `MojnPretty[T]`, safe `MojnDoc` + RFC 6901 `query_pointer`, custom codecs (`JsonBytes`, `JsonInlineStr`, `JsonRaw`), & `WebLimitsConfig` error mapping.
 
 ---
 

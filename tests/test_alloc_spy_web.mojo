@@ -87,7 +87,7 @@ struct _UserJsonOut(Deinitable, Movable):
     var tag: StaticString
 
 
-__enum _SpyRole(Copyable, Deinitable, Equatable, Movable):
+enum _SpyRole(Copyable, Deinitable, Equatable, Movable):
     case Admin
     case User
 

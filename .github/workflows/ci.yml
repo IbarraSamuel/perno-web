@@ -527,11 +527,11 @@ jobs:
         run: |
           rm -rf "$RUNNER_TEMP/_perno" dist-conda
           git clone https://github.com/IbarraSamuel/perno.git "$RUNNER_TEMP/_perno"
-          git -C "$RUNNER_TEMP/_perno" checkout f5f8a81c06da0c534202d2e49bf2502c3ac63f48
+          git -C "$RUNNER_TEMP/_perno" checkout d839428eb5e2684244b9b1ed4fa287af25576ca0
           bash "$RUNNER_TEMP/ci-run.sh" error "package/${{ matrix.os }}/perno" \
             pixi exec rattler-build build \
               --recipe "$RUNNER_TEMP/_perno/conda.recipe/recipe.yaml" \
-              -c https://conda.modular.com/max-nightly \
+              -c https://conda.modular.com/max \
               -c conda-forge \
               --output-dir dist-conda
 
@@ -539,12 +539,12 @@ jobs:
         run: |
           rm -rf "$RUNNER_TEMP/_perno_tls"
           git clone https://github.com/IbarraSamuel/perno-tls.git "$RUNNER_TEMP/_perno_tls"
-          git -C "$RUNNER_TEMP/_perno_tls" checkout f2f3fe24c94242913fb7079f05be439078c155a5
+          git -C "$RUNNER_TEMP/_perno_tls" checkout cac2fa978261487ae4610eb13d381228838d7d36
           bash "$RUNNER_TEMP/ci-run.sh" error "package/${{ matrix.os }}/perno-tls" \
             pixi exec rattler-build build \
               --recipe "$RUNNER_TEMP/_perno_tls/conda.recipe/recipe.yaml" \
               -c ./dist-conda \
-              -c https://conda.modular.com/max-nightly \
+              -c https://conda.modular.com/max \
               -c conda-forge \
               --output-dir dist-conda
 
@@ -552,26 +552,26 @@ jobs:
         run: |
           rm -rf "$RUNNER_TEMP/_perno_http"
           git clone https://github.com/IbarraSamuel/perno-http.git "$RUNNER_TEMP/_perno_http"
-          git -C "$RUNNER_TEMP/_perno_http" checkout e06f7f60a8f7686701b723b983879ed337c7c00b
+          git -C "$RUNNER_TEMP/_perno_http" checkout 2f5477e453e0d2d3ec4e2711dd626d17cb706429
           bash "$RUNNER_TEMP/ci-run.sh" error "package/${{ matrix.os }}/perno-http" \
             pixi exec rattler-build build \
               --recipe "$RUNNER_TEMP/_perno_http/conda.recipe/recipe.yaml" \
               -c ./dist-conda \
-              -c https://conda.modular.com/max-nightly \
+              -c https://conda.modular.com/max \
               -c conda-forge \
               --output-dir dist-conda
           bash "$RUNNER_TEMP/ci-run.sh" error "package/${{ matrix.os }}/perno-compress" \
             pixi exec rattler-build build \
               --recipe "$RUNNER_TEMP/_perno_http/perno_compress/conda.recipe/recipe.yaml" \
               -c ./dist-conda \
-              -c https://conda.modular.com/max-nightly \
+              -c https://conda.modular.com/max \
               -c conda-forge \
               --output-dir dist-conda
           bash "$RUNNER_TEMP/ci-run.sh" error "package/${{ matrix.os }}/perno-ws" \
             pixi exec rattler-build build \
               --recipe "$RUNNER_TEMP/_perno_http/perno_ws/conda.recipe/recipe.yaml" \
               -c ./dist-conda \
-              -c https://conda.modular.com/max-nightly \
+              -c https://conda.modular.com/max \
               -c conda-forge \
               --output-dir dist-conda
 
@@ -581,7 +581,7 @@ jobs:
             pixi exec rattler-build build \
               --recipe conda.recipe/recipe.yaml \
               -c ./dist-conda \
-              -c https://conda.modular.com/max-nightly \
+              -c https://conda.modular.com/max \
               -c conda-forge \
               --output-dir dist-conda
 
@@ -608,7 +608,7 @@ jobs:
           import json, sys
           data = json.load(open(sys.argv[1]))
           deps = data.get("depends", [])
-          assert any(d.startswith("mojo-compiler ==1.3.0.dev2026120805") for d in deps), f"missing exact mojo-compiler ==1.3.0.dev2026120805 in {deps}"
+          assert any(d == "mojo-compiler ==1.3.0" or (d.startswith("mojo-compiler ==1.3.0 ") and ".dev" not in d) for d in deps), f"missing exact mojo-compiler ==1.3.0 in {deps}"
           assert any(d == "perno >=0.2.0,<0.3" for d in deps), f"missing perno >=0.2.0,<0.3 in {deps}"
           assert any(d == "perno-tls >=0.2.0,<0.3" for d in deps), f"missing perno-tls >=0.2.0,<0.3 in {deps}"
           assert any(d == "perno-http >=0.2.0,<0.3" for d in deps), f"missing perno-http >=0.2.0,<0.3 in {deps}"
@@ -673,12 +673,12 @@ jobs:
           [workspace]
           name = "perno-web-github-consumer"
           version = "0.1.0"
-          channels = ["https://conda.modular.com/max-nightly/", "conda-forge"]
+          channels = ["https://conda.modular.com/max/", "conda-forge"]
           platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
           preview = ["pixi-build"]
 
           [dependencies]
-          mojo = "==1.3.0.dev2026120805"
+          mojo = "==1.3.0"
           perno-web = { git = "$REPO_URL", rev = "$REV_SHA" }
           EOF
 

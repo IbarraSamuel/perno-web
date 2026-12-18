@@ -1,4 +1,4 @@
-"""Optional Companion Example (`pixi run -e mojn test-mojn-examples`): `perno_web_mojn` 0.2.0 showcasing `Mojn[T]`, `json_attr`, tagged `__union`, `OneOf`, `MojnPretty`, safe `MojnDoc` + RFC 6901 `query_pointer`, custom `JsonSchemaOverride` codecs, OpenAPI 3.1, `MojnNdjson`, and `MojnJwtClaims`."""
+"""Optional Companion Example (`pixi run -e mojn test-mojn-examples`): `perno_web_mojn` 0.2.0 showcasing `Mojn[T]`, `json_attr`, tagged `union`, `OneOf`, `MojnPretty`, safe `MojnDoc` + RFC 6901 `query_pointer`, custom `JsonSchemaOverride` codecs, OpenAPI 3.1, `MojnNdjson`, and `MojnJwtClaims`."""
 
 from std.testing import assert_equal, assert_false, assert_true
 
@@ -53,7 +53,7 @@ struct AccountDto(Copyable, Deinitable, Equatable, Movable):
     var meta: RegionMeta
 
 
-__enum Role(Copyable, Deinitable, Equatable, Movable):
+enum Role(Copyable, Deinitable, Equatable, Movable):
     case Admin
     case Member
 
@@ -71,7 +71,7 @@ struct DeletedPayload(Copyable, Deinitable, Equatable, Movable):
 
 
 @__annotation(json_attr.tag("type"), json_attr.content("data"))
-__union AuditEvent(Copyable, Deinitable, Movable):
+union AuditEvent(Copyable, Deinitable, Movable):
     case created(CreatedPayload)
     case deleted(DeletedPayload)
 
@@ -245,7 +245,7 @@ def main() raises:
     assert_true("\n" in r_pretty.text())
     assert_true('"userId": 9' in r_pretty.text())
 
-    # 3. Tagged __union + fieldless __enum + OneOf
+    # 3. Tagged union + fieldless enum + OneOf
     var r_ev = client.send(
         _json_post(
             "/events",

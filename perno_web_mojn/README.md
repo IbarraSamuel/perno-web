@@ -1,6 +1,6 @@
 # `perno_web_mojn` — Optional `mojn` v0.3.1 Companion for Perno-Web (`0.2.0`)
 
-`perno_web_mojn` (`perno-web-mojn`) is the **opt-in** sibling package that bridges [**Perno-Web**](../README.md) with [**`mojn`**](https://github.com/IbarraSamuel/mojn) (`afed27b06f63aa4f8197700cea24ffd653f18a70`, `v0.3.1`) on exact Mojo nightly **`==1.3.0.dev2026120805`**.
+`perno_web_mojn` (`perno-web-mojn`) is the **opt-in** sibling package that bridges [**Perno-Web**](../README.md) with [**`mojn`**](https://github.com/IbarraSamuel/mojn) (`d14d7cd36edd3cdab972a5ca002e53f2d5be2c87`, `v0.3.1`) on exact Mojo **`==1.3.0`**.
 
 > **Related Guides:** [Root README](../README.md) · [Design Specification](../DESIGN.md) · [Security Policy](../docs/security.md) · [Compatibility](../COMPATIBILITY.md) · [Runnable Example](../examples/mojn_companion.mojo)
 
@@ -8,7 +8,7 @@
 
 ## Why Core `perno-web` Stays 100% `mojn`-Free
 
-Core `perno-web` ships an upgraded, zero-dependency, pure-Mojo JSON engine (`perno_web.Json[T]`) with `MaybeUninit[T]` non-`Defaultable` structs, borrowed `Span` key matching, Eisel-Lemire/Dragonbox numbers, 16-byte SIMD escaping, `Dict`/`Array`/`Tuple`/fieldless `__enum`, `line:col` diagnostics, and `alloc_spy == 0`.
+Core `perno-web` ships an upgraded, zero-dependency, pure-Mojo JSON engine (`perno_web.Json[T]`) with `MaybeUninit[T]` non-`Defaultable` structs, borrowed `Span` key matching, Eisel-Lemire/Dragonbox numbers, 16-byte SIMD escaping, `Dict`/`Array`/`Tuple`/fieldless `enum`, `line:col` diagnostics, and `alloc_spy == 0`.
 
 Keeping `mojn` strictly out of core `perno_web` (and out of default `[dependencies]` and `conda.recipe/recipe.yaml`) ensures:
 - Zero extra transitive dependencies or precompilation cost for apps using built-in `perno_web.Json[T]`.
@@ -16,7 +16,7 @@ Keeping `mojn` strictly out of core `perno_web` (and out of default `[dependenci
 
 Opt into `perno_web_mojn` whenever you want:
 - Schema annotations (`@__annotation(json_attr.camel_case, json_attr.rename(...), json_attr.alias(...), json_attr.default(...), json_attr.skip_if_none, json_attr.flatten, json_attr.deny_unknown_fields, json_attr.tag(...), json_attr.content(...))`).
-- Tagged `__union` and `OneOf[...]` sum types.
+- Tagged `union` and `OneOf[...]` sum types.
 - Pretty-printed pooled JSON responses (`MojnPretty[T, indent]`).
 - Safe, non-trapping dynamic JSON documents (`MojnDoc`, `MojnView`, `MojnArray`, `MojnObject`) with RFC 6901 `query_pointer`.
 - Wire-accurate OpenAPI 3.1 / JSON Schema Draft 2020-12 emission (`OpenApiSchema`/`OpenApiInput`/`OpenApiOutput` via `mojn.write_json_schema[T]` + `SchemaRegistry.register_raw_schema` and `JsonSchemaOverride` on `JsonBytes`/`JsonInlineStr[N]`/`JsonRaw`).
@@ -48,12 +48,12 @@ pixi run -e mojn test-mojn-tsan       # TSan multi-shard concurrency
 [workspace]
 name = "my-mojn-web-app"
 version = "0.1.0"
-channels = ["https://conda.modular.com/max-nightly/", "conda-forge"]
+channels = ["https://conda.modular.com/max/", "conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 preview = ["pixi-build"]
 
 [dependencies]
-mojo = "==1.3.0.dev2026120805"
+mojo = "==1.3.0"
 perno-web-mojn = { git = "https://github.com/IbarraSamuel/perno-web", rev = "<commit-sha>", subdirectory = "perno_web_mojn" }
 ```
 
@@ -65,7 +65,7 @@ perno-web-mojn = { git = "https://github.com/IbarraSamuel/perno-web", rev = "<co
 
 - Implement `FromRequest`, `IntoResponse`, `PooledIntoResponse`, and `OpenApiSchema` / `OpenApiInput` / `OpenApiOutput`.
 - Serialize directly into `perno_web`'s shard-local `ResponseScratchPool` (`perno.bytes.BytesMut`) via `_BytesMutSink` (`mojn.ByteBufferSink` over `BytesMut.{writable_spare_span, commit_written}`), achieving **`alloc_spy == 0`** in steady state (both direct pooled round-trips and live HTTP/1.1 keep-alive routed requests).
-- Support all `mojn` v0.3.1 schema attributes (`json_attr.*`), fieldless `__enum`, tagged `__union`, and `OneOf[...]`.
+- Support all `mojn` v0.3.1 schema attributes (`json_attr.*`), fieldless `enum`, tagged `union`, and `OneOf[...]`.
 
 ```mojo
 from perno_web import App
@@ -122,7 +122,7 @@ All three implement `mojn.JsonSerializable`, `mojn.JsonDeserializable`, `mojn.Js
 `Mojn[T]`, `MojnPretty[T, indent]`, `MojnDoc`, `MojnNdjson[T]`, `MojnNdjsonReader[T]`, `MojnNdjsonStream`, `MojnNdjsonResponse`, and `MojnJwtClaims[T]` automatically participate in `perno_web.openapi.OpenApiBuilder.from_app(app, ...)`:
 
 - Emits wire-accurate schemas via `mojn.write_json_schema[T]` directly into `BytesMut` (`_BytesMutSink`) and registers deduplicated components via `SchemaRegistry.register_raw_schema_str` with `ref_prefix = "#/components/schemas/<Key>/$defs/"` so recursive types and generic wrappers (`OneOf[...]`, `List[...]`) resolve cleanly.
-- Honors `@__annotation(json_attr.*)` (`camel_case`, `rename`, `alias` -> `x-aliases`, `default`, `skip`, `deny_unknown_fields`, `flatten`), fieldless `__enum`, tagged `__union` (`oneOf` + `discriminator`), `OneOf[*Ts]`, and `JsonSchemaOverride` codecs with zero `mojn` dependency in core `perno_web`.
+- Honors `@__annotation(json_attr.*)` (`camel_case`, `rename`, `alias` -> `x-aliases`, `default`, `skip`, `deny_unknown_fields`, `flatten`), fieldless `enum`, tagged `union` (`oneOf` + `discriminator`), `OneOf[*Ts]`, and `JsonSchemaOverride` codecs with zero `mojn` dependency in core `perno_web`.
 
 ### 5. Streaming NDJSON (`MojnNdjson*`)
 

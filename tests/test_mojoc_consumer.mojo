@@ -148,7 +148,7 @@ def _query_shard_route(
 
 def test_consumer_tiers_routing_extractors_and_subsystems() raises:
     assert_equal(PERNO_WEB_VERSION, "0.2.0")
-    assert_equal(TESTED_MOJO_SNAPSHOT, "1.3.0.dev2026120805")
+    assert_equal(TESTED_MOJO_SNAPSHOT, "1.3.0")
 
     # Verify all 6 v0.2 feature facades load and operate cleanly from precompiled `.mojoc`
     assert_true(is_ndjson_content_type("application/x-ndjson".as_bytes()))

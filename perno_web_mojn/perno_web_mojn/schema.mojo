@@ -1,7 +1,7 @@
 """OpenAPI 3.1 / JSON Schema Draft 2020-12 bridge between `mojn` v0.3.1 and `perno_web.spi.SchemaRegistry`.
 
 Emits wire-accurate schemas honoring `@__annotation(json_attr.*)`, fieldless
-`__enum`, tagged/untagged `__union` (`oneOf` + `discriminator`), `OneOf[*Ts]`,
+`enum`, tagged/untagged `union` (`oneOf` + `discriminator`), `OneOf[*Ts]`,
 recursive cycle guards (`#/components/schemas/<Name>/$defs/...`), and custom
 `JsonSchemaOverride` codecs (`JsonBytes`, `JsonInlineStr`, `JsonRaw`) with zero
 `mojn` coupling in core `perno_web`.

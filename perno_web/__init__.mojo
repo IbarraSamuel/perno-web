@@ -1,6 +1,6 @@
 """Perno-Web — Production-ready, zero-alloc core web framework in pure Mojo.
 
-Built on Perno, Perno-TLS, and Perno-HTTP (`==1.3.0.dev2026120805`).
+Built on Perno, Perno-TLS, and Perno-HTTP (`==1.3.0`).
 
 ### Three-Tier API Stability
 - **Tier 1 (`perno_web`)**: Curated application prelude (`55` symbols, gated

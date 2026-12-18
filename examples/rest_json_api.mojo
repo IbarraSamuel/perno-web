@@ -66,7 +66,7 @@ struct ShardCounters(Deinitable, Movable):
         self.created_count = 0
 
 
-__enum ItemPriority(Copyable, Deinitable, Equatable, Movable):
+enum ItemPriority(Copyable, Deinitable, Equatable, Movable):
     case Low
     case High
 

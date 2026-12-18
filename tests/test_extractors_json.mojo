@@ -429,13 +429,13 @@ def test_json_roundtrip_surrogates_depth_and_ct() raises:
     )
 
 
-__enum _JsonRole(Copyable, Deinitable, Equatable, Movable):
+enum _JsonRole(Copyable, Deinitable, Equatable, Movable):
     case Admin
     case Member
     case Guest
 
 
-__enum _SingleVariantEnum(Copyable, Deinitable, Equatable, Movable):
+enum _SingleVariantEnum(Copyable, Deinitable, Equatable, Movable):
     case Only
 
 
@@ -475,7 +475,7 @@ struct _WideScalarQuery(Defaultable, Deinitable, Movable):
 
 
 def test_json_web_limits_non_defaultable_extended_reflection_and_diagnostics() raises:
-    # 1. Non-Defaultable DTO + Dict + Array + Tuple + fieldless __enum + omitted Optional
+    # 1. Non-Defaultable DTO + Dict + Array + Tuple + fieldless enum + omitted Optional
     var raw = (
         '{"title":"a long title with \\"quotes\\" and \\\\ slash and \\n'
         " newline"
@@ -501,7 +501,7 @@ def test_json_web_limits_non_defaultable_extended_reflection_and_diagnostics() r
     assert_false(Bool(parsed.value.opt_note))
     assert_false(Bool(parsed.value.opt_inner))
 
-    # Single-variant fieldless __enum (size_of == 0 or 1) + Optional[NonDefaultable] present & null
+    # Single-variant fieldless enum (size_of == 0 or 1) + Optional[NonDefaultable] present & null
     var sv = Json[_SingleVariantEnum].from_bytes('"Only"'.as_bytes())
     assert_true(sv.value == _SingleVariantEnum.Only)
     var sv_buf = BytesMut(capacity=16)

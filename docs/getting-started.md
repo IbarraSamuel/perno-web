@@ -1,6 +1,6 @@
 # Getting Started with Perno-Web
 
-**Perno-Web** (`perno_web`, **`0.2.0`**) is a high-performance, zero-allocation core web framework in pure Mojo built on [`perno`](https://github.com/IbarraSamuel/perno) (`f5f8a81c06da0c534202d2e49bf2502c3ac63f48`), [`perno-tls`](https://github.com/IbarraSamuel/perno-tls) (`f2f3fe24c94242913fb7079f05be439078c155a5`), and [`perno-http`](https://github.com/IbarraSamuel/perno-http) (`e06f7f60a8f7686701b723b983879ed337c7c00b`, including sibling `perno-compress` and `perno-ws`).
+**Perno-Web** (`perno_web`, **`0.2.0`**) is a high-performance, zero-allocation core web framework in pure Mojo built on [`perno`](https://github.com/IbarraSamuel/perno) (`d839428eb5e2684244b9b1ed4fa287af25576ca0`), [`perno-tls`](https://github.com/IbarraSamuel/perno-tls) (`cac2fa978261487ae4610eb13d381228838d7d36`), and [`perno-http`](https://github.com/IbarraSamuel/perno-http) (`2f5477e453e0d2d3ec4e2711dd626d17cb706429`, including sibling `perno-compress` and `perno-ws`).
 
 > **Related Guides:** [README](../README.md) · [Architecture](architecture.md) · [Security](security.md) · [Compatibility](compatibility.md) · [Optional `perno_web_mojn`](../perno_web_mojn/README.md)
 
@@ -8,18 +8,18 @@
 
 ## 1. Installation (`pixi-build-mojo`)
 
-Pin Mojo to the exact tested nightly **`==1.3.0.dev2026120805`** (no version ranges):
+Pin Mojo to the exact tested release **`==1.3.0`** (no version ranges):
 
 ```toml
 [workspace]
 name = "my-web-service"
 version = "0.1.0"
-channels = ["https://conda.modular.com/max-nightly/", "conda-forge"]
+channels = ["https://conda.modular.com/max/", "conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 preview = ["pixi-build"]
 
 [dependencies]
-mojo = "==1.3.0.dev2026120805"
+mojo = "==1.3.0"
 perno-web = { git = "https://github.com/IbarraSamuel/perno-web", rev = "<commit-sha>" }
 ```
 
@@ -31,7 +31,7 @@ perno-web = { git = "https://github.com/IbarraSamuel/perno-web", rev = "<commit-
 
 `Router` and `App` support full method parity (`get`, `post`, `put`, `delete`, `patch`, `options`, `head`, `any`, `route`, `route_ctx`, `route_request`) with 0..4 typed extractor parameters (`E1..E(n-1): FromRequestParts`, final `En: FromRequest`).
 
-Upgraded built-in `Json[T]` uses `MaybeUninit[T]` — JSON DTOs do **not** need `Defaultable` — and natively serializes/deserializes structs, `Optional`, `List`, `Dict[String, V]`, `Array[T, N]`, `Tuple`, and fieldless `__enum`, while `Query[T]` and `Form[T]` accept optional scalar fields (`Optional[V]`):
+Upgraded built-in `Json[T]` uses `MaybeUninit[T]` — JSON DTOs do **not** need `Defaultable` — and natively serializes/deserializes structs, `Optional`, `List`, `Dict[String, V]`, `Array[T, N]`, `Tuple`, and fieldless `enum`, while `Query[T]` and `Form[T]` accept optional scalar fields (`Optional[V]`):
 
 ```mojo
 from std.testing import assert_equal
@@ -40,7 +40,7 @@ from perno_web import App, Json, Path, Query, StatusCode, WebContext
 from perno_web.spi import TestClient, WebIo
 
 
-__enum UserRole(Copyable, Deinitable, Equatable, Movable):
+enum UserRole(Copyable, Deinitable, Equatable, Movable):
     case Admin
     case Member
 

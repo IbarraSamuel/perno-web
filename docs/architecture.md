@@ -30,7 +30,7 @@ Every core module in `perno_web/` imports strictly public Tier-1/Tier-2 upstream
   - Borrowed `Span[UInt8]` struct-key and enum-variant matching avoids per-key `String` allocations.
   - Portable 16-byte SIMD string scanning & escaping (`pack_bits` + `count_trailing_zeros`).
   - Zero-alloc fast 2-digit LUT `itoa`, pure-integer Dragonbox `Float64` formatting, and exact Clinger + Eisel-Lemire + stack-`Decimal` `Float64` parsing (`perno_web/_json_num.mojo`).
-  - Reflection serde for structs, `Optional`, `List`, `Dict[String, V]`, `Array[T, N]`, `Tuple`, fieldless `__enum`, and custom `JsonCodec`, with `line:col` and field-path diagnostics on cold error paths.
+  - Reflection serde for structs, `Optional`, `List`, `Dict[String, V]`, `Array[T, N]`, `Tuple`, fieldless `enum`, and custom `JsonCodec`, with `line:col` and field-path diagnostics on cold error paths.
 
 ```mojo
 from std.testing import assert_equal

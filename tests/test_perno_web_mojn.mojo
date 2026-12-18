@@ -5,7 +5,7 @@ Covers:
    and generic `ByteBufferSink` dispatch (including `String` `__extension`).
 2. `Mojn[T]` with `@json_attr` schemas (camelCase, rename, alias, default, skip,
    deny_unknown_fields, flatten).
-3. Tagged `__union`, fieldless `__enum`, and `OneOf[...]` round-trips.
+3. Tagged `union`, fieldless `enum`, and `OneOf[...]` round-trips.
 4. Safe dynamic `MojnDoc` + `MojnView` non-trapping accessors (`as_*`,
    `try_as_*`, `string_span`, `try_as_str`, `take`, `try_take`) & RFC 6901
    `query_pointer` (including `~0`/`~1` unescaping and strict index errors).
@@ -147,7 +147,7 @@ struct _AttrUser(Copyable, Deinitable, Equatable, Movable):
     var meta: _MetaFlatten
 
 
-__enum _AccountRole(Copyable, Deinitable, Equatable, Movable):
+enum _AccountRole(Copyable, Deinitable, Equatable, Movable):
     case Admin
     case Member
     case Guest
@@ -166,7 +166,7 @@ struct _DeletedEvent(Copyable, Deinitable, Equatable, Movable):
 
 
 @__annotation(json_attr.tag("type"), json_attr.content("data"))
-__union _AuditEvent(Copyable, Deinitable, Movable):
+union _AuditEvent(Copyable, Deinitable, Movable):
     case created(_CreatedEvent)
     case deleted(_DeletedEvent)
 
@@ -372,7 +372,7 @@ def test_mojn_json_attr_schemas() raises:
 
 
 # ===-----------------------------------------------------------------------===#
-# 3. Tagged __union, __enum, and OneOf
+# 3. Tagged union, enum, and OneOf
 # ===-----------------------------------------------------------------------===#
 
 
@@ -1328,13 +1328,13 @@ def test_perno_web_mojn_safety_lint_guard() raises:
 
 
 @__annotation(json_attr.kebab_case)
-__enum _OapiRole(Copyable, Equatable, Movable, Writable):
+enum _OapiRole(Copyable, Equatable, Movable, Writable):
     case super_admin
     case service_bot
 
 
 @__annotation(json_attr.tag("kind"), json_attr.content("data"))
-__union _OapiEvent(Copyable, Movable):
+union _OapiEvent(Copyable, Movable):
     case ping()
     case metric(Int64)
 
@@ -1439,7 +1439,7 @@ def test_openapi_31_mojn_schema_and_codecs() raises:
     assert_equal(doc["openapi"].as_string().value(), "3.1.0")
     assert_equal(doc["info"]["title"].as_string().value(), "Mojn Companion API")
 
-    # Verify wire-accurate json_attr.*, custom JsonSchemaOverride codecs, OneOf, __enum, tagged __union
+    # Verify wire-accurate json_attr.*, custom JsonSchemaOverride codecs, OneOf, enum, tagged union
     var dto_ref = (
         doc["paths"]["/orders"]["post"]["requestBody"]["content"][
             "application/json"

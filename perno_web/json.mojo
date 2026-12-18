@@ -9,7 +9,7 @@ Features:
 - Borrowed `Span[UInt8]` struct-key and enum-variant matching (zero per-key
   `String` allocation) and iterative O(1)-stack `skip_value`.
 - Reflection serde for structs, `Optional`, `List`, `Dict[String, V]`,
-  `Array[T, N]`, `Tuple`, fieldless `__enum`, and custom `JsonCodec`.
+  `Array[T, N]`, `Tuple`, fieldless `enum`, and custom `JsonCodec`.
 - Cold-path `line:col` and field-path diagnostics in `Rejection.detail`.
 """
 
@@ -32,6 +32,7 @@ from std.sys import size_of
 from perno.bytes import Bytes, BytesMut, validate_utf8
 from perno.spi import Io, Send
 from perno_http import Body, HeaderId, HeaderMap, Response, StatusCode
+from perno_web._compat import EnumLike
 from perno_web._json_num import (
     parse_f64_span,
     write_f64_into,
@@ -1086,7 +1087,7 @@ def write_json_value[T: AnyType](ref val: T, mut w: JsonWriter):
     elif conforms_to(T, EnumLike):
         comptime E = downcast[T, EnumLike]
         comptime assert E._enum_has_no_payloads and E._enum_is_exhaustive, (
-            "JSON reflection supports exhaustive fieldless __enum only;"
+            "JSON reflection supports exhaustive fieldless enum only;"
             " implement JsonCodec for payload or open enums"
         )
         comptime case_names = ParameterList[E._enum_case_names]()
@@ -1095,7 +1096,7 @@ def write_json_value[T: AnyType](ref val: T, mut w: JsonWriter):
         )
         comptime for i in range(len(case_names)):
             if disc == i:
-                w.write_static_str(StaticString(case_names[i]))
+                w.write_static_str(StaticString(StringLiteral[case_names[i]]()))
                 return
         w.write_null()
     elif reflect[T].is_struct():
@@ -1393,26 +1394,26 @@ def read_json_value[
     elif conforms_to(T, EnumLike):
         comptime E = downcast[T, EnumLike]
         comptime assert E._enum_has_no_payloads and E._enum_is_exhaustive, (
-            "JSON reflection supports exhaustive fieldless __enum only;"
+            "JSON reflection supports exhaustive fieldless enum only;"
             " implement JsonCodec for payload or open enums"
         )
         comptime case_names = ParameterList[E._enum_case_names]()
         comptime assert (
             len(case_names) > 0
-        ), "cannot deserialize empty fieldless __enum"
+        ), "cannot deserialize empty fieldless enum"
         var start, end_q, has_escape = r._scan_string_fast()
         var matched_disc = -1
         if not has_escape:
             var sp = r._data.unsafe_subspan(offset=start, length=end_q - start)
             comptime for i in range(len(case_names)):
-                comptime cname = StaticString(case_names[i])
+                comptime cname = StaticString(StringLiteral[case_names[i]]())
                 if matched_disc < 0 and sp == cname.as_bytes():
                     matched_disc = i
         else:
             var s = r._unescape_string(start, end_q)
             var sp = s.as_bytes()
             comptime for i in range(len(case_names)):
-                comptime cname = StaticString(case_names[i])
+                comptime cname = StaticString(StringLiteral[case_names[i]]())
                 if matched_disc < 0 and sp == cname.as_bytes():
                     matched_disc = i
         if matched_disc < 0:
@@ -1441,7 +1442,7 @@ def read_json_value[
                 UInt64(matched_disc)
             )
         else:
-            comptime assert False, "unsupported fieldless __enum size"
+            comptime assert False, "unsupported fieldless enum size"
         return uninit^.unsafe_assume_init()
     elif reflect[T].is_struct():
         if depth + 1 > r._max_depth:

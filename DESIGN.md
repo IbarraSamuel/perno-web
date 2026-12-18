@@ -1,9 +1,9 @@
 # `perno-web` — Design & Architecture Specification (`DESIGN.md`)
 
 > **Repository**: `/Users/samuel/coding/mojo/perno-web` (`https://github.com/IbarraSamuel/perno-web`)  
-> **Release**: `0.2.0` (lockstep stack) · **Mojo Baseline**: `==1.3.0.dev2026120805`  
-> **Pinned Core Stack**: [`perno`](https://github.com/IbarraSamuel/perno) (`f5f8a81c06da0c534202d2e49bf2502c3ac63f48`) · [`perno-tls`](https://github.com/IbarraSamuel/perno-tls) (`f2f3fe24c94242913fb7079f05be439078c155a5`) · [`perno-http`](https://github.com/IbarraSamuel/perno-http) + `perno-compress` + `perno-ws` (`e06f7f60a8f7686701b723b983879ed337c7c00b`)  
-> **Optional Companion (`[feature.mojn]`)**: [`mojn`](https://github.com/IbarraSamuel/mojn) (`afed27b06f63aa4f8197700cea24ffd653f18a70`, `>=0.3.1,<0.4`) via [`perno_web_mojn/`](perno_web_mojn/README.md)  
+> **Release**: `0.2.0` (lockstep stack) · **Mojo Baseline**: `==1.3.0`  
+> **Pinned Core Stack**: [`perno`](https://github.com/IbarraSamuel/perno) (`d839428eb5e2684244b9b1ed4fa287af25576ca0`) · [`perno-tls`](https://github.com/IbarraSamuel/perno-tls) (`cac2fa978261487ae4610eb13d381228838d7d36`) · [`perno-http`](https://github.com/IbarraSamuel/perno-http) + `perno-compress` + `perno-ws` (`2f5477e453e0d2d3ec4e2711dd626d17cb706429`)  
+> **Optional Companion (`[feature.mojn]`)**: [`mojn`](https://github.com/IbarraSamuel/mojn) (`d14d7cd36edd3cdab972a5ca002e53f2d5be2c87`, `>=0.3.1,<0.4`) via [`perno_web_mojn/`](perno_web_mojn/README.md)  
 > **License**: Apache-2.0
 
 ---
@@ -25,13 +25,13 @@
 
 | Module | Layer | Responsibility |
 | :--- | :---: | :--- |
-| `perno_web/_compat/` | Internal | Isolated Mojo `1.3.0.dev2026120805` shims (`downcast`, `rebind_var`, `forget_deinit`, version constants). |
+| `perno_web/_compat/` | Internal | Isolated Mojo `1.3.0` shims (`downcast`, `rebind_var`, `forget_deinit`, version constants). |
 | `perno_web/_json_num.mojo` | Internal | Zero-alloc fast 2-digit LUT `itoa`, pure-integer Dragonbox `Float64` formatting, and exact Clinger + Eisel-Lemire + stack-`Decimal` `Float64` parsing. |
 | `perno_web/error.mojo` | Core | `WebErrorCode`, `WebError`, `Rejection` (zero-alloc static hot-path JSON bodies), `IntoResponse`. |
 | `perno_web/scratch.mojo` | Core | `perno.LocalRc` re-export, `BytesSlabPool`-backed `ResponseScratchPool` (ring of 64 KiB `BytesMut` slabs reclaimed in place via `BytesMut.reclaim_if_unique()`), inline 32-byte hex `RequestId` formatting seeded via `io.io_fill_random` / `perno.spi.random_u64`. |
 | `perno_web/response.mojo` | Core | `WebLimitsConfig`, `PooledIntoResponse`, `BodyLimitAware`, `Html`, `Redirect`, `WithStatus`, `to_http_response_pooled`. |
 | `perno_web/extract.mojo` | Core | `WebIo = perno.spi.AnyIo` (16 B), `ShardStreamTracker` (`wait_all`), `WebUpgradePayload`, `WebUpgradeSlot`, `PathParams` (8 inline slots over `Uri.path_span()`), `RequestParts` (full `WebLimitsConfig` propagation), `FromRequestParts`, `FromRequest`, `Path`, `Query` (with `Optional[V]`), `Headers`, type-keyed multi-state `State` / zero-copy `StateRef` / `!Send` `ShardState`, `Extension`, 14-accessor mTLS `ConnInfo`, `check_content_length_and_collect`, `RawBytes`, `Text`. |
-| `perno_web/json.mojo` | Core | Upgraded pure-Mojo RFC 8259 `JsonWriter` / `JsonReader`, `is_json_content_type`, `JsonCodec`, `MaybeUninit[T]` non-`Defaultable` reflection serde (structs, `Optional`, `List`, `Dict[String, V]`, `Array[T, N]`, `Tuple`, fieldless `__enum`), borrowed `Span` key matching, 16-byte SIMD string scanning/escaping, `line:col`/field-path diagnostics, `Json[T]` (`FromRequest`, `IntoResponse`, `PooledIntoResponse`). |
+| `perno_web/json.mojo` | Core | Upgraded pure-Mojo RFC 8259 `JsonWriter` / `JsonReader`, `is_json_content_type`, `JsonCodec`, `MaybeUninit[T]` non-`Defaultable` reflection serde (structs, `Optional`, `List`, `Dict[String, V]`, `Array[T, N]`, `Tuple`, fieldless `enum`), borrowed `Span` key matching, 16-byte SIMD string scanning/escaping, `line:col`/field-path diagnostics, `Json[T]` (`FromRequest`, `IntoResponse`, `PooledIntoResponse`). |
 | `perno_web/router.mojo` | Core | `MethodFilter`, `RouteMeta`, `RouteRecord`, `WebContext`, `RadixTree` (`static > {param} > {*rest}` over `Uri.path_span()`), `Router` (0..4 typed extractors + `_ctx` + `_req`, per-route `layer()`, atomic `nest`/`merge` preserving `fallback`/`limits`/`app_state`, `HEAD -> GET` preserving `Content-Length`, typed `IntoResponse` handler error mapping), `RouterService` (`<= 256 B`, `on_shard_shutdown` draining `ShardStreamTracker`), full-parity `App`, `AppMakeService`. |
 | `perno_web/middleware.mojo` | Core | Re-exports canonical `perno.service.{StackLayer, LayeredMakeService}`; `Send + Sync` `RequestIdLayer` (`layer_for_shard` + `io_fill_random`), `BodyLimitLayer`, `SecurityHeadersLayer`, `CorsLayer`, `TimeoutLayer` (`perno.TimeoutStopGuard`), `TraceLayer`. |
 | `perno_web/server.mojo` | Core | `TlsReloadHandle` (`.reload()`, `.rotate_ticket_keys()`, `.rotate_ticket_keys_random()`), `WebUpgradeHandler` (extracts `WebUpgradeSlot`/`WebUpgradePayload` from preserved `req.extensions`), `serve`, `serve_tls` (borrowed `TlsAcceptor`), `serve_on_runtime`, `serve_tls_on_runtime`, `serve_listener`, `serve_tls_listener`. |
@@ -96,4 +96,4 @@ Lives in an isolated sibling package (`perno_web_mojn/pixi.toml`, `perno_web_moj
 
 ## 4. Optional `perno_web_mojn/` Companion Architecture
 
-Core `perno-web` intentionally keeps zero dependency on `mojn`, so users needing only standard typed JSON pay zero extra compile time or dependency weight. Projects opting into `perno_web_mojn` get `mojn` v0.3's zero-tape SIMD serializer/deserializer, `@__annotation(json_attr.*)` schemas, tagged `__union`/`OneOf`, safe non-trapping `MojnDoc` + RFC 6901 `query_pointer`, and custom codecs (`JsonBytes`, `JsonInlineStr`, `JsonRaw`) integrated directly with `ResponseScratchPool` (`ByteBufferSink` -> `alloc_spy == 0`), `WebLimitsConfig`, and deterministic `io.io_fill_random` seeding. See **[`perno_web_mojn/README.md`](perno_web_mojn/README.md)** for the full companion specification.
+Core `perno-web` intentionally keeps zero dependency on `mojn`, so users needing only standard typed JSON pay zero extra compile time or dependency weight. Projects opting into `perno_web_mojn` get `mojn` v0.3's zero-tape SIMD serializer/deserializer, `@__annotation(json_attr.*)` schemas, tagged `union`/`OneOf`, safe non-trapping `MojnDoc` + RFC 6901 `query_pointer`, and custom codecs (`JsonBytes`, `JsonInlineStr`, `JsonRaw`) integrated directly with `ResponseScratchPool` (`ByteBufferSink` -> `alloc_spy == 0`), `WebLimitsConfig`, and deterministic `io.io_fill_random` seeding. See **[`perno_web_mojn/README.md`](perno_web_mojn/README.md)** for the full companion specification.

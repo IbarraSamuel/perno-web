@@ -2,7 +2,7 @@
 
 This document specifies `perno-web`'s supported platforms, exact Mojo nightly `.mojoc` pinning rules, three-tier API stability contract, zero private upstream import rule, optional `perno_web_mojn` isolation policy, v0.1 vs. v0.2 scope boundaries, and downstream packaging workflows.
 
-`perno-web` (`perno_web`, Apache-2.0) is the high-performance, pure-Mojo web framework layer built on [`perno`](https://github.com/IbarraSamuel/perno) (`f5f8a81c06da0c534202d2e49bf2502c3ac63f48`), [`perno-tls`](https://github.com/IbarraSamuel/perno-tls) (`f2f3fe24c94242913fb7079f05be439078c155a5`), and [`perno-http`](https://github.com/IbarraSamuel/perno-http) (`e06f7f60a8f7686701b723b983879ed337c7c00b`, including sibling packages `perno-compress` and `perno-ws`), targeting exact Mojo nightly **`==1.3.0.dev2026120805`** (`0.2.0` lockstep release).
+`perno-web` (`perno_web`, Apache-2.0) is the high-performance, pure-Mojo web framework layer built on [`perno`](https://github.com/IbarraSamuel/perno) (`d839428eb5e2684244b9b1ed4fa287af25576ca0`), [`perno-tls`](https://github.com/IbarraSamuel/perno-tls) (`cac2fa978261487ae4610eb13d381228838d7d36`), and [`perno-http`](https://github.com/IbarraSamuel/perno-http) (`2f5477e453e0d2d3ec4e2711dd626d17cb706429`, including sibling packages `perno-compress` and `perno-ws`), targeting exact Mojo **`==1.3.0`** (`0.2.0` lockstep release).
 
 The optional sibling companion package [`perno_web_mojn`](perno_web_mojn/README.md) (`perno-web-mojn`) pins [`mojn`](https://github.com/IbarraSamuel/mojn) (`>=0.3.1,<0.4`) **exclusively** in `[feature.mojn]` and `perno_web_mojn/pixi.toml`.
 
@@ -18,10 +18,10 @@ The optional sibling companion package [`perno_web_mojn`](perno_web_mojn/README.
 | **Linux** | `x86_64` (`linux-64`) | `IoUringProactor` *(fallback `EpollProactor`)* | `openssl >=3.0,<4` (`libssl.so.3`, transitive) | `ubuntu-24.04` native + Docker seccomp `epoll` + Sanitizers + Optional Mojn + Package + Consumer |
 | **Linux** | `aarch64` (`linux-aarch64`) | `IoUringProactor` *(fallback `EpollProactor`)* | `openssl >=3.0,<4` (`libssl.so.3`, transitive) | `ubuntu-24.04-arm` native + Optional Mojn + Package + Consumer |
 
-### Exact Mojo Pin Policy (`==1.3.0.dev2026120805`)
+### Exact Mojo Pin Policy (`==1.3.0`)
 
 - Precompiled `.mojoc` archives preserve non-elaborated IR and require an **exact `mojo-compiler` version match** across the entire stack (`perno`, `perno-tls`, `perno-http`, `perno-web`, and optionally `mojn`/`perno-web-mojn`).
-- All manifests (`pixi.toml`, `conda.recipe/recipe.yaml`, `perno_web_mojn/pixi.toml`, `perno_web_mojn/conda.recipe/recipe.yaml`, `.github/workflows/ci.yml`, `perno_web/_compat/__init__.mojo`) pin **`==1.3.0.dev2026120805`** with zero version ranges (`pin_compatible('mojo-compiler', exact=true)` in both recipes).
+- All manifests (`pixi.toml`, `conda.recipe/recipe.yaml`, `perno_web_mojn/pixi.toml`, `perno_web_mojn/conda.recipe/recipe.yaml`, `.github/workflows/ci.yml`, `perno_web/_compat/__init__.mojo`) pin **`==1.3.0`** with zero version ranges (`pin_compatible('mojo-compiler', exact=true)` in both recipes).
 - Volatile Mojo nightly internals (`downcast`, `rebind_var`, `forget_deinit`, `optimization_level`, `sanitize_address`, `TESTED_MOJO_MIN_VERSION`, `TESTED_MOJO_SNAPSHOT`) live exclusively in `perno_web._compat`.
 
 ### Zero Private Upstream Imports
@@ -55,7 +55,7 @@ The optional sibling companion package [`perno_web_mojn`](perno_web_mojn/README.
 | :--- | :---: | :--- |
 | Radix routing (`static > {param} > {*rest}` over `Uri.path_span()`), `405 Allow`, `HEAD -> GET` preserving `Content-Length`, atomic `nest`/`merge`/`fallback`, per-route `Router.layer`/`App.layer` | **v0.1** | Zero-alloc `PathParams` (8 inline slots), `RouterService <= 256 B`, full `App` method parity & `RouteMeta`/`RouteRecord` hooks |
 | Typed `FromRequestParts` / `FromRequest` extractors (0..4 arity) + `WebContext` + raw `Request` + typed `IntoResponse` handler errors + `TestClient` | **v0.1** | Compile-time separation of parts vs. single final body extractor; full `WebLimitsConfig` propagation |
-| Upgraded built-in pure-Mojo RFC 8259 JSON (`Json[T]` + `JsonCodec`) with `ResponseScratchPool` | **v0.1** | `MaybeUninit[T]` (no `Defaultable`), borrowed `Span` key matching, Eisel-Lemire/Dragonbox, 16-byte SIMD escaping, `Dict`/`Array`/`Tuple`/fieldless `__enum`, `line:col` diagnostics, `alloc_spy == 0` |
+| Upgraded built-in pure-Mojo RFC 8259 JSON (`Json[T]` + `JsonCodec`) with `ResponseScratchPool` | **v0.1** | `MaybeUninit[T]` (no `Defaultable`), borrowed `Span` key matching, Eisel-Lemire/Dragonbox, 16-byte SIMD escaping, `Dict`/`Array`/`Tuple`/fieldless `enum`, `line:col` diagnostics, `alloc_spy == 0` |
 | Optional `perno_web_mojn` companion (`mojn` v0.3) | **v0.1** | Opt-in `Mojn[T]`, `MojnPretty[T]`, safe non-trapping `MojnDoc` + RFC 6901 `query_pointer`, custom codecs (`JsonBytes`, `JsonInlineStr`, `JsonRaw`), `Mode.strict` + `ParseLimits.web` + `io_fill_random`, `alloc_spy == 0` |
 | Zero-vtable `perno.service.Layer` middleware (`RequestId`, `Cors`, `BodyLimit`, `Timeout` via `TimeoutStopGuard`, `SecurityHeaders`, `Trace`) | **v0.1** | `Send + Sync`, canonical `|` composition (`StackLayer`, `LayeredMakeService`), `layer_for_shard` + `io_fill_random`, `on_shard_shutdown` drain |
 | Type-keyed multi-state (`State[S]` / zero-copy `StateRef[S]`) & per-shard `!Send` `ShardState[S]` | **v0.1** | Zero locks, zero cross-shard atomics on shard-local state; `Send & Sync` shard factory contract |
@@ -82,36 +82,36 @@ The optional sibling companion package [`perno_web_mojn`](perno_web_mojn/README.
 
 ```bash
 git clone https://github.com/IbarraSamuel/perno /tmp/_perno
-git -C /tmp/_perno checkout f5f8a81c06da0c534202d2e49bf2502c3ac63f48
+git -C /tmp/_perno checkout d839428eb5e2684244b9b1ed4fa287af25576ca0
 pixi exec rattler-build build --recipe /tmp/_perno/conda.recipe/recipe.yaml \
-  -c https://conda.modular.com/max-nightly -c conda-forge --output-dir dist-conda
+  -c https://conda.modular.com/max -c conda-forge --output-dir dist-conda
 
 git clone https://github.com/IbarraSamuel/perno-tls /tmp/_perno_tls
-git -C /tmp/_perno_tls checkout f2f3fe24c94242913fb7079f05be439078c155a5
+git -C /tmp/_perno_tls checkout cac2fa978261487ae4610eb13d381228838d7d36
 pixi exec rattler-build build --recipe /tmp/_perno_tls/conda.recipe/recipe.yaml \
-  -c ./dist-conda -c https://conda.modular.com/max-nightly -c conda-forge --output-dir dist-conda
+  -c ./dist-conda -c https://conda.modular.com/max -c conda-forge --output-dir dist-conda
 
 git clone https://github.com/IbarraSamuel/perno-http /tmp/_perno_http
-git -C /tmp/_perno_http checkout e06f7f60a8f7686701b723b983879ed337c7c00b
+git -C /tmp/_perno_http checkout 2f5477e453e0d2d3ec4e2711dd626d17cb706429
 pixi exec rattler-build build --recipe /tmp/_perno_http/conda.recipe/recipe.yaml \
-  -c ./dist-conda -c https://conda.modular.com/max-nightly -c conda-forge --output-dir dist-conda
+  -c ./dist-conda -c https://conda.modular.com/max -c conda-forge --output-dir dist-conda
 pixi exec rattler-build build --recipe /tmp/_perno_http/perno_compress/conda.recipe/recipe.yaml \
-  -c ./dist-conda -c https://conda.modular.com/max-nightly -c conda-forge --output-dir dist-conda
+  -c ./dist-conda -c https://conda.modular.com/max -c conda-forge --output-dir dist-conda
 pixi exec rattler-build build --recipe /tmp/_perno_http/perno_ws/conda.recipe/recipe.yaml \
-  -c ./dist-conda -c https://conda.modular.com/max-nightly -c conda-forge --output-dir dist-conda
+  -c ./dist-conda -c https://conda.modular.com/max -c conda-forge --output-dir dist-conda
 
 pixi exec rattler-build build --recipe conda.recipe/recipe.yaml \
-  -c ./dist-conda -c https://conda.modular.com/max-nightly -c conda-forge --output-dir dist-conda
+  -c ./dist-conda -c https://conda.modular.com/max -c conda-forge --output-dir dist-conda
 ```
 
 ### Optional Step 5 — `perno-web-mojn` Companion Package
 
 ```bash
 git clone https://github.com/IbarraSamuel/mojn.git /tmp/_mojn
-git -C /tmp/_mojn checkout afed27b06f63aa4f8197700cea24ffd653f18a70
+git -C /tmp/_mojn checkout d14d7cd36edd3cdab972a5ca002e53f2d5be2c87
 pixi exec rattler-build build --recipe /tmp/_mojn/conda.recipe/recipe.yaml \
-  -c https://conda.modular.com/max-nightly -c conda-forge --output-dir dist-conda
+  -c https://conda.modular.com/max -c conda-forge --output-dir dist-conda
 
 pixi exec rattler-build build --recipe perno_web_mojn/conda.recipe/recipe.yaml \
-  -c ./dist-conda -c https://conda.modular.com/max-nightly -c conda-forge --output-dir dist-conda
+  -c ./dist-conda -c https://conda.modular.com/max -c conda-forge --output-dir dist-conda
 ```
