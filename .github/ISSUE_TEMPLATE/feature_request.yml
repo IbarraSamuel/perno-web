@@ -1,0 +1,24 @@
+name: Feature Request
+description: Propose a new feature, extractor, middleware, or ergonomic improvement for perno-web
+title: "[feat]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Use Case
+      description: What are you trying to build, and what gap or friction are you hitting today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed API or Behavior
+      description: Describe the API surface (Tier-1 `perno_web`, feature facade, Tier-2 `perno_web.spi`, or optional `perno_web_mojn`) and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Constraints & Alternatives
+      description: Any zero-alloc (`alloc_spy == 0`), `SimProactor` DST, or dependency-isolation considerations (e.g., keeping core `mojn`-free and `libcrypto`-FFI-free).

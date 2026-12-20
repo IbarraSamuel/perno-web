@@ -26,26 +26,26 @@ extra-args = ["--Werror"]
 
 [package.host-dependencies]
 mojo-compiler = "==1.3.0"
-perno = { git = "https://github.com/IbarraSamuel/perno", rev = "d839428eb5e2684244b9b1ed4fa287af25576ca0" }
-perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", rev = "cac2fa978261487ae4610eb13d381228838d7d36" }
-perno-http = { git = "https://github.com/IbarraSamuel/perno-http", rev = "2f5477e453e0d2d3ec4e2711dd626d17cb706429" }
-perno-compress = { git = "https://github.com/IbarraSamuel/perno-http", rev = "2f5477e453e0d2d3ec4e2711dd626d17cb706429", subdirectory = "perno_compress" }
-perno-ws = { git = "https://github.com/IbarraSamuel/perno-http", rev = "2f5477e453e0d2d3ec4e2711dd626d17cb706429", subdirectory = "perno_ws" }
+perno = { git = "https://github.com/IbarraSamuel/perno", tag = "v1.3.0" }
+perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", tag = "v1.3.0" }
+perno-http = { git = "https://github.com/IbarraSamuel/perno-http", tag = "v1.3.0" }
+perno-compress = { git = "https://github.com/IbarraSamuel/perno-http", tag = "v1.3.0", subdirectory = "perno_compress" }
+perno-ws = { git = "https://github.com/IbarraSamuel/perno-http", tag = "v1.3.0", subdirectory = "perno_ws" }
 
 [package.run-dependencies]
-perno = { git = "https://github.com/IbarraSamuel/perno", rev = "d839428eb5e2684244b9b1ed4fa287af25576ca0" }
-perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", rev = "cac2fa978261487ae4610eb13d381228838d7d36" }
-perno-http = { git = "https://github.com/IbarraSamuel/perno-http", rev = "2f5477e453e0d2d3ec4e2711dd626d17cb706429" }
-perno-compress = { git = "https://github.com/IbarraSamuel/perno-http", rev = "2f5477e453e0d2d3ec4e2711dd626d17cb706429", subdirectory = "perno_compress" }
-perno-ws = { git = "https://github.com/IbarraSamuel/perno-http", rev = "2f5477e453e0d2d3ec4e2711dd626d17cb706429", subdirectory = "perno_ws" }
+perno = { git = "https://github.com/IbarraSamuel/perno", tag = "v1.3.0" }
+perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", tag = "v1.3.0" }
+perno-http = { git = "https://github.com/IbarraSamuel/perno-http", tag = "v1.3.0" }
+perno-compress = { git = "https://github.com/IbarraSamuel/perno-http", tag = "v1.3.0", subdirectory = "perno_compress" }
+perno-ws = { git = "https://github.com/IbarraSamuel/perno-http", tag = "v1.3.0", subdirectory = "perno_ws" }
 
 [dependencies]
 mojo = "==1.3.0"
-perno = { git = "https://github.com/IbarraSamuel/perno", rev = "d839428eb5e2684244b9b1ed4fa287af25576ca0" }
-perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", rev = "cac2fa978261487ae4610eb13d381228838d7d36" }
-perno-http = { git = "https://github.com/IbarraSamuel/perno-http", rev = "2f5477e453e0d2d3ec4e2711dd626d17cb706429" }
-perno-compress = { git = "https://github.com/IbarraSamuel/perno-http", rev = "2f5477e453e0d2d3ec4e2711dd626d17cb706429", subdirectory = "perno_compress" }
-perno-ws = { git = "https://github.com/IbarraSamuel/perno-http", rev = "2f5477e453e0d2d3ec4e2711dd626d17cb706429", subdirectory = "perno_ws" }
+perno = { git = "https://github.com/IbarraSamuel/perno", tag = "v1.3.0" }
+perno-tls = { git = "https://github.com/IbarraSamuel/perno-tls", tag = "v1.3.0" }
+perno-http = { git = "https://github.com/IbarraSamuel/perno-http", tag = "v1.3.0" }
+perno-compress = { git = "https://github.com/IbarraSamuel/perno-http", tag = "v1.3.0", subdirectory = "perno_compress" }
+perno-ws = { git = "https://github.com/IbarraSamuel/perno-http", tag = "v1.3.0", subdirectory = "perno_ws" }
 
 [feature.bench.dependencies]
 go = ">=1.23"

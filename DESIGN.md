@@ -2,7 +2,7 @@
 
 > **Repository**: `https://github.com/IbarraSamuel/perno-web`  
 > **Release**: `0.2.0` (lockstep stack) · **Mojo Baseline**: `==1.3.0`  
-> **Pinned Core Stack**: [`perno`](https://github.com/IbarraSamuel/perno) (`d839428eb5e2684244b9b1ed4fa287af25576ca0`) · [`perno-tls`](https://github.com/IbarraSamuel/perno-tls) (`cac2fa978261487ae4610eb13d381228838d7d36`) · [`perno-http`](https://github.com/IbarraSamuel/perno-http) + `perno-compress` + `perno-ws` (`2f5477e453e0d2d3ec4e2711dd626d17cb706429`)  
+> **Pinned Core Stack**: [`perno`](https://github.com/IbarraSamuel/perno) (`tag = "v1.3.0"`, `14a2689`) · [`perno-tls`](https://github.com/IbarraSamuel/perno-tls) (`tag = "v1.3.0"`, `43c1cff`) · [`perno-http`](https://github.com/IbarraSamuel/perno-http) + `perno-compress` + `perno-ws` (`tag = "v1.3.0"`, `d148542`)  
 > **Optional Companion (`[feature.mojn]`)**: [`mojn`](https://github.com/IbarraSamuel/mojn) (`d14d7cd36edd3cdab972a5ca002e53f2d5be2c87`, `>=0.3.1,<0.4`) via [`perno_web_mojn/`](perno_web_mojn/README.md)  
 > **License**: Apache-2.0
 

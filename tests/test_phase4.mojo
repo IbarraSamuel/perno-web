@@ -17,6 +17,7 @@ from perno import (
     Duration,
     FiberIo,
     IoGroup,
+    RuntimeConfig,
     SockAddr,
     StopSource,
     StopToken,
@@ -91,6 +92,8 @@ from perno_web import (
     WebSocketUpgrade,
     WsCloseCode,
     WsConfig,
+    serve,
+    serve_tls,
 )
 from perno_web.spi import (
     DecompressionLimits,
@@ -1014,6 +1017,51 @@ def test_tls_live_reload_ticket_rotation_and_mtls_conn_info() raises:
     deinit(exec^)
     shard.proactor_ref().assert_invariants(strict_fds=True)
     assert_true(ok)
+
+
+def test_serve_and_serve_tls_signal_handler_default() raises:
+    """Verify `serve` and `serve_tls` accept default graceful signal-handler config and custom overrides.
+    """
+    var default_enabled = RuntimeConfig(enable_signal_handler=True)
+    assert_true(default_enabled.enable_signal_handler)
+    var custom_disabled = RuntimeConfig(enable_signal_handler=False)
+    assert_false(custom_disabled.enable_signal_handler)
+
+    # Compile-check all four Tier-1 `serve` / `serve_tls` overloads with default
+    # (`enable_signal_handler=True`) and explicit `runtime_config` overrides.
+    var run_blocking = False
+    if run_blocking:
+        var app1 = App()
+        app1.get("/ok", _ok_text)
+        serve(app1^, SockAddr.loopback(0))
+
+        var app2 = App()
+        app2.get("/ok", _ok_text)
+        var layers2 = RequestIdLayer() | SecurityHeadersLayer()
+        serve(
+            app2^,
+            layers2^,
+            SockAddr.loopback(0),
+            runtime_config=RuntimeConfig(enable_signal_handler=False),
+        )
+
+        var acc = TlsAcceptor(
+            _make_mtls_server_cfg(server_chain_pem(), SERVER_KEY_PEM)
+        )
+        var app3 = App()
+        app3.get("/ok", _ok_text)
+        serve_tls(app3^, SockAddr.loopback(0), acc)
+
+        var app4 = App()
+        app4.get("/ok", _ok_text)
+        var layers4 = RequestIdLayer() | SecurityHeadersLayer()
+        serve_tls(
+            app4^,
+            layers4^,
+            SockAddr.loopback(0),
+            acc,
+            runtime_config=RuntimeConfig(enable_signal_handler=False),
+        )
 
 
 def main() raises:

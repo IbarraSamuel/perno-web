@@ -1,6 +1,6 @@
 # Getting Started with Perno-Web
 
-**Perno-Web** (`perno_web`, **`0.2.0`**) is a high-performance, zero-allocation core web framework in pure Mojo built on [`perno`](https://github.com/IbarraSamuel/perno) (`d839428eb5e2684244b9b1ed4fa287af25576ca0`), [`perno-tls`](https://github.com/IbarraSamuel/perno-tls) (`cac2fa978261487ae4610eb13d381228838d7d36`), and [`perno-http`](https://github.com/IbarraSamuel/perno-http) (`2f5477e453e0d2d3ec4e2711dd626d17cb706429`, including sibling `perno-compress` and `perno-ws`).
+**Perno-Web** (`perno_web`, **`0.2.0`**) is a high-performance, zero-allocation core web framework in pure Mojo built on [`perno`](https://github.com/IbarraSamuel/perno) (`v1.3.0`), [`perno-tls`](https://github.com/IbarraSamuel/perno-tls) (`v1.3.0`), and [`perno-http`](https://github.com/IbarraSamuel/perno-http) (`v1.3.0`, including sibling `perno-compress` and `perno-ws`).
 
 > **Related Guides:** [README](../README.md) · [Architecture](architecture.md) · [Security](security.md) · [Benchmarks](benchmarks.md) · [Compatibility](compatibility.md) · [Optional `perno_web_mojn`](../perno_web_mojn/README.md)
 
@@ -29,7 +29,7 @@ perno-web = { git = "https://github.com/IbarraSamuel/perno-web", tag = "v1.3.0" 
 
 ## 2. Running a Multi-Shard Server (`serve`), Routing, Typed Extractors & `TestClient`
 
-Start a multi-shard HTTP/1.1 + HTTP/2 server with Tier-1 `serve(...)`. Pass `RuntimeConfig(enable_signal_handler=True)` for graceful `SIGINT`/`SIGTERM` shutdown drain (by default `serve()` uses `RuntimeConfig(enable_signal_handler=False)` so embedded callers control signal handling explicitly):
+Start a multi-shard HTTP/1.1 + HTTP/2 server with Tier-1 `serve(...)` (or `serve_tls(...)` for HTTPS). Both enable graceful `SIGINT`/`SIGTERM` shutdown drain by default via `RuntimeConfig(enable_signal_handler=True)` — pass `runtime_config=RuntimeConfig(enable_signal_handler=False)` if an embedding host manages signals externally:
 
 ```mojo
 from perno import RuntimeConfig, SockAddr
@@ -58,6 +58,8 @@ def main() raises:
     app.get("/items/{id}", _get_item)
 
     var layers = RequestIdLayer() | SecurityHeadersLayer()
+    # Graceful SIGINT/SIGTERM drain is enabled by default; override via
+    # `runtime_config=RuntimeConfig(enable_signal_handler=False)` if needed.
     serve(
         app^,
         layers^,
@@ -416,4 +418,4 @@ def main() raises:
     assert_true("perno_web_routes_matched_total" in prom.text())
 ```
 
-See [`examples/`](../examples) for runnable async servers covering `TestClient`, non-`Defaultable` JSON & `StateRef`, v0.2 production batteries ([`examples/production_api_v02.mojo`](../examples/production_api_v02.mojo): OpenAPI 3.1, `HS256` JWT, `TrustedProxyLayer`, `RateLimitLayer`, `CsrfLayer`, `SessionLayer`, Prometheus `/metrics`, & NDJSON), HTTP/1.1 WebSockets (`close_timeout`, `into_split(io)`) & SSE (`BodyChannel`), async TOCTOU-free `ServeDir` + `gzip` compression, live mTLS `TlsReloadHandle`, and optional [`examples/mojn_companion.mojo`](../examples/mojn_companion.mojo). (`zstd`/`br` compression, RFC 8441 HTTP/2 Extended CONNECT WebSockets, and `EdDSA` JWT are exercised in `tests/`.)
+See [`examples/`](../examples) for standalone runnable servers covering Tier-1 `serve()`/`serve_tls()` ([`examples/serve_http_and_tls.mojo`](../examples/serve_http_and_tls.mojo)), `TestClient`, non-`Defaultable` JSON & `StateRef`, v0.2 production batteries ([`examples/production_api_v02.mojo`](../examples/production_api_v02.mojo): OpenAPI 3.1, `HS256` JWT, `TrustedProxyLayer`, `RateLimitLayer`, `CsrfLayer`, `SessionLayer`, Prometheus `/metrics`, & NDJSON), HTTP/1.1 & RFC 8441 HTTP/2 WebSockets (`permessage-deflate`, `WsHeartbeat`, `close_timeout`, `into_split(io)`) & SSE (`BodyChannel`), async TOCTOU-free `ServeDir` + `zstd`/`br`/`gzip` compression, live mTLS `TlsReloadHandle`, and optional [`examples/mojn_companion.mojo`](../examples/mojn_companion.mojo). (`EdDSA` JWT is exercised in `tests/`.)

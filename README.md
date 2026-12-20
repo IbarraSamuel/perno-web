@@ -85,7 +85,7 @@ def main() raises:
     serve(app^, layers^, SockAddr.loopback(8080))
 ```
 
-Test services in-process with zero sockets using `TestClient` (see [docs/getting-started.md](docs/getting-started.md) for `RuntimeConfig(enable_signal_handler=True)`, state, and v0.2 facades):
+Test services in-process with zero sockets using `TestClient` (see [docs/getting-started.md](docs/getting-started.md) for custom `RuntimeConfig`, state, and v0.2 facades):
 
 <!-- doc-test: fragment -->
 ```mojo
@@ -160,11 +160,12 @@ Run any example locally with `pixi run mojo run --Werror -I . examples/<file>.mo
 
 | Example | Demonstrates |
 | :--- | :--- |
+| [`serve_http_and_tls.mojo`](examples/serve_http_and_tls.mojo) | Standalone Tier-1 `serve()` & `serve_tls()` multi-shard HTTP/HTTPS server with JSON, `|` middleware & loopback demo certs |
 | [`hello_web.mojo`](examples/hello_web.mojo) | Radix routing, `Path`, `|` middleware, per-route `Router.layer`, `TestClient` & `serve_listener` |
 | [`rest_json_api.mojo`](examples/rest_json_api.mojo) | Non-`Defaultable` JSON DTOs, `StateRef`, `!Send` `ShardState`, `Query`, `Form`, `CookieJar` & typed errors |
 | [`production_api_v02.mojo`](examples/production_api_v02.mojo) | OpenAPI 3.1, `HS256` JWT, `TrustedProxyLayer`, `RateLimitLayer`, `CsrfLayer`, `SessionLayer`, `/metrics` & `Ndjson` |
-| [`ws_sse_realtime.mojo`](examples/ws_sse_realtime.mojo) | HTTP/1.1 WebSockets (`close_timeout`, `recv_with`, `into_split`) & `BodyChannel` Server-Sent Events |
-| [`static_and_compression.mojo`](examples/static_and_compression.mojo) | Async TOCTOU-free `ServeDir` (`ETag`, `If-Range`, `Range`) + streaming `gzip` compression & decompression |
+| [`ws_sse_realtime.mojo`](examples/ws_sse_realtime.mojo) | HTTP/1.1 & RFC 8441 HTTP/2 WebSockets (`permessage-deflate`, `WsHeartbeat`, `into_split`) & `BodyChannel` SSE |
+| [`static_and_compression.mojo`](examples/static_and_compression.mojo) | Async TOCTOU-free `ServeDir` (`ETag`, `If-Range`, `Range`) + streaming `zstd`, `br` & `gzip` compression/decompression |
 | [`tls_mtls_reload.mojo`](examples/tls_mtls_reload.mojo) | Live HTTPS mTLS (`serve_tls_listener`), `TlsReloadHandle` cert/ticket rotation & `ConnInfo` |
 | [`mojn_companion.mojo`](examples/mojn_companion.mojo) | Optional `-e mojn`: `Mojn[T]`, `json_attr`, tagged `union`/`OneOf`, `MojnDoc`, OpenAPI 3.1, `MojnNdjson` & `MojnJwtClaims` |
 

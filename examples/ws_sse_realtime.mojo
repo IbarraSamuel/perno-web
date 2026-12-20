@@ -1,4 +1,4 @@
-"""Example 3: Real-time WebSockets (preserved `req.extensions`, `WsConfig.close_timeout`, `recv_with`, `into_split(io)`) & `BodyChannel` SSE."""
+"""Example 3: Real-time WebSockets (HTTP/1.1 `101` + RFC 8441 HTTP/2 Extended CONNECT w/ `permessage-deflate` & `WsHeartbeat`, `WsConfig.close_timeout`, `recv_with`, `into_split(io)`) & `BodyChannel` SSE."""
 
 from std.collections import Array, List
 from std.memory import MutPointer, Pointer
@@ -14,12 +14,28 @@ from perno import (
     TcpListener,
     TcpStream,
     run,
+    sim_run,
 )
-from perno.bytes import BytesMut
-from perno.spi import DefaultProactor
-from perno_http import DateCache, Response, ServerConfig
+from perno.bytes import Bytes, BytesMut
+from perno.service import Service
+from perno.spi import DefaultProactor, SimProactor
+from perno_http import (
+    BodyChannel,
+    DateCache,
+    HeaderId,
+    Method,
+    Request,
+    Response,
+    ServerConfig,
+    StatusCode,
+    Uri,
+    Version,
+)
+from perno_http.spi import H2ExtendedConnectProtocol
 from perno_web import (
     App,
+    MethodFilter,
+    Router,
     Sse,
     SseEvent,
     SseSender,
@@ -32,9 +48,12 @@ from perno_web import (
 )
 from perno_web.spi import (
     WS_OPCODE_TEXT,
+    PerMessageDeflateConfig,
     RouterService,
     WebIo,
     WsFrameCodec,
+    WsHeartbeat,
+    WsHeartbeatConfig,
     serve_listener,
 )
 
@@ -230,7 +249,96 @@ def main() raises:
         svc.on_shard_shutdown(io)
         _ = svc^
         _ = dc^
-        print("ws_sse_realtime example OK")
         return True
 
     _ = run(_entry)
+
+    # 3. RFC 8441 HTTP/2 Extended CONNECT WebSockets + RFC 7692 permessage-deflate + WsHeartbeat
+    def _h2_ws_entry(mut io: FiberIo[SimProactor]) raises -> Bool:
+        def _h2_ws_echo(mut wio: WebIo, var ws: WebSocket) raises:
+            var hb = WsHeartbeat.start(
+                wio,
+                WsHeartbeatConfig(
+                    ping_interval=Duration.secs(10),
+                    pong_timeout=Duration.secs(30),
+                ),
+            )
+            while True:
+                var msg_opt = hb.next_message(ws, wio)
+                if not msg_opt:
+                    break
+                var msg = msg_opt.unsafe_take()
+                if msg.is_text():
+                    ws.send_text(wio, String("h2:", msg.as_text()))
+                elif msg.is_close():
+                    break
+
+        def _h2_ws_route(var up: WebSocketUpgrade) raises -> Response:
+            assert_true(up.is_h2)
+            var u2 = up^.permessage_deflate(
+                PerMessageDeflateConfig(enabled=True)
+            )
+            return u2^.on_upgrade(_h2_ws_echo)
+
+        var r = Router()
+        r.route(MethodFilter.CONNECT, "/ws-h2", _h2_ws_route)
+        var app = App(r^)
+        var svc = app^.into_service()
+        var tok = StopToken()
+
+        # RFC 8441: H2 Extended CONNECT carries `:protocol=websocket` + `Sec-WebSocket-Version: 13`
+        # without requiring `Sec-WebSocket-Key`.
+        var req_tx, req_body = BodyChannel.open(io, capacity=8)
+        var req = Request(
+            Method.CONNECT,
+            Uri.parse(Bytes.from_static("/ws-h2")),
+            version=Version.HTTP_2_0,
+            body=req_body^,
+        )
+        req.headers.append(HeaderId.SEC_WEBSOCKET_VERSION, "13")
+        req.headers.append(
+            HeaderId.SEC_WEBSOCKET_EXTENSIONS, "permessage-deflate"
+        )
+        _ = req.extensions.insert(
+            H2ExtendedConnectProtocol(Bytes.from_static("websocket"))
+        )
+
+        var resp = svc.call(io, req^, tok)
+        assert_equal(resp.status, StatusCode.OK)
+        var ext_resp = resp.headers.get_span(HeaderId.SEC_WEBSOCKET_EXTENSIONS)
+        assert_true(Bool(ext_resp))
+        assert_true(
+            "permessage-deflate" in String(unsafe_from_utf8=ext_resp.value())
+        )
+
+        var mask: Array[UInt8, 4] = [0x12, 0x34, 0x56, 0x78]
+        var wire = BytesMut()
+        WsFrameCodec.encode_frame(
+            wire,
+            True,
+            WS_OPCODE_TEXT,
+            "rfc8441-hello".as_bytes(),
+            Optional(mask.copy()),
+        )
+        WsFrameCodec.encode_message(
+            wire, WsMessage.close(1000, "done"), Optional(mask.copy())
+        )
+        req_tx.send_data(io, wire^.freeze())
+        req_tx.close()
+
+        var out_bytes = resp.take_body().collect(io)
+        var cli_codec = WsFrameCodec(WsConfig(), is_server=False)
+        cli_codec.feed(out_bytes.as_span())
+        var m1_opt = cli_codec.next_message()
+        assert_true(Bool(m1_opt))
+        var m1 = m1_opt.unsafe_take()
+        assert_true(m1.is_text())
+        assert_equal(m1.as_text(), "h2:rfc8441-hello")
+
+        svc.on_shard_shutdown(io)
+        return True
+
+    var h2_res = sim_run(_h2_ws_entry, seed=502, strict_fds=True)
+    assert_true(h2_res.value)
+    assert_true(h2_res.zero_leaks)
+    print("ws_sse_realtime example OK")

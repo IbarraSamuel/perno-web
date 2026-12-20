@@ -1,0 +1,51 @@
+name: Bug Report
+description: Report a bug, crash, memory/FD leak, or unexpected behavior in perno-web
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! For security vulnerabilities, please do **not** open a public issue — use [GitHub Security Advisories](https://github.com/IbarraSamuel/perno-web/security/advisories/new) instead.
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected to happen.
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - Router / Extractors / JSON (`perno_web`)
+        - Middleware / Server / TLS Reload
+        - WebSockets / SSE / Static Files / Compression
+        - v0.2 Facades (`openapi`, `security`, `auth`, `session`, `metrics`, `stream`)
+        - Optional `perno_web_mojn` Companion
+        - Packaging / Docs / CI
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Reproduction
+      description: Minimal Mojo snippet (a `TestClient` or `SimProactor` reproducer is ideal) or steps to reproduce.
+      render: mojo
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      description: OS/architecture, `mojo --version`, `perno-web` version/commit, and Pixi version.
+      placeholder: "macOS 15 arm64 / Ubuntu 24.04 x86_64, Mojo 1.3.0, perno-web 0.2.0"
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Compiler / Test / Sanitizer Output
+      description: Relevant `--Werror`, `SimProactor`, `alloc_spy`, or ASan/TSan output.
+      render: text

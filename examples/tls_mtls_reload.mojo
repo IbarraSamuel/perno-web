@@ -42,7 +42,8 @@ from perno_tls import (
 from perno_web import App, ConnInfo
 from perno_web.spi import TlsReloadHandle, serve_tls_listener, text_response
 
-# Compact self-contained EC P-256 test certificates (valid 2020-2040).
+# Loopback demo only — self-signed EC P-256 test certificates (valid 2020-2040).
+# Do NOT use these demo certificates or private keys in production!
 comptime _CA_CERT_PEM: StaticString = """-----BEGIN CERTIFICATE-----
 MIIBjjCCATOgAwIBAgICA+kwCgYIKoZIzj0EAwIwHTEbMBkGA1UEAwwSUGVybm8g
 VGVzdCBSb290IENBMB4XDTIwMDEwMTAwMDAwMFoXDTQwMDEwMTAwMDAwMFowHTEb

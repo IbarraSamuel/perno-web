@@ -2,7 +2,7 @@
 
 This document specifies `perno-web`'s supported platforms, exact Mojo `==1.3.0` `.mojoc` pinning policy, three-tier API stability contract and full symbol inventory, zero private upstream import rule, optional `perno_web_mojn` isolation policy, shipped vs. deferred capabilities, and local Conda packaging workflows.
 
-`perno-web` (`perno_web`, **`0.2.0`**, Apache-2.0) targets Unix platforms natively on exact Mojo **`==1.3.0`**, built on pinned [`perno`](https://github.com/IbarraSamuel/perno) (`d839428eb5e2684244b9b1ed4fa287af25576ca0`), [`perno-tls`](https://github.com/IbarraSamuel/perno-tls) (`cac2fa978261487ae4610eb13d381228838d7d36`), and [`perno-http`](https://github.com/IbarraSamuel/perno-http) (`2f5477e453e0d2d3ec4e2711dd626d17cb706429`, including sibling `perno-compress` and `perno-ws`).
+`perno-web` (`perno_web`, **`0.2.0`**, Apache-2.0) targets Unix platforms natively on exact Mojo **`==1.3.0`**, built on [`perno`](https://github.com/IbarraSamuel/perno) (`tag = "v1.3.0"`, `14a2689`), [`perno-tls`](https://github.com/IbarraSamuel/perno-tls) (`tag = "v1.3.0"`, `43c1cff`), and [`perno-http`](https://github.com/IbarraSamuel/perno-http) (`tag = "v1.3.0"`, `d148542`, including sibling `perno-compress` and `perno-ws`).
 
 The optional sibling companion package [`perno_web_mojn`](../perno_web_mojn/README.md) (`perno-web-mojn 0.2.0`) pins [`mojn`](https://github.com/IbarraSamuel/mojn) (`d14d7cd36edd3cdab972a5ca002e53f2d5be2c87`, `>=0.3.1,<0.4`) **exclusively** inside `[feature.mojn]` and `perno_web_mojn/pixi.toml`.
 
@@ -102,17 +102,17 @@ def main() raises:
 
 ```bash
 git clone https://github.com/IbarraSamuel/perno /tmp/_perno
-git -C /tmp/_perno checkout d839428eb5e2684244b9b1ed4fa287af25576ca0
+git -C /tmp/_perno checkout v1.3.0
 pixi exec rattler-build build --recipe /tmp/_perno/conda.recipe/recipe.yaml \
   -c https://conda.modular.com/max -c conda-forge --output-dir dist-conda
 
 git clone https://github.com/IbarraSamuel/perno-tls /tmp/_perno_tls
-git -C /tmp/_perno_tls checkout cac2fa978261487ae4610eb13d381228838d7d36
+git -C /tmp/_perno_tls checkout v1.3.0
 pixi exec rattler-build build --recipe /tmp/_perno_tls/conda.recipe/recipe.yaml \
   -c ./dist-conda -c https://conda.modular.com/max -c conda-forge --output-dir dist-conda
 
 git clone https://github.com/IbarraSamuel/perno-http /tmp/_perno_http
-git -C /tmp/_perno_http checkout 2f5477e453e0d2d3ec4e2711dd626d17cb706429
+git -C /tmp/_perno_http checkout v1.3.0
 pixi exec rattler-build build --recipe /tmp/_perno_http/conda.recipe/recipe.yaml \
   -c ./dist-conda -c https://conda.modular.com/max -c conda-forge --output-dir dist-conda
 pixi exec rattler-build build --recipe /tmp/_perno_http/perno_compress/conda.recipe/recipe.yaml \

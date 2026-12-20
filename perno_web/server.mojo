@@ -277,10 +277,15 @@ def serve(
     var app: App,
     addr: SockAddr,
     config: ServerConfig = ServerConfig(),
-    runtime_config: RuntimeConfig = RuntimeConfig(),
+    runtime_config: RuntimeConfig = RuntimeConfig(enable_signal_handler=True),
     usable_stack_bytes: Int = HTTP_DEFAULT_FIBER_STACK_BYTES,
 ) raises:
     """Starts a shared-nothing multi-shard HTTP/1.1 + HTTP/2 server for `app`.
+
+    Enables graceful `SIGINT`/`SIGTERM` shutdown drain by default via
+    `RuntimeConfig(enable_signal_handler=True)`. Pass a custom
+    `runtime_config=RuntimeConfig(enable_signal_handler=False)` to manage
+    signals externally.
     """
     with Runtime[DefaultProactor](runtime_config) as rt:
         serve_on_runtime(
@@ -299,10 +304,15 @@ def serve[
     var layer: L,
     addr: SockAddr,
     config: ServerConfig = ServerConfig(),
-    runtime_config: RuntimeConfig = RuntimeConfig(),
+    runtime_config: RuntimeConfig = RuntimeConfig(enable_signal_handler=True),
     usable_stack_bytes: Int = HTTP_DEFAULT_FIBER_STACK_BYTES,
 ) raises:
     """Starts a shared-nothing multi-shard server for `app` wrapped with `layer`.
+
+    Enables graceful `SIGINT`/`SIGTERM` shutdown drain by default via
+    `RuntimeConfig(enable_signal_handler=True)`. Pass a custom
+    `runtime_config=RuntimeConfig(enable_signal_handler=False)` to manage
+    signals externally.
     """
     with Runtime[DefaultProactor](runtime_config) as rt:
         serve_on_runtime(
@@ -320,14 +330,16 @@ def serve_tls(
     addr: SockAddr,
     tls_acceptor: TlsAcceptor,
     var config: ServerConfig = ServerConfig(),
-    runtime_config: RuntimeConfig = RuntimeConfig(),
+    runtime_config: RuntimeConfig = RuntimeConfig(enable_signal_handler=True),
     usable_stack_bytes: Int = HTTP_DEFAULT_FIBER_STACK_BYTES,
 ) raises:
     """Starts a shared-nothing multi-shard HTTPS (HTTP/1.1 + HTTP/2 ALPN) server.
 
     Borrows `tls_acceptor` (sharing its atomic snapshot box) so callers can hold
     a `TlsReloadHandle` / `TlsAcceptor` to call `.reload(...)` or
-    `.rotate_ticket_keys_random()` live while serving.
+    `.rotate_ticket_keys_random()` live while serving. Enables graceful
+    `SIGINT`/`SIGTERM` shutdown drain by default via
+    `RuntimeConfig(enable_signal_handler=True)`.
     """
     var cfg = config^
     cfg.tls_acceptor = Optional(tls_acceptor.copy())
@@ -348,10 +360,13 @@ def serve_tls[
     addr: SockAddr,
     tls_acceptor: TlsAcceptor,
     var config: ServerConfig = ServerConfig(),
-    runtime_config: RuntimeConfig = RuntimeConfig(),
+    runtime_config: RuntimeConfig = RuntimeConfig(enable_signal_handler=True),
     usable_stack_bytes: Int = HTTP_DEFAULT_FIBER_STACK_BYTES,
 ) raises:
     """Starts a shared-nothing multi-shard HTTPS server for `app` wrapped with `layer`.
+
+    Enables graceful `SIGINT`/`SIGTERM` shutdown drain by default via
+    `RuntimeConfig(enable_signal_handler=True)`.
     """
     var cfg = config^
     cfg.tls_acceptor = Optional(tls_acceptor.copy())

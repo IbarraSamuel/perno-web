@@ -1,4 +1,4 @@
-"""Example 4: Async TOCTOU-Free `ServeDir` (`BodyChannel`, `ETag`, `If-Range`, `Range`, traversal defense) & Streaming Pure-Mojo Compression."""
+"""Example 4: Async TOCTOU-Free `ServeDir` (`BodyChannel`, `ETag`, `If-Range`, `Range`, traversal defense) & Streaming `zstd` / `br` / `gzip` Compression."""
 
 from std.memory import MutPointer, Pointer
 from std.os import remove, rmdir
@@ -36,7 +36,15 @@ from perno_web import (
     RawBytes,
     ServeDir,
 )
-from perno_web.spi import GzipDecoder, GzipEncoder, serve_listener
+from perno_web.spi import (
+    BrotliDecoder,
+    BrotliEncoder,
+    GzipDecoder,
+    GzipEncoder,
+    ZstdDecoder,
+    ZstdEncoder,
+    serve_listener,
+)
 
 
 def _echo_decompressed(var body: RawBytes) -> Bytes:
@@ -165,6 +173,48 @@ def main() raises:
                     String(unsafe_from_utf8=decoded.as_span()), full_text
                 )
 
+                # 1b. Streaming zstd over ServeDir Body.Stream + weak W/ ETag + Vary
+                var req1_zstd = (
+                    Request.builder()
+                    .uri("/static/readme.txt")
+                    .header(HeaderId.HOST, "localhost")
+                    .header(HeaderId.ACCEPT_ENCODING, "zstd, br, gzip")
+                    .build()
+                )
+                var r1_z = cli.send(io, req1_zstd^)
+                assert_equal(r1_z.status, StatusCode.OK)
+                assert_equal(
+                    r1_z.header(HeaderId.CONTENT_ENCODING).value(),
+                    Bytes.from_static("zstd"),
+                )
+                assert_true(r1_z.headers.contains(HeaderId.VARY))
+                var z_body = r1_z.take_body().collect(io)
+                var z_decoded = ZstdDecoder.decode(z_body.as_span())
+                assert_equal(
+                    String(unsafe_from_utf8=z_decoded.as_span()), full_text
+                )
+
+                # 1c. Streaming Brotli (br) over ServeDir Body.Stream + weak W/ ETag + Vary
+                var req1_br = (
+                    Request.builder()
+                    .uri("/static/readme.txt")
+                    .header(HeaderId.HOST, "localhost")
+                    .header(HeaderId.ACCEPT_ENCODING, "br, gzip")
+                    .build()
+                )
+                var r1_b = cli.send(io, req1_br^)
+                assert_equal(r1_b.status, StatusCode.OK)
+                assert_equal(
+                    r1_b.header(HeaderId.CONTENT_ENCODING).value(),
+                    Bytes.from_static("br"),
+                )
+                assert_true(r1_b.headers.contains(HeaderId.VARY))
+                var b_body = r1_b.take_body().collect(io)
+                var b_decoded = BrotliDecoder.decode(b_body.as_span())
+                assert_equal(
+                    String(unsafe_from_utf8=b_decoded.as_span()), full_text
+                )
+
                 # 2. Fetch uncompressed strong ETag, then verify Range + If-Range
                 var req_etag = (
                     Request.builder()
@@ -224,7 +274,7 @@ def main() raises:
                 )
                 _ = r3.take_body().collect(io)
 
-                # 4. Request decompression with DecompressionLayer
+                # 4. Request decompression with DecompressionLayer (`gzip`, `zstd`, `br`)
                 var gz = GzipEncoder.encode("compressed-hello".as_bytes())
                 var req4 = (
                     Request.builder()
@@ -240,6 +290,40 @@ def main() raises:
                 assert_equal(
                     r4.take_body().collect(io),
                     Bytes.from_static("compressed-hello"),
+                )
+
+                var z_req_bytes = ZstdEncoder.encode("zstd-hello".as_bytes())
+                var req4_z = (
+                    Request.builder()
+                    .method(Method.POST)
+                    .uri("/echo")
+                    .header(HeaderId.HOST, "localhost")
+                    .header(HeaderId.CONTENT_ENCODING, "zstd")
+                    .body(Body.full(z_req_bytes^))
+                    .build()
+                )
+                var r4_z = cli.send(io, req4_z^)
+                assert_equal(r4_z.status, StatusCode.OK)
+                assert_equal(
+                    r4_z.take_body().collect(io),
+                    Bytes.from_static("zstd-hello"),
+                )
+
+                var br_req_bytes = BrotliEncoder.encode("br-hello".as_bytes())
+                var req4_b = (
+                    Request.builder()
+                    .method(Method.POST)
+                    .uri("/echo")
+                    .header(HeaderId.HOST, "localhost")
+                    .header(HeaderId.CONTENT_ENCODING, "br")
+                    .body(Body.full(br_req_bytes^))
+                    .build()
+                )
+                var r4_b = cli.send(io, req4_b^)
+                assert_equal(r4_b.status, StatusCode.OK)
+                assert_equal(
+                    r4_b.take_body().collect(io),
+                    Bytes.from_static("br-hello"),
                 )
 
             _ = stop_src.request_stop(io.worker())
