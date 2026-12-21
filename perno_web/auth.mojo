@@ -448,7 +448,15 @@ struct VerifiedJwt(
             raise Rejection.internal(
                 "JwtKeyRing verifier not registered in app state"
             )
-        var wall_secs = Int64(parts.wall_now_ns() // UInt64(1_000_000_000))
+        guard case .some(wall_ns) = parts.try_wall_now_ns() else:
+            raise Rejection.internal(
+                "wall clock unavailable for JWT verification"
+            )
+        var wall_secs = Int64(wall_ns // UInt64(1_000_000_000))
+        if wall_secs <= 0:
+            raise Rejection.internal(
+                "wall clock unavailable for JWT verification"
+            )
         return vptr[].verify_token(bearer.as_bytes(), wall_secs)
 
 
@@ -552,6 +560,15 @@ def _parse_and_validate_registered_claims(
     if config.require_exp and not has_exp:
         raise Rejection.unauthorized_bearer(
             "missing required exp claim", WebErrorCode.INVALID_TOKEN
+        )
+    var needs_clock = (
+        has_exp
+        or (has_nbf and config.validate_nbf)
+        or (has_iat and config.validate_iat)
+    )
+    if needs_clock and wall_now_secs <= 0:
+        raise Rejection.internal(
+            "wall clock unavailable for JWT time-claim validation"
         )
     if has_exp:
         # Token expired if wall_now_secs >= exp + leeway (or > exp + leeway; RFC 7519 §4.1.4 says >= exp).
@@ -827,7 +844,10 @@ struct JwtKeyRing(JwtVerifier):
                 Span(pay_raw), self.config, wall_now_secs
             )
         except rej:
-            if rej.status == StatusCode.UNAUTHORIZED:
+            if (
+                rej.status == StatusCode.UNAUTHORIZED
+                or rej.status == StatusCode.INTERNAL_SERVER_ERROR
+            ):
                 raise rej^
             raise Rejection.unauthorized_bearer(
                 "invalid JWT claims JSON", WebErrorCode.INVALID_TOKEN

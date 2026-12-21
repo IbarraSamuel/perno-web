@@ -1323,13 +1323,13 @@ def _invoke_req[
     var body: Body,
     tok: StopToken,
 ) -> Response:
-    _ = io
     _ = tok
     var f_ptr = ctx.unsafe_bitcast[F]()
     var scratch = parts._scratch
     var req = parts^.into_request(body^)
     var tmp_parts = RequestParts()
     tmp_parts._scratch = scratch
+    tmp_parts._io = Optional(io.copy())
     try:
         var res = f_ptr[](req^)
         return _dispatch_return(res^, tmp_parts)
@@ -1681,6 +1681,7 @@ struct _RouteLeafService(
             Pointer(to=rt.scratch).unsafe_origin_cast[MutUntrackedOrigin]()
         )
         parts._stream_tracker = rt.stream_tracker
+        parts._io = Optional(wio.copy())
         return _dispatch_entry(
             self._entry, self._rt_ptr, wio, parts^, body^, tok
         )

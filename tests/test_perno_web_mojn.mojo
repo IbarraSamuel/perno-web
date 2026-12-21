@@ -28,6 +28,7 @@ from std.collections import Array, Dict, List, Span
 from std.memory import MutOpaquePointer, MutPointer, Pointer
 from std.os import listdir
 from std.os.path import isdir
+from std.reflection import reflect
 from std.testing import TestSuite, assert_equal, assert_false, assert_true
 
 from mojn import Mode, write_json_to_sink
@@ -69,12 +70,14 @@ from perno_web import (
     BodyLimitLayer,
     RequestIdLayer,
     RequestParts,
+    Router,
     SecurityHeadersLayer,
     TimeoutLayer,
     WebContext,
     WebError,
     WebErrorCode,
 )
+from perno_web.extract import _TypeStateSlot, _type_fnv1a_64
 from perno_web.auth import (
     JwtKeyRing,
     JwtSigner,
@@ -2030,6 +2033,195 @@ def test_mojn_jwt_claims_oneof_aud_and_json_attr() raises:
     assert_equal(decoded_ed.sub, "ed-u")
     assert_equal(decoded_ed.tenant_id, "ed-org")
     assert_true(decoded_ed.aud.isa[List[String]]())
+
+
+def _noop_mojn_state_drop(p: MutOpaquePointer[MutUntrackedOrigin]):
+    _ = p
+
+
+def test_mojn_jwt_claims_layered_routes_and_fail_closed() raises:
+    """Regression for P0-2: MojnJwtClaims enforces exp/nbf/iat behind Router.layer, App.layer, nested sub.layer, and fails closed without clock.
+    """
+
+    def _dst_entry(mut io: FiberIo[SimProactor]) raises -> Bool:
+        var p = io.proactor_ptr()
+        var target_secs: Int64 = 1_700_000_500
+        p[].set_wall_clock_skew_ns(
+            target_secs * Int64(1_000_000_000) - p[].wall_now_ns()
+        )
+
+        var secret = "mojn-layered-jwt-hs256-secret-key-32-bytes!!"
+        var val_cfg = JwtValidationConfig(
+            allow_hs256=True,
+            require_exp=True,
+            validate_nbf=True,
+            validate_iat=True,
+            leeway_secs=5,
+        )
+        var ring = JwtKeyRing.hs256(secret.as_bytes(), kid="k1", config=val_cfg)
+        var signer = JwtSigner.hs256(secret.as_bytes(), kid="k1")
+
+        # 1. Router.layer(...) route
+        var base_router = Router()
+        base_router.get("/router-me", _oapi_jwt_handler)
+        base_router.layer(SecurityHeadersLayer())
+
+        # 2. Nested sub-router with sub.layer(...)
+        var sub_router = Router()
+        sub_router.get("/sub-me", _oapi_jwt_handler)
+        sub_router.layer(SecurityHeadersLayer())
+
+        # 3. App with nested sub-router + App.layer(...)
+        var app = App(base_router^)
+        app.with_state(ring.copy())
+        app.nest("/v1", sub_router^)
+        app.get("/app-me", _oapi_jwt_handler)
+        app.layer(RequestIdLayer())
+
+        var svc = app^.into_service()
+        var tok = StopToken()
+
+        var valid_tok = signer.sign_claims_json(
+            (
+                '{"sub":"u-1","tenantId":"acme","aud":["svc-a","svc-b"],'
+                '"exp":1700000600,"nbf":1700000000,"iat":1700000400}'
+            ).as_bytes()
+        )
+        var expired_tok = signer.sign_claims_json(
+            (
+                '{"sub":"u-1","tenantId":"acme","aud":"api-v1",'
+                '"exp":1700000400,"nbf":1700000000,"iat":1700000300}'
+            ).as_bytes()
+        )
+        var future_iat_tok = signer.sign_claims_json(
+            (
+                '{"sub":"u-1","tenantId":"acme","aud":"api-v1",'
+                '"exp":1700000900,"nbf":1700000000,"iat":1700000600}'
+            ).as_bytes()
+        )
+
+        var paths: Array[StaticString, 3] = [
+            "/router-me",
+            "/v1/sub-me",
+            "/app-me",
+        ]
+
+        for i in range(3):
+            var req_ok = Request(
+                Method.GET, Uri.parse(Bytes.from_static(paths[i]))
+            )
+            req_ok.headers.append(
+                HeaderId.AUTHORIZATION,
+                Bytes.copy_from(String("Bearer ", valid_tok).as_bytes()),
+            )
+            var resp_ok = svc.call(io, req_ok^, tok)
+            assert_equal(resp_ok.status, StatusCode.OK)
+            assert_true(Bool(resp_ok.headers.get("x-request-id")))
+            assert_equal(
+                String(
+                    unsafe_from_utf8=resp_ok.take_body().collect(io).as_span()
+                ),
+                "u-1|acme|list",
+            )
+
+            var req_exp = Request(
+                Method.GET, Uri.parse(Bytes.from_static(paths[i]))
+            )
+            req_exp.headers.append(
+                HeaderId.AUTHORIZATION,
+                Bytes.copy_from(String("Bearer ", expired_tok).as_bytes()),
+            )
+            var resp_exp = svc.call(io, req_exp^, tok)
+            assert_equal(resp_exp.status, StatusCode.UNAUTHORIZED)
+            assert_true(
+                Bool(resp_exp.headers.get_span(HeaderId.WWW_AUTHENTICATE))
+            )
+            resp_exp.take_body().abort()
+
+            var req_iat = Request(
+                Method.GET, Uri.parse(Bytes.from_static(paths[i]))
+            )
+            req_iat.headers.append(
+                HeaderId.AUTHORIZATION,
+                Bytes.copy_from(String("Bearer ", future_iat_tok).as_bytes()),
+            )
+            var resp_iat = svc.call(io, req_iat^, tok)
+            assert_equal(resp_iat.status, StatusCode.UNAUTHORIZED)
+            resp_iat.take_body().abort()
+
+        # Advance virtual wall clock past exp + leeway (110s -> t=1_700_000_610)
+        io.io_sleep_ns(UInt64(110) * UInt64(1_000_000_000))
+        for i in range(3):
+            var req_late = Request(
+                Method.GET, Uri.parse(Bytes.from_static(paths[i]))
+            )
+            req_late.headers.append(
+                HeaderId.AUTHORIZATION,
+                Bytes.copy_from(String("Bearer ", valid_tok).as_bytes()),
+            )
+            var resp_late = svc.call(io, req_late^, tok)
+            assert_equal(resp_late.status, StatusCode.UNAUTHORIZED)
+            assert_true(
+                Bool(resp_late.headers.get_span(HeaderId.WWW_AUTHENTICATE))
+            )
+            resp_late.take_body().abort()
+
+        svc.on_shard_shutdown(io)
+        return True
+
+    assert_true(sim_run(_dst_entry, seed=202603, strict_fds=True).into_value())
+
+    # Fail-closed check when RequestParts._io is None and _wall_now_ns == 0
+    var secret2 = "mojn-fail-closed-jwt-hs256-secret-key-32b!"
+    var ring2 = JwtKeyRing.hs256(
+        secret2.as_bytes(),
+        kid="k1",
+        config=JwtValidationConfig(allow_hs256=True, require_exp=True),
+    )
+    var signer2 = JwtSigner.hs256(secret2.as_bytes(), kid="k1")
+    var expired2 = signer2.sign_claims_json(
+        '{"sub":"u-1","tenantId":"acme","aud":"api-v1","exp":1700000400}'
+        .as_bytes()
+    )
+    comptime tname = reflect[JwtKeyRing].name()
+    comptime thash = _type_fnv1a_64(tname)
+    var slots = List[_TypeStateSlot]()
+    slots.append(
+        _TypeStateSlot(
+            Pointer(to=ring2)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin](),
+            thash,
+            tname,
+            _noop_mojn_state_drop,
+        )
+    )
+    var req_no_io = Request(Method.GET, Uri.parse(Bytes.from_static("/me")))
+    req_no_io.headers.append(
+        HeaderId.AUTHORIZATION,
+        Bytes.copy_from(String("Bearer ", expired2).as_bytes()),
+    )
+    var parts_no_io, body_no_io = RequestParts.from_request(req_no_io^)
+    body_no_io^.abort()
+    parts_no_io._app_states = Optional(
+        Pointer(to=slots)
+        .unsafe_mut_cast[False]()
+        .unsafe_origin_cast[ImmUntrackedOrigin]()
+    )
+    var fail_closed = False
+    var fail_status = StatusCode.OK
+    var fail_code = WebErrorCode.BAD_REQUEST
+    try:
+        _ = MojnJwtClaims[_OidcMojnClaims].from_request_parts(parts_no_io)
+    except rej:
+        fail_status = rej.status
+        fail_code = rej.code
+        fail_closed = True
+    assert_true(fail_closed)
+    assert_equal(fail_status, StatusCode.INTERNAL_SERVER_ERROR)
+    assert_equal(fail_code, WebErrorCode.INTERNAL)
+    _ = slots^
+    _ = ring2^
 
 
 def main() raises:

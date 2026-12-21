@@ -1,6 +1,8 @@
 """Comprehensive crypto KAT, Wycheproof Ed25519 malleability, auth, JWT, and session tests."""
 
 from std.collections import Array, List, Span
+from std.memory import MutOpaquePointer, Pointer
+from std.reflection import reflect
 from std.testing import TestSuite, assert_equal, assert_false, assert_true
 
 from perno import Duration, FiberIo, StopToken, sim_run
@@ -24,12 +26,16 @@ from perno_web import (
     Cookies,
     Json,
     Rejection,
+    RequestIdLayer,
+    RequestParts,
     Router,
     SameSite,
+    SecurityHeadersLayer,
     State,
     WebContext,
     WebErrorCode,
 )
+from perno_web.extract import _TypeStateSlot, _type_fnv1a_64
 from perno_web._crypto import (
     SecretKey32,
     base64url_decode,
@@ -1019,6 +1025,308 @@ def test_session_layer_dst_ttl_regen_destroy_and_lru() raises:
     var res = sim_run(_entry, seed=303, strict_fds=True)
     assert_true(res.value)
     assert_true(res.zero_leaks)
+
+
+def _noop_test_state_drop(p: MutOpaquePointer[MutUntrackedOrigin]):
+    _ = p
+
+
+@fieldwise_init
+struct _UserClaimsWithIat(Defaultable, Deinitable, Movable, Send):
+    var sub: String
+    var iss: String
+    var aud: String
+    var exp: Int64
+    var nbf: Int64
+    var iat: Int64
+
+    def __init__(out self):
+        self.sub = String()
+        self.iss = String()
+        self.aud = String()
+        self.exp = 0
+        self.nbf = 0
+        self.iat = 0
+
+
+def test_jwt_layered_routes_exp_nbf_iat_dst() raises:
+    """Regression for P0-2: JWT `exp`/`nbf`/`iat` enforced on Router.layer, App.layer, and nested sub.layer routes.
+    """
+
+    def _entry(mut io: FiberIo[SimProactor]) raises -> Bool:
+        _set_sim_wall_secs(io, 1_700_000_500)
+
+        var secret = "layered-jwt-hs256-secret-key-at-least-32-bytes!!"
+        var val_cfg = JwtValidationConfig(
+            allow_hs256=True,
+            require_exp=True,
+            validate_nbf=True,
+            validate_iat=True,
+            leeway_secs=5,
+            expected_iss=Optional(String("perno-auth")),
+            expected_aud=Optional(String("api-v2")),
+        )
+        var ring = JwtKeyRing.hs256(secret.as_bytes(), kid="k1", config=val_cfg)
+        var signer = JwtSigner.hs256(secret.as_bytes(), kid="k1")
+
+        def _h_verified(var jwt: VerifiedJwt) -> String:
+            try:
+                var c = jwt.decode_claims[_UserClaimsWithIat]()
+                return String("vj:", c.sub)
+            except:
+                return String("decode-err")
+
+        def _h_auth(var auth: JwtAuth[_UserClaimsWithIat]) -> String:
+            return String("auth:", auth.claims.sub)
+
+        # 1. Router.layer(...) route
+        var base_router = Router()
+        base_router.get("/router-layered", _h_verified)
+        base_router.layer(SecurityHeadersLayer())
+
+        # 2. Nested sub-router with sub.layer(...)
+        var sub_router = Router()
+        sub_router.get("/sub-verified", _h_verified)
+        sub_router.get("/sub-auth", _h_auth)
+        sub_router.layer(SecurityHeadersLayer())
+
+        # 3. App wrapping base_router + nested sub_router + App.layer(...)
+        var app = App(base_router^)
+        app.with_state(ring.copy())
+        app.nest("/nested", sub_router^)
+        app.get("/app-layered", _h_verified)
+        app.layer(RequestIdLayer())
+
+        var svc = app^.into_service()
+        var tok = StopToken()
+
+        var valid_jwt = signer.sign(
+            _UserClaimsWithIat(
+                sub=String("alice"),
+                iss=String("perno-auth"),
+                aud=String("api-v2"),
+                exp=1_700_000_600,
+                nbf=1_700_000_000,
+                iat=1_700_000_400,
+            )
+        )
+        var expired_jwt = signer.sign(
+            _UserClaimsWithIat(
+                sub=String("alice"),
+                iss=String("perno-auth"),
+                aud=String("api-v2"),
+                exp=1_700_000_400,
+                nbf=1_700_000_000,
+                iat=1_700_000_300,
+            )
+        )
+        var future_iat_jwt = signer.sign(
+            _UserClaimsWithIat(
+                sub=String("alice"),
+                iss=String("perno-auth"),
+                aud=String("api-v2"),
+                exp=1_700_000_900,
+                nbf=1_700_000_000,
+                iat=1_700_000_600,
+            )
+        )
+
+        var paths: Array[StaticString, 4] = [
+            "/router-layered",
+            "/nested/sub-verified",
+            "/nested/sub-auth",
+            "/app-layered",
+        ]
+        var expected_bodies: Array[StaticString, 4] = [
+            "vj:alice",
+            "vj:alice",
+            "auth:alice",
+            "vj:alice",
+        ]
+
+        # At t=1_700_000_500: valid JWT (with validate_iat=True) succeeds; expired & future-iat fail 401.
+        for i in range(4):
+            var req_ok = Request(
+                Method.GET, Uri.parse(Bytes.from_static(paths[i]))
+            )
+            req_ok.headers.append(
+                HeaderId.AUTHORIZATION,
+                Bytes.copy_from(String("Bearer ", valid_jwt).as_bytes()),
+            )
+            var resp_ok = svc.call(io, req_ok^, tok)
+            assert_equal(resp_ok.status, StatusCode.OK)
+            assert_true(Bool(resp_ok.headers.get("x-request-id")))
+            if i < 3:
+                assert_true(Bool(resp_ok.headers.get("x-content-type-options")))
+            assert_equal(
+                String(
+                    unsafe_from_utf8=resp_ok.take_body().collect(io).as_span()
+                ),
+                String(expected_bodies[i]),
+            )
+
+            var req_exp = Request(
+                Method.GET, Uri.parse(Bytes.from_static(paths[i]))
+            )
+            req_exp.headers.append(
+                HeaderId.AUTHORIZATION,
+                Bytes.copy_from(String("Bearer ", expired_jwt).as_bytes()),
+            )
+            var resp_exp = svc.call(io, req_exp^, tok)
+            assert_equal(resp_exp.status, StatusCode.UNAUTHORIZED)
+            assert_true(
+                Bool(resp_exp.headers.get_span(HeaderId.WWW_AUTHENTICATE))
+            )
+            resp_exp.take_body().abort()
+
+            var req_iat = Request(
+                Method.GET, Uri.parse(Bytes.from_static(paths[i]))
+            )
+            req_iat.headers.append(
+                HeaderId.AUTHORIZATION,
+                Bytes.copy_from(String("Bearer ", future_iat_jwt).as_bytes()),
+            )
+            var resp_iat = svc.call(io, req_iat^, tok)
+            assert_equal(resp_iat.status, StatusCode.UNAUTHORIZED)
+            resp_iat.take_body().abort()
+
+        # Advance virtual wall clock past exp + leeway (110s -> t=1_700_000_610):
+        # previously valid token must now be rejected with 401 on every layered route.
+        io.io_sleep_ns(UInt64(110) * UInt64(1_000_000_000))
+        for i in range(4):
+            var req_late = Request(
+                Method.GET, Uri.parse(Bytes.from_static(paths[i]))
+            )
+            req_late.headers.append(
+                HeaderId.AUTHORIZATION,
+                Bytes.copy_from(String("Bearer ", valid_jwt).as_bytes()),
+            )
+            var resp_late = svc.call(io, req_late^, tok)
+            assert_equal(resp_late.status, StatusCode.UNAUTHORIZED)
+            assert_true(
+                Bool(resp_late.headers.get_span(HeaderId.WWW_AUTHENTICATE))
+            )
+            resp_late.take_body().abort()
+
+        svc.on_shard_shutdown(io)
+        return True
+
+    var res = sim_run(_entry, seed=404, strict_fds=True)
+    assert_true(res.value)
+    assert_true(res.zero_leaks)
+
+
+def test_jwt_fail_closed_without_clock() raises:
+    """Verifies fail-closed rejection when RequestParts._io is None or wall_now_secs <= 0.
+    """
+    var secret = "fail-closed-jwt-hs256-secret-key-32-bytes-long!"
+    var ring = JwtKeyRing.hs256(
+        secret.as_bytes(),
+        kid="k1",
+        config=JwtValidationConfig(
+            allow_hs256=True,
+            require_exp=True,
+            validate_nbf=True,
+            validate_iat=True,
+            leeway_secs=5,
+        ),
+    )
+    var signer = JwtSigner.hs256(secret.as_bytes(), kid="k1")
+    var expired_tok = signer.sign_claims_json(
+        '{"sub":"u1","exp":1700000400,"nbf":1700000000,"iat":1700000300}'
+        .as_bytes()
+    )
+    var valid_tok = signer.sign_claims_json(
+        '{"sub":"u1","exp":1700000600,"nbf":1700000000,"iat":1700000400}'
+        .as_bytes()
+    )
+
+    # 1. Direct verify_token with wall_now_secs == 0 fails closed (500 INTERNAL)
+    var direct_failed = False
+    var direct_status = StatusCode.OK
+    var direct_code = WebErrorCode.BAD_REQUEST
+    try:
+        _ = ring.verify_token(expired_tok.as_bytes(), Int64(0))
+    except rej:
+        direct_status = rej.status
+        direct_code = rej.code
+        direct_failed = True
+    assert_true(direct_failed)
+    assert_equal(direct_status, StatusCode.INTERNAL_SERVER_ERROR)
+    assert_equal(direct_code, WebErrorCode.INTERNAL)
+
+    # 2. VerifiedJwt.from_request_parts with _io = None and _wall_now_ns = 0 fails closed
+    comptime tname = reflect[JwtKeyRing].name()
+    comptime thash = _type_fnv1a_64(tname)
+    var slots = List[_TypeStateSlot]()
+    slots.append(
+        _TypeStateSlot(
+            Pointer(to=ring)
+            .unsafe_bitcast[NoneType]()
+            .unsafe_origin_cast[MutUntrackedOrigin](),
+            thash,
+            tname,
+            _noop_test_state_drop,
+        )
+    )
+
+    var req = Request(Method.GET, Uri.parse(Bytes.from_static("/me")))
+    req.headers.append(
+        HeaderId.AUTHORIZATION,
+        Bytes.copy_from(String("Bearer ", expired_tok).as_bytes()),
+    )
+    var parts, body = RequestParts.from_request(req^)
+    body^.abort()
+    parts._app_states = Optional(
+        Pointer(to=slots)
+        .unsafe_mut_cast[False]()
+        .unsafe_origin_cast[ImmUntrackedOrigin]()
+    )
+    assert_equal(parts.wall_now_ns(), UInt64(0))
+    assert_false(Bool(parts.try_wall_now_ns()))
+
+    var no_io_failed = False
+    var no_io_status = StatusCode.OK
+    var no_io_code = WebErrorCode.BAD_REQUEST
+    try:
+        _ = VerifiedJwt.from_request_parts(parts)
+    except rej:
+        no_io_status = rej.status
+        no_io_code = rej.code
+        no_io_failed = True
+    assert_true(no_io_failed)
+    assert_equal(no_io_status, StatusCode.INTERNAL_SERVER_ERROR)
+    assert_equal(no_io_code, WebErrorCode.INTERNAL)
+
+    # 3. Once an explicit wall clock is set, expired token is rejected 401 and valid token succeeds
+    parts._wall_now_ns = UInt64(1_700_000_500) * UInt64(1_000_000_000)
+    var exp_rej = False
+    var exp_st = StatusCode.OK
+    try:
+        _ = VerifiedJwt.from_request_parts(parts)
+    except rej:
+        exp_st = rej.status
+        exp_rej = True
+    assert_true(exp_rej)
+    assert_equal(exp_st, StatusCode.UNAUTHORIZED)
+
+    var req_ok = Request(Method.GET, Uri.parse(Bytes.from_static("/me")))
+    req_ok.headers.append(
+        HeaderId.AUTHORIZATION,
+        Bytes.copy_from(String("Bearer ", valid_tok).as_bytes()),
+    )
+    var parts_ok, body_ok = RequestParts.from_request(req_ok^)
+    body_ok^.abort()
+    parts_ok._app_states = Optional(
+        Pointer(to=slots)
+        .unsafe_mut_cast[False]()
+        .unsafe_origin_cast[ImmUntrackedOrigin]()
+    )
+    parts_ok._wall_now_ns = UInt64(1_700_000_500) * UInt64(1_000_000_000)
+    var ok_jwt = VerifiedJwt.from_request_parts(parts_ok)
+    assert_equal(ok_jwt.header.kid.value(), "k1")
+    _ = slots^
+    _ = ring^
 
 
 def main() raises:

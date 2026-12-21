@@ -572,21 +572,31 @@ struct RequestParts(Deinitable, Movable):
         self._wall_now_ns = 0
 
     @inline(.always)
-    def wall_now_ns(mut self) -> UInt64:
-        """Returns wall-clock time in nanoseconds from the request's `Io` (`SimProactor` DST safe).
+    def try_wall_now_ns(mut self) -> Optional[UInt64]:
+        """Returns wall-clock time in nanoseconds from `_wall_now_ns` or `_io` (`SimProactor` DST safe), or `None` when unavailable.
         """
         if self._wall_now_ns != 0:
-            return self._wall_now_ns
-        if self._io:
-            return self._io.value().io_wall_now_ns()
-        return 0
+            return Optional(self._wall_now_ns)
+        if case .some(ref io) = self._io:
+            var wio = io.copy()
+            var now = wio.io_wall_now_ns()
+            if now != 0:
+                return Optional(now)
+        return None
+
+    @inline(.always)
+    def wall_now_ns(mut self) -> UInt64:
+        """Returns wall-clock time in nanoseconds from the request's `Io` (`SimProactor` DST safe), or `0` when unavailable.
+        """
+        return self.try_wall_now_ns().or_else(0)
 
     @inline(.always)
     def mono_now_ns(mut self) -> UInt64:
         """Returns monotonic time in nanoseconds from the request's `Io` (`SimProactor` DST safe).
         """
-        if self._io:
-            return self._io.value().io_now_ns()
+        if case .some(ref io) = self._io:
+            var wio = io.copy()
+            return wio.io_now_ns()
         return 0
 
     @inline(.always)
