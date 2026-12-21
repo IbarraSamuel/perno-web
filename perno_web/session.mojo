@@ -29,6 +29,7 @@ from perno.spi import (
     Sync,
     constant_time_eq,
     cpu_relax as _cpu_relax,
+    random_u64,
     secure_zero,
 )
 from perno_http import HeaderId, HttpError, Request, Response
@@ -587,40 +588,69 @@ trait SessionStore(Copyable & Deinitable & Send & Sync):
 
 struct _MemSessionEntry(Copyable, Deinitable, Movable):
     var id: String
+    var id_hash: UInt64
     var data: SessionData
     var expires_at_ns: UInt64
-    var last_access_seq: UInt64
+    var prev: Int
+    var next: Int
+    var active: Bool
+    var next_free: Int
 
     def __init__(
         out self,
         var id: String,
+        id_hash: UInt64,
         var data: SessionData,
         expires_at_ns: UInt64,
-        last_access_seq: UInt64,
     ):
         self.id = id^
+        self.id_hash = id_hash
         self.data = data^
         self.expires_at_ns = expires_at_ns
-        self.last_access_seq = last_access_seq
+        self.prev = -1
+        self.next = -1
+        self.active = True
+        self.next_free = -1
 
     def __init__(out self, *, copy: Self):
         self.id = copy.id
+        self.id_hash = copy.id_hash
         self.data = copy.data.copy()
         self.expires_at_ns = copy.expires_at_ns
-        self.last_access_seq = copy.last_access_seq
+        self.prev = copy.prev
+        self.next = copy.next
+        self.active = copy.active
+        self.next_free = copy.next_free
+
+
+comptime _MEM_INDEX_EMPTY: Int = -1
+comptime _MEM_INDEX_TOMBSTONE: Int = -2
 
 
 struct _MemSessionShard(Defaultable, Deinitable, not Movable):
+    """O(1) hash-indexed + O(1) doubly-linked LRU session bucket guarded by a spinlock.
+    """
+
     var lock: Atomic[UInt8]
-    var seq: UInt64
     var max_entries: Int
+    var count: Int
+    var head: Int
+    var tail: Int
+    var free_head: Int
     var entries: List[_MemSessionEntry]
+    var index: List[Int]
+    var index_tombstones: Int
 
     def __init__(out self):
         self.lock = Atomic[UInt8](0)
-        self.seq = 0
         self.max_entries = 6250
+        self.count = 0
+        self.head = -1
+        self.tail = -1
+        self.free_head = -1
         self.entries = List[_MemSessionEntry]()
+        self.index = List[Int]()
+        self.index_tombstones = 0
 
     @inline(.always)
     def acquire(mut self):
@@ -637,32 +667,227 @@ struct _MemSessionShard(Defaultable, Deinitable, not Movable):
     def release(mut self):
         self.lock.store[ordering=Ordering.release](UInt8(0))
 
-    def _evict_expired_or_lru(mut self, now_ns: UInt64):
-        # First sweep expired entries.
-        var i = 0
-        while i < len(self.entries):
-            if self.entries[i].expires_at_ns <= now_ns:
-                var last = len(self.entries) - 1
-                if i != last:
-                    self.entries[i] = self.entries[last].copy()
-                _ = self.entries.pop()
-            else:
-                i += 1
-        # If still at cap, evict least-recently-used entry.
-        while len(self.entries) >= self.max_entries and len(self.entries) > 0:
-            var lru_idx = 0
-            var min_seq = self.entries[0].last_access_seq
-            for j in range(1, len(self.entries)):
-                if self.entries[j].last_access_seq < min_seq:
-                    min_seq = self.entries[j].last_access_seq
-                    lru_idx = j
-            var last = len(self.entries) - 1
-            if lru_idx != last:
-                self.entries[lru_idx] = self.entries[last].copy()
-            _ = self.entries.pop()
+    @inline(.always)
+    def _lru_unlink(mut self, idx: Int):
+        var p = self.entries[idx].prev
+        var n = self.entries[idx].next
+        if p >= 0:
+            self.entries[p].next = n
+        else:
+            self.head = n
+        if n >= 0:
+            self.entries[n].prev = p
+        else:
+            self.tail = p
+        self.entries[idx].prev = -1
+        self.entries[idx].next = -1
+
+    @inline(.always)
+    def _lru_push_front(mut self, idx: Int):
+        var old_head = self.head
+        self.entries[idx].prev = -1
+        self.entries[idx].next = old_head
+        if old_head >= 0:
+            self.entries[old_head].prev = idx
+        else:
+            self.tail = idx
+        self.head = idx
+
+    @inline(.always)
+    def _lru_move_front(mut self, idx: Int):
+        if self.head == idx:
+            return
+        self._lru_unlink(idx)
+        self._lru_push_front(idx)
+
+    def _rehash(mut self, new_cap: Int):
+        var cap = 16
+        while cap < new_cap:
+            cap <<= 1
+        var tbl = List[Int](capacity=cap)
+        tbl.resize(cap, _MEM_INDEX_EMPTY)
+        var mask = UInt64(cap - 1)
+        var cur = self.head
+        while cur >= 0:
+            var slot = Int(self.entries[cur].id_hash & mask)
+            while tbl[slot] != _MEM_INDEX_EMPTY:
+                slot = (slot + 1) & Int(mask)
+            tbl[slot] = cur
+            cur = self.entries[cur].next
+        self.index = tbl^
+        self.index_tombstones = 0
+
+    def _ensure_index_capacity(mut self):
+        var cap = len(self.index)
+        if cap == 0:
+            self._rehash(32)
+            return
+        if (self.count + self.index_tombstones + 1) * 10 >= cap * 7:
+            var next_cap = cap * 2 if (self.count * 2 >= cap) else cap
+            self._rehash(next_cap)
+
+    def _find_entry_and_slot(
+        self, id_bytes: Span[UInt8, _], id_hash: UInt64
+    ) -> Tuple[Int, Int]:
+        var cap = len(self.index)
+        if cap == 0:
+            return (-1, -1)
+        var mask = UInt64(cap - 1)
+        var slot = Int(id_hash & mask)
+        for _ in range(cap):
+            var idx = self.index[slot]
+            if idx == _MEM_INDEX_EMPTY:
+                return (-1, -1)
+            if idx >= 0:
+                ref e = self.entries[idx]
+                if e.id_hash == id_hash and constant_time_eq(
+                    e.id.as_bytes(), id_bytes
+                ):
+                    return (idx, slot)
+            slot = (slot + 1) & Int(mask)
+        return (-1, -1)
+
+    def _index_insert(mut self, idx: Int, id_hash: UInt64):
+        self._ensure_index_capacity()
+        var cap = len(self.index)
+        var mask = UInt64(cap - 1)
+        var slot = Int(id_hash & mask)
+        var first_tomb = -1
+        for _ in range(cap):
+            var v = self.index[slot]
+            if v == _MEM_INDEX_EMPTY:
+                var target = first_tomb if first_tomb >= 0 else slot
+                if first_tomb >= 0:
+                    self.index_tombstones -= 1
+                self.index[target] = idx
+                return
+            if v == _MEM_INDEX_TOMBSTONE and first_tomb < 0:
+                first_tomb = slot
+            slot = (slot + 1) & Int(mask)
+
+    def _remove_entry(mut self, idx: Int, index_slot: Int):
+        self._lru_unlink(idx)
+        if index_slot >= 0 and index_slot < len(self.index):
+            self.index[index_slot] = _MEM_INDEX_TOMBSTONE
+            self.index_tombstones += 1
+        else:
+            var cap = len(self.index)
+            if cap > 0:
+                var mask = UInt64(cap - 1)
+                var slot = Int(self.entries[idx].id_hash & mask)
+                for _ in range(cap):
+                    var v = self.index[slot]
+                    if v == _MEM_INDEX_EMPTY:
+                        break
+                    if v == idx:
+                        self.index[slot] = _MEM_INDEX_TOMBSTONE
+                        self.index_tombstones += 1
+                        break
+                    slot = (slot + 1) & Int(mask)
+        self.entries[idx].id = String()
+        self.entries[idx].data.clear()
+        self.entries[idx].active = False
+        self.entries[idx].next_free = self.free_head
+        self.free_head = idx
+        self.count -= 1
+        var cap = len(self.index)
+        if cap > 0 and self.index_tombstones * 4 > cap:
+            var target = cap if self.count * 2 >= cap else (cap // 2)
+            if target < 32:
+                target = 32
+            self._rehash(target)
+
+    def _evict_one_expired_or_lru(mut self, now_ns: UInt64):
+        # Bounded O(1) scan of up to 4 LRU-tail nodes to prefer evicting expired entries first.
+        var cur = self.tail
+        var inspected = 0
+        while cur >= 0 and inspected < 4:
+            var prev_node = self.entries[cur].prev
+            if self.entries[cur].expires_at_ns <= now_ns:
+                self._remove_entry(cur, -1)
+                return
+            cur = prev_node
+            inspected += 1
+        if self.tail >= 0:
+            self._remove_entry(self.tail, -1)
 
 
 comptime _MEM_SESSION_BUCKETS: Int = 16
+
+
+@inline(.always)
+def _sess_rotl64(v: UInt64, b: UInt64) -> UInt64:
+    return (v << b) | (v >> (UInt64(64) - b))
+
+
+@inline(.always)
+def _sess_sipround(
+    mut v0: UInt64, mut v1: UInt64, mut v2: UInt64, mut v3: UInt64
+):
+    v0 += v1
+    v1 = _sess_rotl64(v1, 13)
+    v1 ^= v0
+    v0 = _sess_rotl64(v0, 32)
+    v2 += v3
+    v3 = _sess_rotl64(v3, 16)
+    v3 ^= v2
+    v0 += v3
+    v3 = _sess_rotl64(v3, 21)
+    v3 ^= v0
+    v2 += v1
+    v1 = _sess_rotl64(v1, 17)
+    v1 ^= v2
+    v2 = _sess_rotl64(v2, 32)
+
+
+@inline(.always)
+def _session_siphash13(k0: UInt64, k1: UInt64, id: Span[UInt8, _]) -> UInt64:
+    """Keyed SipHash-1-3 over `id` (prevents bucket-pinning & hash-flooding DoS).
+    """
+    var v0 = UInt64(0x736F6D6570736575) ^ k0
+    var v1 = UInt64(0x646F72616E646F6D) ^ k1
+    var v2 = UInt64(0x6C7967656E657261) ^ k0
+    var v3 = UInt64(0x7465646279746573) ^ k1
+    var n = len(id)
+    var i = 0
+    while i + 8 <= n:
+        var m = (
+            UInt64(id[i])
+            | (UInt64(id[i + 1]) << 8)
+            | (UInt64(id[i + 2]) << 16)
+            | (UInt64(id[i + 3]) << 24)
+            | (UInt64(id[i + 4]) << 32)
+            | (UInt64(id[i + 5]) << 40)
+            | (UInt64(id[i + 6]) << 48)
+            | (UInt64(id[i + 7]) << 56)
+        )
+        v3 ^= m
+        _sess_sipround(v0, v1, v2, v3)
+        v0 ^= m
+        i += 8
+    var b = UInt64(n & 0xFF) << 56
+    var rem = n - i
+    for j in range(rem):
+        b |= UInt64(id[i + j]) << UInt64(j * 8)
+    v3 ^= b
+    _sess_sipround(v0, v1, v2, v3)
+    v0 ^= b
+    v2 ^= UInt64(0xFF)
+    _sess_sipround(v0, v1, v2, v3)
+    _sess_sipround(v0, v1, v2, v3)
+    _sess_sipround(v0, v1, v2, v3)
+    return v0 ^ v1 ^ v2 ^ v3
+
+
+def _session_random_hash_key() -> Tuple[UInt64, UInt64]:
+    var k0 = UInt64(0x5045524E4F534530)
+    var k1 = UInt64(0x5045524E4F534531)
+    try:
+        k0 = random_u64()
+        k1 = random_u64()
+    except:
+        pass
+    return (k0, k1)
 
 
 struct _InMemorySessionStoreInner(Defaultable, Deinitable, not Movable):
@@ -670,6 +895,8 @@ struct _InMemorySessionStoreInner(Defaultable, Deinitable, not Movable):
     var max_sessions: Int
     var max_session_bytes: Int
     var active_buckets: Int
+    var hash_k0: UInt64
+    var hash_k1: UInt64
     var shards: MutPointer[_MemSessionShard, MutUntrackedOrigin]
 
     def __init__(out self):
@@ -677,6 +904,9 @@ struct _InMemorySessionStoreInner(Defaultable, Deinitable, not Movable):
         self.max_sessions = SESSION_DEFAULT_MAX_SESSIONS
         self.max_session_bytes = SESSION_DEFAULT_MAX_BYTES
         self.active_buckets = _MEM_SESSION_BUCKETS
+        var k0, k1 = _session_random_hash_key()
+        self.hash_k0 = k0
+        self.hash_k1 = k1
         var a = alloc(Layout[_MemSessionShard](length=_MEM_SESSION_BUCKETS))
         var p = a^.unsafe_leak()
         for i in range(_MEM_SESSION_BUCKETS):
@@ -699,16 +929,18 @@ struct _InMemorySessionStoreInner(Defaultable, Deinitable, not Movable):
 
 
 @inline(.always)
-def _session_bucket_hash(id: Span[UInt8, _], active_buckets: Int) -> Int:
-    var h: UInt64 = 14695981039346656037
-    for i in range(len(id)):
-        h ^= UInt64(id[i])
-        h *= 1099511628211
-    return Int(h % UInt64(active_buckets))
+def _session_bucket_and_hash(
+    k0: UInt64, k1: UInt64, id: Span[UInt8, _], active_buckets: Int
+) -> Tuple[Int, UInt64]:
+    var h = _session_siphash13(k0, k1, id)
+    var bidx = Int(h % UInt64(active_buckets))
+    # Decorrelate per-bucket index hash from bucket selection bits.
+    var h_entry = (h >> 4) ^ (h * UInt64(0x9E3779B97F4A7C15))
+    return (bidx, h_entry)
 
 
 struct InMemorySessionStore(SessionStore):
-    """Thread-safe (`Send + Sync`), TSan-clean sharded in-memory `SessionStore` with DST TTL and LRU cap.
+    """Thread-safe (`Send + Sync`), TSan-clean sharded in-memory `SessionStore` with O(1) hash+LRU and seeded hashing.
     """
 
     var _ptr: MutPointer[_InMemorySessionStoreInner, MutUntrackedOrigin]
@@ -773,7 +1005,7 @@ struct InMemorySessionStore(SessionStore):
         for b in range(_MEM_SESSION_BUCKETS):
             ref sh = self._ptr[].shards.unsafe_offset(b)[]
             sh.acquire()
-            total += len(sh.entries)
+            total += sh.count
             sh.release()
         return total
 
@@ -784,25 +1016,23 @@ struct InMemorySessionStore(SessionStore):
     ) raises WebError -> Optional[SessionData]:
         _ = stop_token
         var now_ns = io.io_now_ns()
-        var bidx = _session_bucket_hash(
-            session_id.as_bytes(), self._ptr[].active_buckets
+        var id_bytes = session_id.as_bytes()
+        var bidx, id_hash = _session_bucket_and_hash(
+            self._ptr[].hash_k0,
+            self._ptr[].hash_k1,
+            id_bytes,
+            self._ptr[].active_buckets,
         )
         ref sh = self._ptr[].shards.unsafe_offset(bidx)[]
         sh.acquire()
         var found: Optional[SessionData] = None
-        var id_bytes = session_id.as_bytes()
-        for i in range(len(sh.entries)):
-            if constant_time_eq(sh.entries[i].id.as_bytes(), id_bytes):
-                if sh.entries[i].expires_at_ns <= now_ns:
-                    var last = len(sh.entries) - 1
-                    if i != last:
-                        sh.entries[i] = sh.entries[last].copy()
-                    _ = sh.entries.pop()
-                else:
-                    sh.seq += 1
-                    sh.entries[i].last_access_seq = sh.seq
-                    found = Optional(sh.entries[i].data.copy())
-                break
+        var idx, slot = sh._find_entry_and_slot(id_bytes, id_hash)
+        if idx >= 0:
+            if sh.entries[idx].expires_at_ns <= now_ns:
+                sh._remove_entry(idx, slot)
+            else:
+                sh._lru_move_front(idx)
+                found = Optional(sh.entries[idx].data.copy())
         sh.release()
         return found^
 
@@ -824,30 +1054,40 @@ struct InMemorySessionStore(SessionStore):
             )
         var now_ns = io.io_now_ns()
         var exp_ns = now_ns + ttl.as_ns()
-        var bidx = _session_bucket_hash(
-            session_id.as_bytes(), self._ptr[].active_buckets
+        var id_bytes = session_id.as_bytes()
+        var bidx, id_hash = _session_bucket_and_hash(
+            self._ptr[].hash_k0,
+            self._ptr[].hash_k1,
+            id_bytes,
+            self._ptr[].active_buckets,
         )
         ref sh = self._ptr[].shards.unsafe_offset(bidx)[]
         sh.acquire()
-        sh.seq += 1
-        var cur_seq = sh.seq
-        var id_bytes = session_id.as_bytes()
-        var updated = False
-        for i in range(len(sh.entries)):
-            if constant_time_eq(sh.entries[i].id.as_bytes(), id_bytes):
-                sh.entries[i].data = data.copy()
-                sh.entries[i].expires_at_ns = exp_ns
-                sh.entries[i].last_access_seq = cur_seq
-                updated = True
-                break
-        if not updated:
-            if len(sh.entries) >= sh.max_entries:
-                sh._evict_expired_or_lru(now_ns)
-            sh.entries.append(
-                _MemSessionEntry(
-                    String(session_id), data.copy(), exp_ns, cur_seq
+        var idx, _ = sh._find_entry_and_slot(id_bytes, id_hash)
+        if idx >= 0:
+            sh.entries[idx].data = data.copy()
+            sh.entries[idx].expires_at_ns = exp_ns
+            sh._lru_move_front(idx)
+        elif sh.max_entries > 0:
+            while sh.count >= sh.max_entries:
+                sh._evict_one_expired_or_lru(now_ns)
+            var new_idx: Int
+            if sh.free_head >= 0:
+                new_idx = sh.free_head
+                sh.free_head = sh.entries[new_idx].next_free
+                sh.entries[new_idx] = _MemSessionEntry(
+                    String(session_id), id_hash, data.copy(), exp_ns
                 )
-            )
+            else:
+                new_idx = len(sh.entries)
+                sh.entries.append(
+                    _MemSessionEntry(
+                        String(session_id), id_hash, data.copy(), exp_ns
+                    )
+                )
+            sh._lru_push_front(new_idx)
+            sh._index_insert(new_idx, id_hash)
+            sh.count += 1
         sh.release()
 
     def delete[
@@ -857,19 +1097,18 @@ struct InMemorySessionStore(SessionStore):
     ) raises WebError:
         _ = io
         _ = stop_token
-        var bidx = _session_bucket_hash(
-            session_id.as_bytes(), self._ptr[].active_buckets
+        var id_bytes = session_id.as_bytes()
+        var bidx, id_hash = _session_bucket_and_hash(
+            self._ptr[].hash_k0,
+            self._ptr[].hash_k1,
+            id_bytes,
+            self._ptr[].active_buckets,
         )
         ref sh = self._ptr[].shards.unsafe_offset(bidx)[]
         sh.acquire()
-        var id_bytes = session_id.as_bytes()
-        for i in range(len(sh.entries)):
-            if constant_time_eq(sh.entries[i].id.as_bytes(), id_bytes):
-                var last = len(sh.entries) - 1
-                if i != last:
-                    sh.entries[i] = sh.entries[last].copy()
-                _ = sh.entries.pop()
-                break
+        var idx, slot = sh._find_entry_and_slot(id_bytes, id_hash)
+        if idx >= 0:
+            sh._remove_entry(idx, slot)
         sh.release()
 
 

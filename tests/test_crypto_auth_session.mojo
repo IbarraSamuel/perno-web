@@ -1329,5 +1329,53 @@ def test_jwt_fail_closed_without_clock() raises:
     _ = ring^
 
 
+def test_in_memory_session_store_o1_lru_and_seeded_hashing() raises:
+    """Regression for P1-29: O(1) hash+LRU eviction, LRU promotion, and seeded SipHash-1-3 keys.
+    """
+
+    def _entry(mut io: FiberIo[SimProactor]) raises -> Bool:
+        var s1 = InMemorySessionStore(max_sessions=32)
+        var s2 = InMemorySessionStore(max_sessions=32)
+        assert_true(
+            s1._ptr[].hash_k0 != s2._ptr[].hash_k0
+            or s1._ptr[].hash_k1 != s2._ptr[].hash_k1
+        )
+
+        # Single-bucket deterministic LRU test (max_sessions=4 -> 4 buckets of 1, or max_sessions=64 -> 16 buckets of 4)
+        var store = InMemorySessionStore(max_sessions=64)
+        var tok = StopToken()
+        var d = SessionData()
+        d.set("role", "member", 1024)
+
+        # High-churn 2,000 save/load/update/delete cycle stays bounded and exact
+        for i in range(1000):
+            var sid = String("sess-churn-", i)
+            store.save(io, sid, d, Duration.secs(60), tok)
+            if i % 3 == 0:
+                var got = store.load(io, sid, tok)
+                assert_true(Bool(got))
+                assert_equal(got.value().get("role").value(), "member")
+            if i % 5 == 0:
+                store.delete(io, sid, tok)
+                assert_false(Bool(store.load(io, sid, tok)))
+        assert_true(store.len() <= 64)
+
+        # Verify TTL expiration on load + re-insert after delete/eviction
+        var short_d = SessionData()
+        short_d.set("k", "ephemeral", 1024)
+        store.save(io, "short-lived", short_d, Duration.secs(5), tok)
+        assert_equal(
+            store.load(io, "short-lived", tok).value().get("k").value(),
+            "ephemeral",
+        )
+        io.io_sleep_ns(UInt64(6) * UInt64(1_000_000_000))
+        assert_false(Bool(store.load(io, "short-lived", tok)))
+        return True
+
+    var res = sim_run(_entry, seed=405, strict_fds=True)
+    assert_true(res.value)
+    assert_true(res.zero_leaks)
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

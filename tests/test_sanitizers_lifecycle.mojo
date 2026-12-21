@@ -92,6 +92,12 @@ from perno_web.extract import WebIo
 from perno_web.metrics import MetricsRegistry
 from perno_web.middleware import LayeredMakeService
 from perno_web.scratch import LocalRc, ResponseScratchPool
+from perno_web.security import (
+    RateLimitAlgorithm,
+    RateLimitConfig,
+    RateLimitKeyKind,
+    RateLimitLayer,
+)
 from perno_web.server import serve_on_runtime
 from perno_web.session import InMemorySessionStore, SessionData
 from perno_web.spi import WS_OPCODE_TEXT, WsFrameCodec
@@ -788,6 +794,8 @@ struct _V02TsanArg(Deinitable, not Movable):
     var iters: Int
     var metrics: MetricsRegistry
     var store: InMemorySessionStore
+    var shared_rl: RateLimitLayer
+    var local_rl: RateLimitLayer
     var ok: Atomic[Int]
 
     def __init__(
@@ -796,11 +804,15 @@ struct _V02TsanArg(Deinitable, not Movable):
         iters: Int,
         metrics: MetricsRegistry,
         store: InMemorySessionStore,
+        shared_rl: RateLimitLayer,
+        local_rl: RateLimitLayer,
     ):
         self.shard_id = shard_id
         self.iters = iters
         self.metrics = metrics.copy()
         self.store = store.copy()
+        self.shared_rl = shared_rl.copy()
+        self.local_rl = local_rl.copy()
         self.ok = Atomic[Int](0)
 
 
@@ -818,20 +830,43 @@ def _v02_tsan_worker(
     except:
         pass
 
-    for i in range(iters):
-        arg[].metrics.record_match(sh)
-        arg[].metrics.record_response(sh, StatusCode.OK, UInt64((i + 1) * 1000))
-        if i % 8 == 0:
-            arg[].metrics.record_rate_limited(sh)
-            var prom = arg[].metrics.render_prometheus()
-            if len(prom) > 0:
-                _ = arg[].ok.fetch_add[ordering=Ordering.relaxed](1)
-        var sid = String("s-", sh, "-", i % 16)
-        try:
+    def _rl_ok() -> StaticString:
+        return "ok"
+
+    var app_s = App()
+    var app_l = App()
+    try:
+        app_s.get("/rl", _rl_ok)
+        app_l.get("/rl", _rl_ok)
+        var svc_shared = (
+            arg[].shared_rl.copy().layer_for_shard(app_s^.into_service(sh), sh)
+        )
+        var svc_local = (
+            arg[].local_rl.copy().layer_for_shard(app_l^.into_service(sh), sh)
+        )
+        var uri = Uri.parse(Bytes.from_static("/rl"))
+        for i in range(iters):
+            arg[].metrics.record_match(sh)
+            arg[].metrics.record_response(
+                sh, StatusCode.OK, UInt64((i + 1) * 1000)
+            )
+            if i % 8 == 0:
+                arg[].metrics.record_rate_limited(sh)
+                var prom = arg[].metrics.render_prometheus()
+                if len(prom) > 0:
+                    _ = arg[].ok.fetch_add[ordering=Ordering.relaxed](1)
+            var sid = String("s-", sh, "-", i % 16)
             arg[].store.save(io, sid, d, Duration.secs(60), tok)
             _ = arg[].store.load(io, sid, tok)
-        except:
-            pass
+
+            var r_sh = svc_shared.call(io, Request(Method.GET, uri.copy()), tok)
+            r_sh.take_body().abort()
+            var r_lo = svc_local.call(io, Request(Method.GET, uri.copy()), tok)
+            r_lo.take_body().abort()
+        svc_shared.on_shard_shutdown(io)
+        svc_local.on_shard_shutdown(io)
+    except:
+        pass
     _ = arg[].ok.fetch_add[ordering=Ordering.release](1)
     return arg_opaque
 
@@ -839,12 +874,32 @@ def _v02_tsan_worker(
 def test_v02_multishard_tsan_metrics_and_sessions() raises:
     var metrics = MetricsRegistry()
     var store = InMemorySessionStore(max_sessions=64)
+    var shared_rl = RateLimitLayer(
+        RateLimitConfig(
+            rate_per_sec=1000.0,
+            burst=1000,
+            algorithm=RateLimitAlgorithm.GCRA,
+            key_kind=RateLimitKeyKind.GLOBAL,
+            max_entries=128,
+            shared_across_shards=True,
+        )
+    )
+    var local_rl = RateLimitLayer(
+        RateLimitConfig(
+            rate_per_sec=1000.0,
+            burst=1000,
+            algorithm=RateLimitAlgorithm.GCRA,
+            key_kind=RateLimitKeyKind.GLOBAL,
+            max_entries=128,
+            shared_across_shards=False,
+        )
+    )
     var iters = 64
 
-    var a0 = _V02TsanArg(0, iters, metrics, store)
-    var a1 = _V02TsanArg(1, iters, metrics, store)
-    var a2 = _V02TsanArg(2, iters, metrics, store)
-    var a3 = _V02TsanArg(3, iters, metrics, store)
+    var a0 = _V02TsanArg(0, iters, metrics, store, shared_rl, local_rl)
+    var a1 = _V02TsanArg(1, iters, metrics, store, shared_rl, local_rl)
+    var a2 = _V02TsanArg(2, iters, metrics, store, shared_rl, local_rl)
+    var a3 = _V02TsanArg(3, iters, metrics, store, shared_rl, local_rl)
 
     var t0 = Thread.spawn(
         _v02_tsan_worker,

@@ -11,6 +11,7 @@ from perno.io.traits import EagerIo, Io, IoGroup
 from perno.proactor import SimProactor
 from perno.service import Service
 from perno_http import (
+    ArcConnectionInfo,
     Body,
     BodyChannel,
     DateCache,
@@ -23,6 +24,7 @@ from perno_http import (
     Uri,
     Version,
 )
+from perno_tls import TlsConnectionInfo, TlsVersion
 from perno_http.spi import H2ExtendedConnectProtocol
 from perno_ws import WsHeartbeatConfig
 from perno_web.error import WebErrorCode
@@ -686,6 +688,14 @@ def test_ws_simd_masking_all_lengths_and_buffer_reuse() raises:
 def test_ws_rfc8441_h2_extended_connect_permessage_deflate_and_heartbeat() raises:
     def _entry(mut io: FiberIo[SimProactor]) raises -> Bool:
         def _h2_ws_echo(mut wio: WebIo, var ws: WebSocket) raises:
+            # Regression for P1-28: H2 Extended CONNECT must preserve `parts.connection_info` (peer/local/TLS).
+            assert_true(ws.is_h2())
+            assert_true(ws.is_tls())
+            var peer_tag = String("none")
+            if case .some(ref tr) = ws._stream:
+                if case .some(ref h2s) = tr._h2:
+                    if case .some(ref ci) = h2s.connection_info():
+                        peer_tag = String(ci.peer_addr())
             var hb = WsHeartbeat.start(
                 wio,
                 WsHeartbeatConfig(
@@ -699,7 +709,9 @@ def test_ws_rfc8441_h2_extended_connect_permessage_deflate_and_heartbeat() raise
                     break
                 var msg = msg_opt.unsafe_take()
                 if msg.is_text():
-                    ws.send_text(wio, String("h2:", msg.as_text()))
+                    ws.send_text(
+                        wio, String("h2:", msg.as_text(), "|", peer_tag)
+                    )
                 elif msg.is_close():
                     break
 
@@ -724,6 +736,24 @@ def test_ws_rfc8441_h2_extended_connect_permessage_deflate_and_heartbeat() raise
             Uri.parse(Bytes.from_static("/ws-h2")),
             version=Version.HTTP_2_0,
             body=req_body^,
+        )
+        var h2_tls = TlsConnectionInfo(
+            TlsVersion.TLS_1_3,
+            String("TLS_AES_256_GCM_SHA384"),
+            Optional(String("h2")),
+            Optional(String("ws.example.test")),
+            False,
+            False,
+            None,
+            None,
+            None,
+        )
+        req.connection_info = Optional(
+            ArcConnectionInfo.create(
+                SockAddr.parse_ip("198.51.100.77", 54321),
+                SockAddr.parse_ip("127.0.0.1", 8443),
+                Optional(h2_tls^),
+            )
         )
         req.headers.append(HeaderId.SEC_WEBSOCKET_VERSION, "13")
         req.headers.append(
@@ -765,7 +795,7 @@ def test_ws_rfc8441_h2_extended_connect_permessage_deflate_and_heartbeat() raise
         assert_true(Bool(m1_opt))
         var m1 = m1_opt.unsafe_take()
         assert_true(m1.is_text())
-        assert_equal(m1.as_text(), "h2:rfc8441-hello")
+        assert_equal(m1.as_text(), "h2:rfc8441-hello|198.51.100.77:54321")
 
         svc.on_shard_shutdown(io)
         return True

@@ -43,6 +43,7 @@ from perno_web.openapi import (
     OpenApiSpec,
 )
 from perno_web.security import (
+    RATE_LIMIT_DEFAULT_MAX_ENTRIES,
     ClientIp,
     CsrfConfig,
     CsrfLayer,
@@ -54,6 +55,8 @@ from perno_web.security import (
     RateLimitLayer,
     TrustedProxyConfig,
     TrustedProxyLayer,
+    _RateLimitTable,
+    _rl_siphash13,
     resolve_client_ip,
     verify_csrf_form_token,
 )
@@ -921,6 +924,22 @@ def test_ndjson_pre_newline_413_and_timeout_layer_dst() raises:
     var res = sim_run(_entry, seed=406, strict_fds=True)
     assert_true(res.value)
     assert_true(res.zero_leaks)
+
+
+def test_rate_limit_default_cap_and_seeded_hashing() raises:
+    """Regression for P1-29: bounded default max_entries and per-table seeded SipHash-1-3.
+    """
+    assert_equal(RATE_LIMIT_DEFAULT_MAX_ENTRIES, 4_096)
+    var def_cfg = RateLimitConfig()
+    assert_equal(def_cfg.max_entries, 4_096)
+
+    var t1 = _RateLimitTable(64, 10.0, 5, RateLimitAlgorithm.GCRA)
+    var t2 = _RateLimitTable(64, 10.0, 5, RateLimitAlgorithm.GCRA)
+    assert_true(t1.hash_k0 != t2.hash_k0 or t1.hash_k1 != t2.hash_k1)
+    var k = "198.51.100.42".as_bytes()
+    var h1 = _rl_siphash13(t1.hash_k0, t1.hash_k1, k)
+    var h2 = _rl_siphash13(t2.hash_k0, t2.hash_k1, k)
+    assert_true(h1 != h2)
 
 
 def main() raises:

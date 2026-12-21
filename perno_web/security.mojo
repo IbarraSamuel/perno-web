@@ -4,7 +4,7 @@ Security & performance guarantees:
   - `TrustedProxyLayer`: default-deny `perno.io.CidrRange` allowlist, right-to-left
     RFC 7239 `Forwarded` / `X-Forwarded-For` peeling (`max_hops=8`), `::ffff:` unmapping.
   - `RateLimitLayer`: wraps `perno.resilience.{GcraRateLimiter, TokenBucket}.check(io.io_now_ns())`,
-    pre-allocated per-shard open-addressed LRU table (`max_entries=65_536`, `alloc_spy == 0`),
+    pre-allocated per-shard open-addressed LRU table (`max_entries=4_096`, seeded SipHash-1-3, `alloc_spy == 0`),
     `429` + `Retry-After` + `X-RateLimit-*`, optional TSan-clean cross-shard mode.
   - `CsrfLayer` + `CsrfToken`: zero-body-buffering on streaming/multipart requests,
     Fetch Metadata (`Sec-Fetch-Site`) + BREACH-safe XOR-masked HMAC double-submit cookie,
@@ -22,7 +22,7 @@ from std.memory import (
     alloc,
     dealloc,
 )
-from perno import SockAddr, StopToken
+from perno import LocalRc, SockAddr, StopToken
 from perno.bytes import Bytes, BytesMut
 from perno.io import CidrRange
 from perno.resilience import GcraRateLimiter, RateLimitDecision, TokenBucket
@@ -33,6 +33,7 @@ from perno.spi import (
     Sync,
     constant_time_eq,
     cpu_relax as _cpu_relax,
+    random_u64,
     secure_zero,
 )
 from perno_http import (
@@ -64,7 +65,7 @@ from perno_web.scratch import ResponseScratchPool
 
 
 comptime TRUSTED_PROXY_DEFAULT_MAX_HOPS: Int = 8
-comptime RATE_LIMIT_DEFAULT_MAX_ENTRIES: Int = 65_536
+comptime RATE_LIMIT_DEFAULT_MAX_ENTRIES: Int = 4_096
 comptime CSRF_DEFAULT_FORM_MAX_BYTES: Int = 64 * 1024
 comptime _CSRF_HKDF_INFO: StaticString = "perno-web-csrf-v1"
 
@@ -492,8 +493,11 @@ struct TrustedProxyService[S: Service](
             peer, is_tls, req.headers, self._config
         )
         if self._config.insert_extensions:
-            _ = req.extensions.insert(ClientIp(ip^))
-            _ = req.extensions.insert(OriginalProto(https))
+            var base_ip = peer.unmap_ipv4()
+            if ip != base_ip or req.extensions.contains[ClientIp]():
+                _ = req.extensions.insert(ClientIp(ip^))
+            if https != is_tls or req.extensions.contains[OriginalProto]():
+                _ = req.extensions.insert(OriginalProto(https))
 
     def call[
         I: Io
@@ -684,12 +688,78 @@ def _next_pow2_cap(n: Int) -> Int:
 
 
 @inline(.always)
-def _fnv1a_key(key: Span[UInt8, _]) -> UInt64:
-    var h: UInt64 = 14695981039346656037
-    for i in range(len(key)):
-        h ^= UInt64(key[i])
-        h *= 1099511628211
-    return h
+def _rl_rotl64(v: UInt64, b: UInt64) -> UInt64:
+    return (v << b) | (v >> (UInt64(64) - b))
+
+
+@inline(.always)
+def _rl_sipround(
+    mut v0: UInt64, mut v1: UInt64, mut v2: UInt64, mut v3: UInt64
+):
+    v0 += v1
+    v1 = _rl_rotl64(v1, 13)
+    v1 ^= v0
+    v0 = _rl_rotl64(v0, 32)
+    v2 += v3
+    v3 = _rl_rotl64(v3, 16)
+    v3 ^= v2
+    v0 += v3
+    v3 = _rl_rotl64(v3, 21)
+    v3 ^= v0
+    v2 += v1
+    v1 = _rl_rotl64(v1, 17)
+    v1 ^= v2
+    v2 = _rl_rotl64(v2, 32)
+
+
+@inline(.always)
+def _rl_siphash13(k0: UInt64, k1: UInt64, key: Span[UInt8, _]) -> UInt64:
+    """Keyed SipHash-1-3 over `key` (zero-alloc, DoS-resistant against collision flooding).
+    """
+    var v0 = UInt64(0x736F6D6570736575) ^ k0
+    var v1 = UInt64(0x646F72616E646F6D) ^ k1
+    var v2 = UInt64(0x6C7967656E657261) ^ k0
+    var v3 = UInt64(0x7465646279746573) ^ k1
+    var n = len(key)
+    var i = 0
+    while i + 8 <= n:
+        var m = (
+            UInt64(key[i])
+            | (UInt64(key[i + 1]) << 8)
+            | (UInt64(key[i + 2]) << 16)
+            | (UInt64(key[i + 3]) << 24)
+            | (UInt64(key[i + 4]) << 32)
+            | (UInt64(key[i + 5]) << 40)
+            | (UInt64(key[i + 6]) << 48)
+            | (UInt64(key[i + 7]) << 56)
+        )
+        v3 ^= m
+        _rl_sipround(v0, v1, v2, v3)
+        v0 ^= m
+        i += 8
+    var b = UInt64(n & 0xFF) << 56
+    var rem = n - i
+    for j in range(rem):
+        b |= UInt64(key[i + j]) << UInt64(j * 8)
+    v3 ^= b
+    _rl_sipround(v0, v1, v2, v3)
+    v0 ^= b
+    v2 ^= UInt64(0xFF)
+    _rl_sipround(v0, v1, v2, v3)
+    _rl_sipround(v0, v1, v2, v3)
+    _rl_sipround(v0, v1, v2, v3)
+    return v0 ^ v1 ^ v2 ^ v3
+
+
+def _rl_random_hash_key() -> Tuple[UInt64, UInt64]:
+    var k0 = UInt64(0x5045524E4F524C30)
+    var k1 = UInt64(0x5045524E4F524C31)
+    try:
+        k0 = random_u64()
+        k1 = random_u64()
+    except:
+        pass
+    return (k0, k1)
 
 
 struct _RateLimitTable(Deinitable, not Movable):
@@ -700,6 +770,8 @@ struct _RateLimitTable(Deinitable, not Movable):
     var cap: Int
     var mask: UInt64
     var seq: UInt64
+    var hash_k0: UInt64
+    var hash_k1: UInt64
     var rate_per_sec: Float64
     var burst: Int
     var algorithm: RateLimitAlgorithm
@@ -711,16 +783,24 @@ struct _RateLimitTable(Deinitable, not Movable):
         rate_per_sec: Float64,
         burst: Int,
         algorithm: RateLimitAlgorithm,
+        hash_k0: UInt64 = 0,
+        hash_k1: UInt64 = 0,
     ):
         var cap = _next_pow2_cap(max_entries)
         var a = alloc(Layout[_RateLimitSlot](length=cap))
         var p = a^.unsafe_leak()
         for i in range(cap):
             p.unsafe_offset(i).unsafe_write(_RateLimitSlot())
+        var k0 = hash_k0
+        var k1 = hash_k1
+        if k0 == 0 and k1 == 0:
+            k0, k1 = _rl_random_hash_key()
         self.slots = p
         self.cap = cap
         self.mask = UInt64(cap - 1)
         self.seq = 0
+        self.hash_k0 = k0
+        self.hash_k1 = k1
         self.rate_per_sec = rate_per_sec
         self.burst = burst
         self.algorithm = algorithm
@@ -758,7 +838,7 @@ struct _RateLimitTable(Deinitable, not Movable):
         if klen > _RL_MAX_KEY_BYTES:
             klen = _RL_MAX_KEY_BYTES
         var trunc = key_sp.unsafe_subspan(offset=0, length=klen)
-        var h = _fnv1a_key(trunc)
+        var h = _rl_siphash13(self.hash_k0, self.hash_k1, trunc)
         self.seq += 1
         var cur_seq = self.seq
 
@@ -803,43 +883,45 @@ struct _RateLimitTable(Deinitable, not Movable):
 comptime _RL_SHARED_STRIPES: Int = 16
 
 
-struct _RateLimitStoreInner(Deinitable, not Movable):
+struct _SharedRateLimitStoreInner(Deinitable, not Movable):
     var refcount: Atomic[Int]
-    var is_shared: Bool
     var num_tables: Int
+    var stripe_k0: UInt64
+    var stripe_k1: UInt64
     var tables: MutPointer[_RateLimitTable, MutUntrackedOrigin]
-    var scratch: ResponseScratchPool
 
     def __init__(
         out self,
-        is_shared: Bool,
         max_entries: Int,
         rate_per_sec: Float64,
         burst: Int,
         algorithm: RateLimitAlgorithm,
     ):
         self.refcount = Atomic[Int](1)
-        self.is_shared = is_shared
-        self.num_tables = _RL_SHARED_STRIPES if is_shared else 1
+        self.num_tables = _RL_SHARED_STRIPES
+        var sk0, sk1 = _rl_random_hash_key()
+        self.stripe_k0 = sk0
+        self.stripe_k1 = sk1
         var per_table = (
-            (max_entries + _RL_SHARED_STRIPES - 1) // _RL_SHARED_STRIPES
-        ) if is_shared else max_entries
+            max_entries + _RL_SHARED_STRIPES - 1
+        ) // _RL_SHARED_STRIPES
         if per_table < 16:
             per_table = 16
         var a = alloc(Layout[_RateLimitTable](length=self.num_tables))
         var p = a^.unsafe_leak()
         for i in range(self.num_tables):
+            var tk0 = sk0 ^ (UInt64(i + 1) * UInt64(0x9E3779B97F4A7C15))
+            var tk1 = sk1 ^ (UInt64(i + 1) * UInt64(0xBF58476D1CE4E5B9))
 
             def _mk() {
-                per_table, rate_per_sec, burst, algorithm
+                per_table, rate_per_sec, burst, algorithm, tk0, tk1
             } -> _RateLimitTable:
                 return _RateLimitTable(
-                    per_table, rate_per_sec, burst, algorithm
+                    per_table, rate_per_sec, burst, algorithm, tk0, tk1
                 )
 
             p.unsafe_offset(i).unsafe_write(init_with=_mk)
         self.tables = p
-        self.scratch = ResponseScratchPool(slab_size=4096, ring_size=8)
 
     def __deinit__(deinit self):
         for i in range(self.num_tables):
@@ -852,25 +934,27 @@ struct _RateLimitStoreInner(Deinitable, not Movable):
         )
 
 
-struct _RateLimitStoreHandle(Copyable, Deinitable, Movable, Send):
-    var _ptr: MutPointer[_RateLimitStoreInner, MutUntrackedOrigin]
+struct _SharedRateLimitStore(Copyable, Deinitable, Movable, Send, Sync):
+    """Thread-safe (`Send + Sync`) striped rate-limit store with per-stripe spinlocks and seeded hashing.
+    """
+
+    var _ptr: MutPointer[_SharedRateLimitStoreInner, MutUntrackedOrigin]
 
     def __init__(
         out self,
-        is_shared: Bool,
         max_entries: Int,
         rate_per_sec: Float64,
         burst: Int,
         algorithm: RateLimitAlgorithm,
     ):
-        var a = alloc(Layout[_RateLimitStoreInner].single())
+        var a = alloc(Layout[_SharedRateLimitStoreInner].single())
         var p = a^.unsafe_leak()
 
         def _mk() {
-            is_shared, max_entries, rate_per_sec, burst, algorithm
-        } -> _RateLimitStoreInner:
-            return _RateLimitStoreInner(
-                is_shared, max_entries, rate_per_sec, burst, algorithm
+            max_entries, rate_per_sec, burst, algorithm
+        } -> _SharedRateLimitStoreInner:
+            return _SharedRateLimitStoreInner(
+                max_entries, rate_per_sec, burst, algorithm
             )
 
         p.unsafe_write(init_with=_mk)
@@ -891,23 +975,94 @@ struct _RateLimitStoreHandle(Copyable, Deinitable, Movable, Send):
             _ = self._ptr[].refcount.load[ordering=Ordering.acquire]()
             self._ptr.unsafe_deinit_pointee()
             dealloc(
-                Allocation[_RateLimitStoreInner](
+                Allocation[_SharedRateLimitStoreInner](
                     unsafe_owned_ptr=self._ptr,
-                    layout=Layout[_RateLimitStoreInner].single(),
+                    layout=Layout[_SharedRateLimitStoreInner].single(),
                 )
             )
 
     def check(
         self, key_sp: Span[UInt8, _], now_ns: UInt64
     ) -> RateLimitDecision:
-        if not self._ptr[].is_shared:
-            return self._ptr[].tables[].check_key(key_sp, now_ns)
-        var stripe = Int(_fnv1a_key(key_sp) & UInt64(_RL_SHARED_STRIPES - 1))
+        var sh = _rl_siphash13(
+            self._ptr[].stripe_k0, self._ptr[].stripe_k1, key_sp
+        )
+        var stripe = Int(sh & UInt64(_RL_SHARED_STRIPES - 1))
         ref tbl = self._ptr[].tables.unsafe_offset(stripe)[]
         tbl.acquire()
         var dec = tbl.check_key(key_sp, now_ns)
         tbl.release()
         return dec
+
+
+struct _LocalRateLimitStoreInner(Deinitable, not Movable):
+    var refcount: Int
+    var table: _RateLimitTable
+
+    def __init__(
+        out self,
+        max_entries: Int,
+        rate_per_sec: Float64,
+        burst: Int,
+        algorithm: RateLimitAlgorithm,
+    ):
+        self.refcount = 1
+        self.table = _RateLimitTable(
+            max_entries, rate_per_sec, burst, algorithm
+        )
+
+
+struct _LocalRateLimitStore(Copyable, Deinitable, Movable):
+    """Shard-local (`!Send`) lock-free rate-limit table handle with non-atomic refcounting.
+    """
+
+    var _ptr: MutPointer[_LocalRateLimitStoreInner, MutUntrackedOrigin]
+
+    def __init__(
+        out self,
+        max_entries: Int,
+        rate_per_sec: Float64,
+        burst: Int,
+        algorithm: RateLimitAlgorithm,
+    ):
+        var a = alloc(Layout[_LocalRateLimitStoreInner].single())
+        var p = a^.unsafe_leak()
+
+        def _mk() {
+            max_entries, rate_per_sec, burst, algorithm
+        } -> _LocalRateLimitStoreInner:
+            return _LocalRateLimitStoreInner(
+                max_entries, rate_per_sec, burst, algorithm
+            )
+
+        p.unsafe_write(init_with=_mk)
+        self._ptr = p
+
+    @inline(.always)
+    def __init__(out self, *, copy: Self):
+        copy._ptr[].refcount += 1
+        self._ptr = copy._ptr
+
+    @inline(.always)
+    def __init__(out self, *, deinit move: Self):
+        self._ptr = move._ptr
+
+    def __deinit__(deinit self):
+        self._ptr[].refcount -= 1
+        if self._ptr[].refcount == 0:
+            self._ptr.unsafe_deinit_pointee()
+            dealloc(
+                Allocation[_LocalRateLimitStoreInner](
+                    unsafe_owned_ptr=self._ptr,
+                    layout=Layout[_LocalRateLimitStoreInner].single(),
+                )
+            )
+
+    @inline(.always)
+    def check(
+        self, key_sp: Span[UInt8, _], now_ns: UInt64
+    ) -> RateLimitDecision:
+        return self._ptr[].table.check_key(key_sp, now_ns)
 
 
 def _write_ip_key_inline(
@@ -967,9 +1122,7 @@ def _extract_rl_key(
     return ip_len
 
 
-def _format_u64_pooled(
-    val: UInt64, mut pool: ResponseScratchPool, is_shared: Bool
-) -> Bytes:
+def _format_u64_pooled(val: UInt64, mut pool: ResponseScratchPool) -> Bytes:
     if val == 0:
         return Bytes.from_static("0")
     if val == 1:
@@ -985,8 +1138,6 @@ def _format_u64_pooled(
     for i in range(n):
         rev[i] = tmp[n - 1 - i]
     var sp = Span(rev).unsafe_subspan(offset=0, length=n)
-    if is_shared:
-        return Bytes.copy_from(sp)
     return pool.copy_bytes_into_slab(sp)
 
 
@@ -994,7 +1145,6 @@ def _attach_rate_limit_headers(
     mut headers: HeaderMap,
     dec: RateLimitDecision,
     mut pool: ResponseScratchPool,
-    is_shared: Bool,
 ):
     var reset_secs = (dec.reset_after_ns + UInt64(999_999_999)) // UInt64(
         1_000_000_000
@@ -1002,17 +1152,17 @@ def _attach_rate_limit_headers(
     headers.append_validated(
         HeaderId.CUSTOM,
         Bytes.from_static("x-ratelimit-limit"),
-        _format_u64_pooled(UInt64(dec.limit), pool, is_shared),
+        _format_u64_pooled(UInt64(dec.limit), pool),
     )
     headers.append_validated(
         HeaderId.CUSTOM,
         Bytes.from_static("x-ratelimit-remaining"),
-        _format_u64_pooled(UInt64(dec.remaining), pool, is_shared),
+        _format_u64_pooled(UInt64(dec.remaining), pool),
     )
     headers.append_validated(
         HeaderId.CUSTOM,
         Bytes.from_static("x-ratelimit-reset"),
-        _format_u64_pooled(reset_secs, pool, is_shared),
+        _format_u64_pooled(reset_secs, pool),
     )
 
 
@@ -1021,10 +1171,13 @@ struct RateLimitService[S: Service](
     Copyable where conforms_to(S, Copyable),
     Deinitable where conforms_to(S, Deinitable),
     Movable,
-    Send where conforms_to(S, Send),
     Service,
 ):
-    """`perno.resilience` GCRA / TokenBucket rate-limiting middleware (`alloc_spy == 0` per-shard).
+    """Shard-local (`!Send`) `perno.resilience` GCRA / TokenBucket rate-limiting middleware (`alloc_spy == 0`).
+
+    Constructed per shard via `RateLimitLayer.layer` / `layer_for_shard` (which is `Send & Sync`).
+    Uses a shard-local `LocalRc[ResponseScratchPool]` and either a lock-free shard-local table
+    (`shared_across_shards=False`) or a lock-striped `Send & Sync` shared store (`shared_across_shards=True`).
     """
 
     comptime Request = Request
@@ -1033,17 +1186,25 @@ struct RateLimitService[S: Service](
 
     var _inner: Self.S
     var _config: RateLimitConfig
-    var _store: _RateLimitStoreHandle
+    var _shared_store: Optional[_SharedRateLimitStore]
+    var _local_store: Optional[_LocalRateLimitStore]
+    var _scratch: LocalRc[ResponseScratchPool]
 
     def __init__(
         out self,
         var inner: Self.S,
         config: RateLimitConfig,
-        var store: _RateLimitStoreHandle,
+        var shared_store: Optional[_SharedRateLimitStore],
+        var local_store: Optional[_LocalRateLimitStore],
+        shard_id: Int = 0,
     ):
         self._inner = inner^
         self._config = config.copy()
-        self._store = store^
+        self._shared_store = shared_store^
+        self._local_store = local_store^
+        self._scratch = LocalRc(
+            ResponseScratchPool(slab_size=4096, ring_size=8, shard_id=shard_id)
+        )
 
     def __init__(out self, *, copy: Self) where conforms_to(Self.S, Copyable):
         self._inner = rebind_var[Self.S](
@@ -1052,7 +1213,9 @@ struct RateLimitService[S: Service](
             .copy()
         )
         self._config = copy._config.copy()
-        self._store = copy._store.copy()
+        self._shared_store = copy._shared_store.copy()
+        self._local_store = copy._local_store.copy()
+        self._scratch = copy._scratch.copy()
 
     def _run[
         I: Io
@@ -1066,8 +1229,13 @@ struct RateLimitService[S: Service](
         var key_buf = Array[UInt8, _RL_MAX_KEY_BYTES](fill=UInt8(0))
         var klen = _extract_rl_key(req, self._config, key_buf)
         var ksp = Span(key_buf).unsafe_subspan(offset=0, length=klen)
-        var dec = self._store.check(ksp, io.io_now_ns())
-        var is_shared = self._config.shared_across_shards
+        var now_ns = io.io_now_ns()
+        var dec: RateLimitDecision
+        if case .some(ref shared) = self._shared_store:
+            dec = shared.check(ksp, now_ns)
+        else:
+            dec = self._local_store.unsafe_value().check(ksp, now_ns)
+        var scratch_ptr = self._scratch.as_mut_ptr()
 
         if not dec.allowed:
             req.take_body().abort()
@@ -1087,13 +1255,9 @@ struct RateLimitService[S: Service](
             hdrs.append_validated(
                 HeaderId.RETRY_AFTER,
                 Bytes(),
-                _format_u64_pooled(
-                    retry_secs, self._store._ptr[].scratch, is_shared
-                ),
+                _format_u64_pooled(retry_secs, scratch_ptr[]),
             )
-            _attach_rate_limit_headers(
-                hdrs, dec, self._store._ptr[].scratch, is_shared
-            )
+            _attach_rate_limit_headers(hdrs, dec, scratch_ptr[])
             return Response(
                 status=StatusCode.TOO_MANY_REQUESTS,
                 headers=hdrs^,
@@ -1116,9 +1280,7 @@ struct RateLimitService[S: Service](
         else:
             resp = _call_inner_sec(self._inner, io, req^, tok)
 
-        _attach_rate_limit_headers(
-            resp.headers, dec, self._store._ptr[].scratch, is_shared
-        )
+        _attach_rate_limit_headers(resp.headers, dec, scratch_ptr[])
         return resp^
 
     def call[
@@ -1150,14 +1312,13 @@ struct RateLimitLayer(Copyable, Deinitable, Layer, Movable, Send, Sync):
     comptime Wrapped[S: Service] = RateLimitService[S]
 
     var config: RateLimitConfig
-    var _shared_store: Optional[_RateLimitStoreHandle]
+    var _shared_store: Optional[_SharedRateLimitStore]
 
     def __init__(out self, config: RateLimitConfig = RateLimitConfig()):
         self.config = config.copy()
         if config.shared_across_shards:
             self._shared_store = Optional(
-                _RateLimitStoreHandle(
-                    True,
+                _SharedRateLimitStore(
                     config.max_entries,
                     config.rate_per_sec,
                     config.burst,
@@ -1195,19 +1356,38 @@ struct RateLimitLayer(Copyable, Deinitable, Layer, Movable, Send, Sync):
         self.config = copy.config.copy()
         self._shared_store = copy._shared_store.copy()
 
-    def layer[S: Service](deinit self, var inner: S) -> RateLimitService[S]:
-        var store: _RateLimitStoreHandle
+    def _build_service[
+        S: Service
+    ](self, var inner: S, shard_idx: Int) -> RateLimitService[S]:
         if case .some(ref shared) = self._shared_store:
-            store = shared.copy()
-        else:
-            store = _RateLimitStoreHandle(
-                False,
-                self.config.max_entries,
-                self.config.rate_per_sec,
-                self.config.burst,
-                self.config.algorithm,
+            return RateLimitService[S](
+                inner^,
+                self.config,
+                Optional(shared.copy()),
+                None,
+                shard_idx,
             )
-        return RateLimitService[S](inner^, self.config, store^)
+        var local = _LocalRateLimitStore(
+            self.config.max_entries,
+            self.config.rate_per_sec,
+            self.config.burst,
+            self.config.algorithm,
+        )
+        return RateLimitService[S](
+            inner^,
+            self.config,
+            None,
+            Optional(local^),
+            shard_idx,
+        )
+
+    def layer[S: Service](deinit self, var inner: S) -> RateLimitService[S]:
+        return self._build_service(inner^, 0)
+
+    def layer_for_shard[
+        S: Service
+    ](deinit self, var inner: S, shard_idx: Int) -> RateLimitService[S]:
+        return self._build_service(inner^, shard_idx)
 
 
 # ===-----------------------------------------------------------------------===#

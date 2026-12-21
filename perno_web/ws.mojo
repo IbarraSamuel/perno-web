@@ -640,9 +640,12 @@ struct WebSocketUpgrade(Deinitable, FromRequest, Movable):
                 _ = b_mut^
                 bstream = BodyStream.from_chunks(chunks^)
 
-            var conn_info: Optional[ArcConnectionInfo] = None
-            if case .some(ci_ptr) = parts.extensions.get[ArcConnectionInfo]():
-                conn_info = Optional(ci_ptr[].copy())
+            var conn_info = parts.connection_info.copy()
+            if not conn_info:
+                if case .some(ci_ptr) = parts.extensions.get[
+                    ArcConnectionInfo
+                ]():
+                    conn_info = Optional(ci_ptr[].copy())
 
             var tracker: Optional[ShardStreamTracker] = None
             if case .some(tp) = parts._stream_tracker:

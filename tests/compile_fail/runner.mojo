@@ -131,5 +131,14 @@ def test_fail_multipart_field_origin() raises:
     )
 
 
+def test_fail_rate_limit_service_non_send() raises:
+    _run_compile_fail(
+        "tests/compile_fail/fail_rate_limit_service_non_send.mojo",
+        "/tmp/perno_web_cf_rate_limit_service_non_send",
+        "RateLimitService",
+        "Send",
+    )
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

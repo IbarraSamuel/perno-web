@@ -520,6 +520,141 @@ def test_raises_handler_rejection_and_weberror_mapping() raises:
     assert_false("panic message" in b3)
 
 
+def test_raises_handler_v02_weberror_codes_and_metadata() raises:
+    """Regression for P1-27: untyped `raises` handlers preserve v0.2 WebErrorCode 28-32, sanitized messages, and headers.
+    """
+
+    def _raise_rl() raises -> StaticString:
+        raise Rejection.too_many_requests(
+            retry_after_secs=42, message="slow down please"
+        )
+
+    def _raise_csrf() raises -> StaticString:
+        raise WebError(
+            code=WebErrorCode.CSRF_FAILED,
+            status=StatusCode.FORBIDDEN,
+            message="csrf token mismatch",
+            detail="/secret/csrf/key",
+        )
+
+    def _raise_jwt() raises -> StaticString:
+        raise Rejection(
+            status=StatusCode.UNAUTHORIZED,
+            code=WebErrorCode.INVALID_TOKEN,
+            message="token expired",
+            detail="/secret/jwt/secret",
+            www_authenticate=Optional(String("Bearer")),
+        )
+
+    def _raise_sess() raises -> StaticString:
+        raise WebError(
+            code=WebErrorCode.SESSION_ERROR,
+            status=StatusCode.INTERNAL_SERVER_ERROR,
+            message="session store unavailable",
+            detail="/secret/redis/pass",
+        )
+
+    def _raise_spool() raises -> StaticString:
+        raise WebError(
+            code=WebErrorCode.DISK_SPOOL_LIMIT,
+            status=StatusCode.PAYLOAD_TOO_LARGE,
+            message="spool quota exceeded",
+            detail="/var/spool/secret_file",
+        )
+
+    def _raise_mna() raises -> StaticString:
+        raise Rejection.method_not_allowed(String("GET, POST"))
+
+    def _raise_range() raises -> StaticString:
+        raise Rejection.range_not_satisfiable(Int64(4096))
+
+    var r = Router()
+    r.get("/rl", _raise_rl)
+    r.get("/csrf", _raise_csrf)
+    r.get("/jwt", _raise_jwt)
+    r.get("/sess", _raise_sess)
+    r.get("/spool", _raise_spool)
+    r.get("/mna", _raise_mna)
+    r.get("/range", _raise_range)
+    var svc = r^.into_service()
+    var io = EagerIo()
+    var tok = StopToken()
+
+    var r_rl = svc.call(io, Request.get("/rl"), tok)
+    assert_equal(r_rl.status, StatusCode.TOO_MANY_REQUESTS)
+    assert_equal(
+        String(
+            unsafe_from_utf8=r_rl.headers.get_span(HeaderId.RETRY_AFTER).value()
+        ),
+        "42",
+    )
+    var b_rl = String(from_utf8_lossy=r_rl.take_body().collect(io).as_span())
+    assert_true("too_many_requests" in b_rl)
+    assert_true("slow down please" in b_rl)
+
+    var r_csrf = svc.call(io, Request.get("/csrf"), tok)
+    assert_equal(r_csrf.status, StatusCode.FORBIDDEN)
+    var b_csrf = String(
+        from_utf8_lossy=r_csrf.take_body().collect(io).as_span()
+    )
+    assert_true("csrf_failed" in b_csrf)
+    assert_true("csrf token mismatch" in b_csrf)
+    assert_false("/secret" in b_csrf)
+
+    var r_jwt = svc.call(io, Request.get("/jwt"), tok)
+    assert_equal(r_jwt.status, StatusCode.UNAUTHORIZED)
+    assert_equal(
+        String(
+            unsafe_from_utf8=r_jwt.headers.get_span(
+                HeaderId.WWW_AUTHENTICATE
+            ).value()
+        ),
+        "Bearer",
+    )
+    var b_jwt = String(from_utf8_lossy=r_jwt.take_body().collect(io).as_span())
+    assert_true("invalid_token" in b_jwt)
+    assert_true("token expired" in b_jwt)
+    assert_false("/secret" in b_jwt)
+
+    var r_sess = svc.call(io, Request.get("/sess"), tok)
+    assert_equal(r_sess.status, StatusCode.INTERNAL_SERVER_ERROR)
+    var b_sess = String(
+        from_utf8_lossy=r_sess.take_body().collect(io).as_span()
+    )
+    assert_true("session_error" in b_sess)
+    assert_true("session store unavailable" in b_sess)
+    assert_false("/secret" in b_sess)
+
+    var r_spool = svc.call(io, Request.get("/spool"), tok)
+    assert_equal(r_spool.status, StatusCode.PAYLOAD_TOO_LARGE)
+    var b_spool = String(
+        from_utf8_lossy=r_spool.take_body().collect(io).as_span()
+    )
+    assert_true("disk_spool_limit" in b_spool)
+    assert_true("spool quota exceeded" in b_spool)
+    assert_false("/var/spool" in b_spool)
+
+    var r_mna = svc.call(io, Request.get("/mna"), tok)
+    assert_equal(r_mna.status, StatusCode.METHOD_NOT_ALLOWED)
+    assert_equal(
+        String(unsafe_from_utf8=r_mna.headers.get_span(HeaderId.ALLOW).value()),
+        "GET, POST",
+    )
+    r_mna.take_body().abort()
+
+    var r_rng = svc.call(io, Request.get("/range"), tok)
+    assert_equal(r_rng.status, StatusCode.RANGE_NOT_SATISFIABLE)
+    assert_equal(
+        String(
+            unsafe_from_utf8=r_rng.headers.get_span(
+                HeaderId.CONTENT_RANGE
+            ).value()
+        ),
+        "bytes */4096",
+    )
+    r_rng.take_body().abort()
+
+
 struct _CustomDomainError(Deinitable, IntoResponse, Movable):
     var msg: StaticString
 

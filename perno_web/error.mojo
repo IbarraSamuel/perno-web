@@ -288,9 +288,10 @@ def _append_json_escaped(mut out: BytesMut, data: Span[UInt8, _]):
             out.push(b)
 
 
-def _format_rejection_json(code: WebErrorCode, message: StaticString) -> Bytes:
+def _format_rejection_json_span(
+    code: WebErrorCode, msg_bytes: Span[UInt8, _]
+) -> Bytes:
     var slug = code.slug().as_bytes()
-    var msg_bytes = message.as_bytes()
     var msg_to_emit = msg_bytes if len(msg_bytes) > 0 else slug
     var est = 32 + len(slug) + len(msg_to_emit)
     var buf = BytesMut(capacity=est)
@@ -300,6 +301,10 @@ def _format_rejection_json(code: WebErrorCode, message: StaticString) -> Bytes:
     _append_json_escaped(buf, msg_to_emit)
     buf.extend('"}}'.as_bytes())
     return buf^.freeze()
+
+
+def _format_rejection_json(code: WebErrorCode, message: StaticString) -> Bytes:
+    return _format_rejection_json_span(code, message.as_bytes())
 
 
 # ===-----------------------------------------------------------------------===#
@@ -603,6 +608,14 @@ struct Rejection(
             ", ",
             self.message,
         )
+        if case .some(ref allow) = self.allow_header:
+            writer.write(", allow=", allow)
+        if case .some(ref cr) = self.content_range:
+            writer.write(", content_range=", cr)
+        if case .some(ref ra) = self.retry_after:
+            writer.write(", retry_after=", ra)
+        if case .some(ref wa) = self.www_authenticate:
+            writer.write(", www_authenticate=", wa)
         if self.detail.byte_length() > 0:
             writer.write(", detail=", self.detail)
         writer.write(")")

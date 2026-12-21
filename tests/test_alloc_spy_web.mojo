@@ -6,8 +6,10 @@ Asserts `count() == 0` and `thread_count() == 0` across >= 500 steady-state requ
   3. Pooled `Json[T]` responses via `PooledIntoResponse` / `ResponseScratchPool`
 """
 
+from std.benchmark import keep
 from std.collections import Array
-from std.memory import MutPointer, Pointer
+from std.ffi import external_call
+from std.memory import MutOpaquePointer, MutPointer, Pointer
 from std.testing import TestSuite, assert_equal, assert_true
 
 from perno import (
@@ -22,8 +24,8 @@ from perno.bytes import Bytes, BytesMut
 from perno.core.traits import Send
 from perno.io.traits import EagerIo, Io, IoGroup
 from perno.sched import RuntimeApp
-from perno.service import Service
-from perno.spi import Proactor, Runtime, with_default_runtime
+from perno.service import Layer, Service
+from perno.spi import Proactor, Runtime, Sync, with_default_runtime
 from perno_http import (
     ArcConnectionInfo,
     ClientBuilder,
@@ -31,13 +33,16 @@ from perno_http import (
     HeaderId,
     HeaderMap,
     HttpClient,
+    HttpError,
     HttpServer,
     Method,
     Request,
+    Response,
     ServerConfig,
     StatusCode,
     Uri,
 )
+from std.builtin.rebind import downcast, rebind_var
 from perno_web.extract import Path, State, StateRef
 from perno_web.json import Json
 from perno_web.metrics import MetricsLayer, MetricsRegistry
@@ -540,7 +545,7 @@ def test_v02_security_metrics_and_openapi_zero_alloc() raises:
     )
     spec.mount(r)
 
-    var tcfg = TrustedProxyConfig(insert_extensions=False)
+    var tcfg = TrustedProxyConfig()
     tcfg.trust_cidr("10.0.0.0/8")
 
     var rl_cfg = RateLimitConfig(
@@ -631,6 +636,140 @@ def test_v02_security_metrics_and_openapi_zero_alloc() raises:
         )
 
     svc.on_shard_shutdown(io)
+
+
+struct _NonBlaPassService[S: Service](
+    Copyable where conforms_to(S, Copyable),
+    Deinitable where conforms_to(S, Deinitable),
+    Movable,
+    Service,
+):
+    """Custom non-`BodyLimitAware` middleware verifying zero-alloc `Router.layer` dispatch.
+    """
+
+    comptime Request = Request
+    comptime Response = Response
+    comptime Error = HttpError
+
+    var _inner: Self.S
+
+    def __init__(out self, var inner: Self.S):
+        self._inner = inner^
+
+    def __init__(out self, *, copy: Self) where conforms_to(Self.S, Copyable):
+        self._inner = rebind_var[Self.S](
+            Pointer(to=copy._inner)
+            .unsafe_bitcast[downcast[Self.S, Copyable]]()[]
+            .copy()
+        )
+
+    def call[
+        I: Io
+    ](
+        mut self, mut io: I, var req: Request, tok: StopToken
+    ) raises HttpError -> Response:
+        try:
+            var raw = self._inner.call(
+                io, rebind_var[Self.S.Request](req^), tok
+            )
+            return rebind_var[Response](raw^)
+        except err:
+            raise rebind_var[HttpError](err^)
+
+    def on_shard_shutdown[I: Io](mut self, mut io: I):
+        self._inner.on_shard_shutdown(io)
+
+
+struct _NonBlaPassLayer(Copyable, Deinitable, Layer, Movable, Send, Sync):
+    comptime Wrapped[S: Service] = _NonBlaPassService[S]
+
+    def __init__(out self):
+        pass
+
+    def __init__(out self, *, copy: Self):
+        pass
+
+    def layer[S: Service](deinit self, var inner: S) -> _NonBlaPassService[S]:
+        return _NonBlaPassService[S](inner^)
+
+
+def test_layered_parameterized_route_zero_alloc() raises:
+    """Regression for P1-26: Router.layer / sub.layer / App.layer parameterized routes hit 0 allocs.
+    """
+    var spy = AllocSpy()
+
+    var sub = Router()
+    sub.get("/users/{id}", _radix_state_json_handler)
+    sub.layer(SecurityHeadersLayer())
+    sub.layer(_NonBlaPassLayer())
+
+    var app = App()
+    app.with_state(_SpyState(1, "layered-param-tag"))
+    app.nest("/orgs/{org}", sub^)
+    app.layer(RequestIdLayer())
+
+    var svc = BodyLimitLayer(65536).layer(app^.into_service())
+    var io = EagerIo()
+    var tok = StopToken()
+    var uri = Uri.parse(Bytes.from_static("/orgs/modular/users/42"))
+
+    # Warmup
+    for _ in range(16):
+        var resp = svc.call(io, Request(Method.GET, uri.copy()), tok)
+        assert_equal(resp.status, StatusCode.OK)
+        resp.take_body().abort()
+
+    if spy.active:
+        spy.reset()
+
+    for _ in range(200):
+        var resp = svc.call(io, Request(Method.GET, uri.copy()), tok)
+        assert_equal(resp.status, StatusCode.OK)
+        resp.take_body().abort()
+
+    if spy.active:
+        var cnt = spy.count()
+        var tcnt = spy.thread_count()
+        if cnt != UInt64(0) or tcnt != UInt64(0):
+            spy.dump_recent()
+        assert_equal(
+            cnt,
+            UInt64(0),
+            "Layered parameterized route must hit 0 allocs (no Extensions box)",
+        )
+        assert_equal(
+            tcnt,
+            UInt64(0),
+            "Layered parameterized route must hit 0 thread allocs",
+        )
+
+    svc.on_shard_shutdown(io)
+
+
+def test_alloc_spy_40b_non_openssl_not_exempted() raises:
+    """Regression for P1-30c: non-OpenSSL 40-byte malloc MUST NOT be exempted as WPACKET.
+    """
+    var spy = AllocSpy()
+    if not spy.active:
+        return
+    spy.reset()
+    var p = external_call["malloc", MutOpaquePointer[MutUntrackedOrigin]](
+        Int(40)
+    )
+    p.unsafe_bitcast[UInt8]().unsafe_store(UInt8(0x5A))
+    keep(p)
+    var c = spy.count()
+    var nw = spy.non_wpacket_count()
+    external_call["free", NoneType](p)
+    assert_true(c >= UInt64(1), "40-byte malloc must increment count()")
+    assert_equal(
+        nw,
+        c,
+        (
+            "non-OpenSSL 40-byte malloc must NOT be subtracted by"
+            " non_wpacket_count()"
+        ),
+    )
 
 
 def main() raises:

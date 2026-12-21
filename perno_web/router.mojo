@@ -43,7 +43,13 @@ from perno_web._openapi_schema import (
     capture_route_schema_3,
     capture_route_schema_4,
 )
-from perno_web.error import IntoResponse, Rejection, WebError, WebErrorCode
+from perno_web.error import (
+    IntoResponse,
+    Rejection,
+    WebError,
+    WebErrorCode,
+    _format_rejection_json_span,
+)
 from perno_web.extract import (
     ConnInfo,
     Extension,
@@ -1180,6 +1186,16 @@ def _parse_web_error_code(sp: Span[UInt8, _]) -> Optional[WebErrorCode]:
         return Optional(WebErrorCode.IO)
     if s == "HTTP".as_bytes():
         return Optional(WebErrorCode.HTTP)
+    if s == "TOO_MANY_REQUESTS".as_bytes():
+        return Optional(WebErrorCode.TOO_MANY_REQUESTS)
+    if s == "CSRF_FAILED".as_bytes():
+        return Optional(WebErrorCode.CSRF_FAILED)
+    if s == "INVALID_TOKEN".as_bytes():
+        return Optional(WebErrorCode.INVALID_TOKEN)
+    if s == "SESSION_ERROR".as_bytes():
+        return Optional(WebErrorCode.SESSION_ERROR)
+    if s == "DISK_SPOOL_LIMIT".as_bytes():
+        return Optional(WebErrorCode.DISK_SPOOL_LIMIT)
     return None
 
 
@@ -1224,6 +1240,16 @@ def _default_message_for_code(code: WebErrorCode) -> StaticString:
         return "upgrade required"
     if code == WebErrorCode.INTERNAL:
         return "internal server error"
+    if code == WebErrorCode.TOO_MANY_REQUESTS:
+        return "too many requests"
+    if code == WebErrorCode.CSRF_FAILED:
+        return "csrf validation failed"
+    if code == WebErrorCode.INVALID_TOKEN:
+        return "invalid token"
+    if code == WebErrorCode.SESSION_ERROR:
+        return "session error"
+    if code == WebErrorCode.DISK_SPOOL_LIMIT:
+        return "disk spool limit exceeded"
     return code.slug()
 
 
@@ -1234,11 +1260,128 @@ def _find_delim(sp: Span[UInt8, _], start: Int, end: Int) -> Int:
     return -1
 
 
+def _span_matches_at(
+    sp: Span[UInt8, _], pos: Int, end: Int, needle: StaticString
+) -> Bool:
+    var nb = needle.as_bytes()
+    var nlen = len(nb)
+    if pos + nlen > end:
+        return False
+    for i in range(nlen):
+        if sp[pos + i] != nb[i]:
+            return False
+    return True
+
+
+def _find_next_err_meta(
+    sp: Span[UInt8, _], start: Int, end: Int
+) -> Tuple[Int, Int, Int]:
+    """Finds the next structured metadata marker in `Rejection`/`WebError` string form.
+
+    Returns `(pos, tag_id, tag_len)` where `tag_id` is:
+      0 = none (`pos == end`), 1 = `, allow=`, 2 = `, content_range=`,
+      3 = `, retry_after=`, 4 = `, www_authenticate=`, 5 = `, detail=`.
+    """
+    var i = start
+    while i < end:
+        if sp[i] == UInt8(ord(",")):
+            if _span_matches_at(sp, i, end, ", allow="):
+                return (i, 1, 8)
+            if _span_matches_at(sp, i, end, ", content_range="):
+                return (i, 2, 16)
+            if _span_matches_at(sp, i, end, ", retry_after="):
+                return (i, 3, 14)
+            if _span_matches_at(sp, i, end, ", www_authenticate="):
+                return (i, 4, 19)
+            if _span_matches_at(sp, i, end, ", detail="):
+                return (i, 5, 9)
+        i += 1
+    return (end, 0, 0)
+
+
+def _build_parsed_error_response(
+    status: StatusCode,
+    code: WebErrorCode,
+    sp: Span[UInt8, _],
+    after_delim_pos: Int,
+    body_end: Int,
+) -> Response:
+    var hdrs = HeaderMap()
+    hdrs.append_validated(
+        HeaderId.CONTENT_TYPE,
+        Bytes(),
+        Bytes.from_static("application/json; charset=utf-8"),
+    )
+
+    var msg_start = after_delim_pos
+    var msg_end = after_delim_pos
+    var scan_pos = body_end
+    var cur_tag = 0
+    var cur_tag_len = 0
+
+    if after_delim_pos < body_end and sp[after_delim_pos] == UInt8(ord(",")):
+        var p, tag, tlen = _find_next_err_meta(sp, after_delim_pos, body_end)
+        if p == after_delim_pos and tag != 0:
+            # No custom message; metadata tag immediately follows the 2nd field.
+            scan_pos = p
+            cur_tag = tag
+            cur_tag_len = tlen
+        else:
+            msg_start = after_delim_pos + 1
+            msg_end = p
+            scan_pos = p
+            cur_tag = tag
+            cur_tag_len = tlen
+
+    while cur_tag != 0 and scan_pos < body_end:
+        var val_start = scan_pos + cur_tag_len
+        var next_p, next_tag, next_tlen = _find_next_err_meta(
+            sp, val_start, body_end
+        )
+        if cur_tag != 5:
+            var val_sp = _trim_ascii_ws(
+                sp.unsafe_subspan(offset=val_start, length=next_p - val_start)
+            )
+            if len(val_sp) > 0:
+                var val_str = String(from_utf8_lossy=val_sp)
+                try:
+                    if cur_tag == 1:
+                        hdrs.append(HeaderId.ALLOW, val_str)
+                    elif cur_tag == 2:
+                        hdrs.append(HeaderId.CONTENT_RANGE, val_str)
+                    elif cur_tag == 3:
+                        hdrs.append(HeaderId.RETRY_AFTER, val_str)
+                    elif cur_tag == 4:
+                        hdrs.append(HeaderId.WWW_AUTHENTICATE, val_str)
+                except:
+                    pass
+        scan_pos = next_p
+        cur_tag = next_tag
+        cur_tag_len = next_tlen
+
+    var msg_sp = _trim_ascii_ws(
+        sp.unsafe_subspan(offset=msg_start, length=msg_end - msg_start)
+    )
+    var body_bytes: Bytes
+    if len(msg_sp) > 0:
+        body_bytes = _format_rejection_json_span(code, msg_sp)
+    else:
+        body_bytes = _format_rejection_json_span(
+            code, _default_message_for_code(code).as_bytes()
+        )
+    return Response(
+        status=status,
+        headers=hdrs^,
+        body=Body.full(body_bytes^),
+    )
+
+
 def _error_to_response(var err: Error) -> Response:
     var s = String(err)
     _ = err^
     var sp = s.as_bytes()
     var n = len(sp)
+    var body_end = n - 1 if (n > 0 and sp[n - 1] == UInt8(ord(")"))) else n
     var rej_prefix = "Rejection(".as_bytes()
     if (
         n > len(rej_prefix)
@@ -1258,12 +1401,13 @@ def _error_to_response(var err: Error) -> Response:
                         sp.unsafe_subspan(offset=c1 + 1, length=c2 - (c1 + 1))
                     )
                     if code_opt:
-                        var code = code_opt.value()
-                        return Rejection(
-                            status=st_opt.value(),
-                            code=code,
-                            message=_default_message_for_code(code),
-                        ).into_response()
+                        return _build_parsed_error_response(
+                            st_opt.value(),
+                            code_opt.value(),
+                            sp,
+                            c2,
+                            body_end,
+                        )
 
     var we_prefix = "WebError(".as_bytes()
     if (
@@ -1284,12 +1428,13 @@ def _error_to_response(var err: Error) -> Response:
                         sp.unsafe_subspan(offset=c1 + 1, length=c2 - (c1 + 1))
                     )
                     if st_opt:
-                        var code = code_opt.value()
-                        return Rejection(
-                            status=st_opt.value(),
-                            code=code,
-                            message=_default_message_for_code(code),
-                        ).into_response()
+                        return _build_parsed_error_response(
+                            st_opt.value(),
+                            code_opt.value(),
+                            sp,
+                            c2,
+                            body_end,
+                        )
 
     return Rejection.internal("handler failed").into_response()
 
@@ -1567,26 +1712,19 @@ def _format_cl_bytes(val: Int, mut scratch: ResponseScratchPool) -> Bytes:
     return slab[].split_to(n).freeze()
 
 
-struct _LayeredRoutePerReq(Deinitable, Movable, Send):
-    """Fiber-yield-safe per-request route dispatch state carried across `Router.layer` middleware.
-
-    Only inserted into `req.extensions` when the route has path parameters or
-    when an outer `BodyLimitLayer` wraps a non-`BodyLimitAware` route layer,
-    keeping static layered routes zero-allocation while remaining 100% safe
-    across concurrent multiplexed H2 streams on the same shard.
+struct _LayeredBodyLimit(Deinitable, Movable, Send):
+    """Fallback per-request body limit carrier used only when concurrent fibers
+    traverse the same non-`BodyLimitAware` route layer with differing dynamic limits.
     """
 
-    var path_params: PathParams
     var body_limit: Int
     var body_limit_explicit: Bool
 
     def __init__(
         out self,
-        var path_params: PathParams,
         body_limit: Int,
         body_limit_explicit: Bool,
     ):
-        self.path_params = path_params^
         self.body_limit = body_limit
         self.body_limit_explicit = body_limit_explicit
 
@@ -1604,6 +1742,7 @@ struct _RouteLeafService(
     var _entry: _HandlerEntry
     var _rt_ptr: MutPointer[_ShardRuntime, MutUntrackedOrigin]
     var _shard_id: Int
+    var _slot_idx: Int
 
     @inline(.always)
     def __init__(
@@ -1611,16 +1750,19 @@ struct _RouteLeafService(
         entry: _HandlerEntry,
         rt_ptr: MutPointer[_ShardRuntime, MutUntrackedOrigin],
         shard_id: Int,
+        slot_idx: Int,
     ):
         self._entry = entry.copy()
         self._rt_ptr = rt_ptr
         self._shard_id = shard_id
+        self._slot_idx = slot_idx
 
     @inline(.always)
     def __init__(out self, *, copy: Self):
         self._entry = copy._entry.copy()
         self._rt_ptr = copy._rt_ptr
         self._shard_id = copy._shard_id
+        self._slot_idx = copy._slot_idx
 
     def _dispatch[
         I: Io
@@ -1636,12 +1778,18 @@ struct _RouteLeafService(
         ref rt = self._rt_ptr[]
         ref shared = rt.shared.unsafe_value()[]
         var path_params = PathParams()
+        _ = shared.tree.match_path(req.uri.path_span(), req.method, path_params)
         var eff_limit = shared.limits.max_body_bytes
         var explicit = False
-        if case .some(per_req) = req.extensions.remove[_LayeredRoutePerReq]():
-            path_params = per_req.path_params.copy()
-            eff_limit = per_req.body_limit
-            explicit = per_req.body_limit_explicit
+        if self._slot_idx >= 0 and self._slot_idx < len(rt.layered_svcs):
+            ref slot = rt.layered_svcs[self._slot_idx]
+            if slot.active_blim_count > 0 and slot.active_blim_explicit:
+                eff_limit = slot.active_blim
+                explicit = True
+        if not req.extensions.is_empty():
+            if case .some(bl) = req.extensions.remove[_LayeredBodyLimit]():
+                eff_limit = bl.body_limit
+                explicit = bl.body_limit_explicit
         if layer_limit_set:
             if not explicit or layer_body_limit < eff_limit:
                 eff_limit = layer_body_limit
@@ -1724,6 +1872,7 @@ comptime _LayeredInitFn = def(
     _HandlerEntry,
     MutPointer[_ShardRuntime, MutUntrackedOrigin],
     Int,
+    Int,
 ) thin -> Tuple[
     MutOpaquePointer[MutUntrackedOrigin],
     _LayeredCallFn,
@@ -1760,6 +1909,9 @@ struct _ShardLayeredSlot(Deinitable, Movable):
     var shutdown_fn: _LayeredShutdownFn
     var drop_fn: _HandlerDropFn
     var is_body_limit_aware: Bool
+    var active_blim_count: Int
+    var active_blim: Int
+    var active_blim_explicit: Bool
 
     def __init__(
         out self,
@@ -1774,6 +1926,9 @@ struct _ShardLayeredSlot(Deinitable, Movable):
         self.shutdown_fn = shutdown_fn
         self.drop_fn = drop_fn
         self.is_body_limit_aware = is_body_limit_aware
+        self.active_blim_count = 0
+        self.active_blim = 0
+        self.active_blim_explicit = False
 
     def __init__(out self, *, deinit move: Self):
         self.svc_ptr = move.svc_ptr
@@ -1781,6 +1936,9 @@ struct _ShardLayeredSlot(Deinitable, Movable):
         self.shutdown_fn = move.shutdown_fn
         self.drop_fn = move.drop_fn
         self.is_body_limit_aware = move.is_body_limit_aware
+        self.active_blim_count = move.active_blim_count
+        self.active_blim = move.active_blim
+        self.active_blim_explicit = move.active_blim_explicit
 
     def __deinit__(deinit self):
         self.drop_fn(self.svc_ptr)
@@ -1831,6 +1989,7 @@ def _init_layered_shard_svc[
     inner_entry: _HandlerEntry,
     rt_ptr: MutPointer[_ShardRuntime, MutUntrackedOrigin],
     shard_idx: Int,
+    slot_idx: Int,
 ) -> Tuple[
     MutOpaquePointer[MutUntrackedOrigin],
     _LayeredCallFn,
@@ -1846,7 +2005,7 @@ def _init_layered_shard_svc[
     comptime bla = conforms_to(SvcT, BodyLimitAware)
     var l_copy = layer_ctx.unsafe_bitcast[L]()[].copy()
     var wrapped = l_copy^.layer_for_shard(
-        _RouteLeafService(inner_entry, rt_ptr, shard_idx), shard_idx
+        _RouteLeafService(inner_entry, rt_ptr, shard_idx, slot_idx), shard_idx
     )
     var svc_val = rebind_var[SvcT](wrapped^)
     var a = alloc(Layout[SvcT].single())
@@ -1890,23 +2049,39 @@ def _dispatch_entry(
 ) -> Response:
     if entry.layer_spec_idx < 0:
         return entry.invoke_fn(entry.ctx, wio, parts^, body^, tok)
-    ref slot = rt_ptr[].layered_svcs[entry.layer_spec_idx]
+    var slot_idx = entry.layer_spec_idx
     var blim = parts.body_limit
     var bexp = parts.body_limit_explicit
-    var need_per_req = (len(parts.path_params) > 0) or (
-        bexp and not slot.is_body_limit_aware
-    )
-    var saved_params = PathParams()
-    if need_per_req:
-        saved_params = parts.path_params.copy()
     var req = parts^.into_request(body^)
-    if need_per_req:
-        _ = req.extensions.insert(
-            _LayeredRoutePerReq(saved_params^, blim, bexp)
-        )
+    var svc_ptr = rt_ptr[].layered_svcs[slot_idx].svc_ptr
+    var call_fn = rt_ptr[].layered_svcs[slot_idx].call_fn
+    var is_bla = rt_ptr[].layered_svcs[slot_idx].is_body_limit_aware
+    var used_slot_blim = False
+    if bexp and not is_bla:
+        ref slot = rt_ptr[].layered_svcs[slot_idx]
+        if slot.active_blim_count == 0 or (
+            slot.active_blim == blim and slot.active_blim_explicit
+        ):
+            slot.active_blim = blim
+            slot.active_blim_explicit = True
+            slot.active_blim_count += 1
+            used_slot_blim = True
+        else:
+            _ = req.extensions.insert(_LayeredBodyLimit(blim, True))
     try:
-        return slot.call_fn(slot.svc_ptr, wio, req^, tok, blim, bexp)
+        var resp = call_fn(svc_ptr, wio, req^, tok, blim, bexp)
+        if used_slot_blim:
+            ref slot = rt_ptr[].layered_svcs[slot_idx]
+            slot.active_blim_count -= 1
+            if slot.active_blim_count == 0:
+                slot.active_blim_explicit = False
+        return resp^
     except err:
+        if used_slot_blim:
+            ref slot = rt_ptr[].layered_svcs[slot_idx]
+            slot.active_blim_count -= 1
+            if slot.active_blim_count == 0:
+                slot.active_blim_explicit = False
         return Rejection.from_http_error(err).into_response()
 
 
@@ -2005,7 +2180,11 @@ struct _ShardRuntime(Defaultable, Deinitable, Movable):
             ref specs = sh[].layer_specs
             for i in range(len(specs)):
                 var s_ptr, c_fn, sh_fn, d_fn, bla = specs[i].init_fn(
-                    specs[i].layer_ctx, specs[i].inner_entry, rt_ptr, shard_id
+                    specs[i].layer_ctx,
+                    specs[i].inner_entry,
+                    rt_ptr,
+                    shard_id,
+                    i,
                 )
                 self.layered_svcs.append(
                     _ShardLayeredSlot(s_ptr, c_fn, sh_fn, d_fn, bla)
