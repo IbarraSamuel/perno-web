@@ -1,21 +1,11 @@
 """Server-Sent Events (`SseEvent`, `SseSender`, `Sse`) over Tier-1 `perno_http.BodyChannel`."""
 
 from std.collections import Span
-from std.memory import (
-    Allocation,
-    Layout,
-    MaybeUninit,
-    MutOpaquePointer,
-    MutPointer,
-    Pointer,
-    alloc,
-    dealloc,
-    forget_deinit,
-)
+from std.memory import MutPointer, Pointer
 
 from perno import Duration, StopToken
 from perno.bytes import Bytes, BytesMut
-from perno.spi import Io, Send, WaitNode, WorkerHandle
+from perno.spi import Io, Send
 from perno_http import (
     Body,
     BodyChannel,
@@ -26,6 +16,7 @@ from perno_http import (
     StatusCode,
 )
 from perno_http.spi import BodySender
+from perno_web._task_box import spawn_tracked_task
 from perno_web.error import IntoResponse, WebError, WebErrorCode
 from perno_web.extract import ShardStreamTracker, WebIo
 from perno_web.router import WebContext
@@ -299,66 +290,29 @@ struct SseSender(Deinitable, Movable):
 # ===-----------------------------------------------------------------------===#
 
 
-struct _SseTaskBox[F: def(mut WebIo, mut SseSender) raises -> None](
-    Deinitable, not Movable
+struct _SseTaskPayload[F: def(mut WebIo, mut SseSender) raises -> None](
+    Deinitable, Movable
 ):
-    """Offset-0 `WaitNode` task box for `Sse.spawn(...)`."""
+    var func: Self.F
+    var sender: SseSender
 
-    var done_node: WaitNode
-    var has_payload: Bool
-    var func: MaybeUninit[Self.F]
-    var sender: MaybeUninit[SseSender]
-    var tracker: Optional[ShardStreamTracker]
+    def __init__(out self, var func: Self.F, var sender: SseSender):
+        self.func = func^
+        self.sender = sender^
 
-    def __init__(
-        out self,
-        var func: Self.F,
-        var sender: SseSender,
-        var tracker: Optional[ShardStreamTracker],
-    ):
-        self.done_node = WaitNode()
-        self.has_payload = True
-        self.func = MaybeUninit[Self.F](func^)
-        self.sender = MaybeUninit[SseSender](sender^)
-        self.tracker = tracker^
-
-    def __deinit__(deinit self):
-        if self.has_payload:
-            self.func.unsafe_ptr().unsafe_deinit_pointee()
-            self.sender.unsafe_ptr().unsafe_deinit_pointee()
-        forget_deinit(self.func^)
-        forget_deinit(self.sender^)
-
-
-def _sse_done_resume[
-    F: def(mut WebIo, mut SseSender) raises -> None
-](node: MutPointer[WaitNode, MutUntrackedOrigin], mut worker: WorkerHandle):
-    _ = worker
-    var box_ptr = node.unsafe_bitcast[_SseTaskBox[F]]()
-    var tracker_opt = box_ptr[].tracker.copy()
-    box_ptr.unsafe_deinit_pointee()
-    dealloc(
-        Allocation[_SseTaskBox[F]](
-            unsafe_owned_ptr=box_ptr, layout=Layout[_SseTaskBox[F]].single()
-        )
-    )
-    if tracker_opt:
-        var tr = tracker_opt.unsafe_take()
-        tr.end_producer()
+    def run(deinit self, mut wio: WebIo):
+        var sender = self.sender^
+        try:
+            self.func(wio, sender)
+        except:
+            pass
+        sender^.finish(wio)
 
 
 def _sse_spawn_entry[
     F: def(mut WebIo, mut SseSender) raises -> None
-](mut wio: WebIo, raw_arg: MutOpaquePointer[MutUntrackedOrigin]):
-    var box_ptr = raw_arg.unsafe_bitcast[_SseTaskBox[F]]()
-    var func = box_ptr[].func.unsafe_ptr().unsafe_take_pointee()
-    var sender = box_ptr[].sender.unsafe_ptr().unsafe_take_pointee()
-    box_ptr[].has_payload = False
-    try:
-        func(wio, sender)
-    except:
-        pass
-    sender^.finish(wio)
+](mut wio: WebIo, var payload: _SseTaskPayload[F]):
+    payload^.run(wio)
 
 
 # ===-----------------------------------------------------------------------===#
@@ -368,7 +322,7 @@ def _sse_spawn_entry[
 
 @inline(.always)
 def _retain_tracker_ptr(
-    tracker: Optional[MutPointer[ShardStreamTracker, MutUntrackedOrigin]]
+    tracker: Optional[MutPointer[ShardStreamTracker, MutUnsafeUntrackedOrigin]]
 ) -> Optional[ShardStreamTracker]:
     if case .some(tp) = tracker:
         return Optional(tp[].copy())
@@ -433,7 +387,7 @@ struct Sse(Deinitable, IntoResponse, Movable):
         capacity: Int = 16,
         parent_stop: StopToken = StopToken(),
         tracker: Optional[
-            MutPointer[ShardStreamTracker, MutUntrackedOrigin]
+            MutPointer[ShardStreamTracker, MutUnsafeUntrackedOrigin]
         ] = None,
     ) -> Tuple[Sse, SseSender]:
         """Creates an `(Sse, SseSender)` pair backed by Tier-1 `BodyChannel`."""
@@ -452,7 +406,7 @@ struct Sse(Deinitable, IntoResponse, Movable):
         capacity: Int = 16,
         parent_stop: StopToken = StopToken(),
         tracker: Optional[
-            MutPointer[ShardStreamTracker, MutUntrackedOrigin]
+            MutPointer[ShardStreamTracker, MutUnsafeUntrackedOrigin]
         ] = None,
     ) -> Tuple[Sse, SseSender]:
         """Creates an `(Sse, SseSender)` pair bound to `io`'s shard worker."""
@@ -473,7 +427,7 @@ struct Sse(Deinitable, IntoResponse, Movable):
         capacity: Int = 16,
         parent_stop: StopToken = StopToken(),
         tracker: Optional[
-            MutPointer[ShardStreamTracker, MutUntrackedOrigin]
+            MutPointer[ShardStreamTracker, MutUnsafeUntrackedOrigin]
         ] = None,
         usable_stack_bytes: Int = 0,
     ) raises WebError -> Self:
@@ -486,55 +440,14 @@ struct Sse(Deinitable, IntoResponse, Movable):
         )
         var sse = Sse(body^)
         var sender = SseSender(tx^, extra_stop, retained.copy())
-        var box_alloc = alloc(Layout[_SseTaskBox[F]].single())
-        var box_ptr = box_alloc^.unsafe_leak()
-
-        var f_holder = MaybeUninit[F](producer^)
-        var s_holder = MaybeUninit[SseSender](sender^)
-        var t_holder = MaybeUninit[Optional[ShardStreamTracker]](
-            retained.copy()
-        )
-        var fp = f_holder.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-        var sp = s_holder.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-        var tp = t_holder.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-
-        def _mk_box() {imm fp, imm sp, imm tp} -> _SseTaskBox[F]:
-            return _SseTaskBox[F](
-                fp.unsafe_take_pointee(),
-                sp.unsafe_take_pointee(),
-                tp.unsafe_take_pointee(),
-            )
-
-        box_ptr.unsafe_write(init_with=_mk_box)
-        forget_deinit(f_holder^)
-        forget_deinit(s_holder^)
-        forget_deinit(t_holder^)
-
-        box_ptr[].done_node.reset(resume_fn=_sse_done_resume[F])
-        var wn_ptr = Pointer(to=box_ptr[].done_node).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
-        if case .some(ref tr) = retained:
-            Pointer(to=tr).unsafe_mut_cast[True]()[].begin_producer()
-
-        var wio = WebIo.from_io(io)
         try:
-            wio.spawn_task(
-                _sse_spawn_entry[F],
-                box_ptr.unsafe_bitcast[NoneType](),
-                wn_ptr,
+            spawn_tracked_task[_SseTaskPayload[F], _sse_spawn_entry[F]](
+                io,
+                _SseTaskPayload[F](producer^, sender^),
+                retained^,
                 usable_stack_bytes,
             )
         except err:
-            if case .some(ref tr) = retained:
-                Pointer(to=tr).unsafe_mut_cast[True]()[].end_producer()
-            box_ptr.unsafe_deinit_pointee()
-            dealloc(
-                Allocation[_SseTaskBox[F]](
-                    unsafe_owned_ptr=box_ptr,
-                    layout=Layout[_SseTaskBox[F]].single(),
-                )
-            )
             _ = sse^
             raise WebError.from_io_error(err, "failed to spawn sse producer")
         return sse^

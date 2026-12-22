@@ -9,7 +9,7 @@ and polymorphic RFC 7519 claims such as `aud: OneOf[String, List[String]]`.
 
 from mojn import ParseLimits, from_json
 from perno.bytes import Bytes
-from perno.spi import Send
+from perno.spi import EagerIo, Send
 from perno_http import StatusCode
 from perno_web import (
     FromRequestParts,
@@ -19,6 +19,8 @@ from perno_web import (
 )
 from perno_web.auth import JwtHeader, VerifiedJwt
 from perno_web.spi import OpenApiInput, RouteSchema, SchemaRegistry
+
+from .error import fill_hash_seed
 
 
 def decode_jwt_claims[
@@ -103,9 +105,16 @@ struct MojnJwtClaims[T: Deinitable & Movable](
     @staticmethod
     def from_request_parts(mut parts: RequestParts) raises Rejection -> Self:
         var verified = VerifiedJwt.from_request_parts(parts)
+        var hash_seed: UInt64
+        if case .some(var wio) = parts.io_opt():
+            hash_seed = fill_hash_seed(wio)
+        else:
+            var eager = EagerIo()
+            hash_seed = fill_hash_seed(eager)
         var limits = ParseLimits.web(
             max_depth=parts.limits.json_max_depth,
             max_bytes=max(len(verified.claims_bytes()) + 64, 1024),
+            hash_seed=hash_seed,
         )
         var decoded = decode_jwt_claims[Self.T](verified, limits=limits)
         return Self(

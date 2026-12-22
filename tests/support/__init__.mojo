@@ -4,7 +4,7 @@ from std.collections import Span
 from std.testing import assert_equal, assert_true
 
 from perno.bytes import Bytes, BytesMut
-from perno.io.traits import Io
+from perno.spi import Io
 from perno_http.body import Body
 from perno_http.headers import HeaderId, HeaderMap
 from perno_http.method import Method

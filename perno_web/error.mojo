@@ -4,7 +4,7 @@ from std.collections import Span
 
 from perno import IoError
 from perno.bytes import Bytes, BytesMut
-from perno.spi import Send
+from perno.spi import Send, Sync
 from perno_http import (
     Body,
     HeaderId,
@@ -14,6 +14,7 @@ from perno_http import (
     Response,
     StatusCode,
 )
+from perno_web._fmt import append_json_escaped
 
 
 # ===-----------------------------------------------------------------------===#
@@ -33,222 +34,263 @@ trait IntoResponse(Movable):
 # ===-----------------------------------------------------------------------===#
 
 
-@fieldwise_init
-struct WebErrorCode(
-    Defaultable, Equatable, Hashable, Send, TrivialRegisterPassable, Writable
-):
-    """Compact numeric web framework, extractor, routing, and protocol error codes.
-    """
+enum WebErrorCode(Defaultable, Send, Sync, Writable):
+    """Compact web framework, extractor, routing, and protocol error codes."""
 
-    var code: Int32
+    case ok
+    case bad_request
+    case unauthorized
+    case forbidden
+    case not_found
+    case method_not_allowed
+    case payload_too_large
+    case unsupported_media_type
+    case range_not_satisfiable
+    case invalid_json
+    case invalid_form
+    case invalid_multipart
+    case invalid_path_param
+    case invalid_query
+    case invalid_cookie
+    case decompression_limit
+    case corrupt_compressed_body
+    case path_traversal
+    case ws_handshake_failed
+    case ws_protocol_error
+    case ws_invalid_utf8
+    case ws_message_too_big
+    case timeout
+    case internal
+    case invalid_route
+    case upgrade_required
+    case io
+    case http
+    case too_many_requests
+    case csrf_failed
+    case invalid_token
+    case session_error
+    case disk_spool_limit
 
-    comptime OK = Self(0)
-    comptime BAD_REQUEST = Self(1)
-    comptime UNAUTHORIZED = Self(2)
-    comptime FORBIDDEN = Self(3)
-    comptime NOT_FOUND = Self(4)
-    comptime METHOD_NOT_ALLOWED = Self(5)
-    comptime PAYLOAD_TOO_LARGE = Self(6)
-    comptime UNSUPPORTED_MEDIA_TYPE = Self(7)
-    comptime RANGE_NOT_SATISFIABLE = Self(8)
-    comptime INVALID_JSON = Self(9)
-    comptime INVALID_FORM = Self(10)
-    comptime INVALID_MULTIPART = Self(11)
-    comptime INVALID_PATH_PARAM = Self(12)
-    comptime INVALID_QUERY = Self(13)
-    comptime INVALID_COOKIE = Self(14)
-    comptime DECOMPRESSION_LIMIT = Self(15)
-    comptime CORRUPT_COMPRESSED_BODY = Self(16)
-    comptime PATH_TRAVERSAL = Self(17)
-    comptime WS_HANDSHAKE_FAILED = Self(18)
-    comptime WS_PROTOCOL_ERROR = Self(19)
-    comptime WS_INVALID_UTF8 = Self(20)
-    comptime WS_MESSAGE_TOO_BIG = Self(21)
-    comptime TIMEOUT = Self(22)
-    comptime INTERNAL = Self(23)
-    comptime INVALID_ROUTE = Self(24)
-    comptime UPGRADE_REQUIRED = Self(25)
-    comptime IO = Self(26)
-    comptime HTTP = Self(27)
-    comptime TOO_MANY_REQUESTS = Self(28)
-    comptime CSRF_FAILED = Self(29)
-    comptime INVALID_TOKEN = Self(30)
-    comptime SESSION_ERROR = Self(31)
-    comptime DISK_SPOOL_LIMIT = Self(32)
+    comptime OK = Self.ok
+    comptime BAD_REQUEST = Self.bad_request
+    comptime UNAUTHORIZED = Self.unauthorized
+    comptime FORBIDDEN = Self.forbidden
+    comptime NOT_FOUND = Self.not_found
+    comptime METHOD_NOT_ALLOWED = Self.method_not_allowed
+    comptime PAYLOAD_TOO_LARGE = Self.payload_too_large
+    comptime UNSUPPORTED_MEDIA_TYPE = Self.unsupported_media_type
+    comptime RANGE_NOT_SATISFIABLE = Self.range_not_satisfiable
+    comptime INVALID_JSON = Self.invalid_json
+    comptime INVALID_FORM = Self.invalid_form
+    comptime INVALID_MULTIPART = Self.invalid_multipart
+    comptime INVALID_PATH_PARAM = Self.invalid_path_param
+    comptime INVALID_QUERY = Self.invalid_query
+    comptime INVALID_COOKIE = Self.invalid_cookie
+    comptime DECOMPRESSION_LIMIT = Self.decompression_limit
+    comptime CORRUPT_COMPRESSED_BODY = Self.corrupt_compressed_body
+    comptime PATH_TRAVERSAL = Self.path_traversal
+    comptime WS_HANDSHAKE_FAILED = Self.ws_handshake_failed
+    comptime WS_PROTOCOL_ERROR = Self.ws_protocol_error
+    comptime WS_INVALID_UTF8 = Self.ws_invalid_utf8
+    comptime WS_MESSAGE_TOO_BIG = Self.ws_message_too_big
+    comptime TIMEOUT = Self.timeout
+    comptime INTERNAL = Self.internal
+    comptime INVALID_ROUTE = Self.invalid_route
+    comptime UPGRADE_REQUIRED = Self.upgrade_required
+    comptime IO = Self.io
+    comptime HTTP = Self.http
+    comptime TOO_MANY_REQUESTS = Self.too_many_requests
+    comptime CSRF_FAILED = Self.csrf_failed
+    comptime INVALID_TOKEN = Self.invalid_token
+    comptime SESSION_ERROR = Self.session_error
+    comptime DISK_SPOOL_LIMIT = Self.disk_spool_limit
 
     @inline(.always)
     def __init__(out self):
-        self.code = 0
+        self = Self.ok
 
     @inline(.always)
     def name(self) -> StaticString:
-        match self.code:
-            case 0:
+        match self:
+            case .ok:
                 return "OK"
-            case 1:
+            case .bad_request:
                 return "BAD_REQUEST"
-            case 2:
+            case .unauthorized:
                 return "UNAUTHORIZED"
-            case 3:
+            case .forbidden:
                 return "FORBIDDEN"
-            case 4:
+            case .not_found:
                 return "NOT_FOUND"
-            case 5:
+            case .method_not_allowed:
                 return "METHOD_NOT_ALLOWED"
-            case 6:
+            case .payload_too_large:
                 return "PAYLOAD_TOO_LARGE"
-            case 7:
+            case .unsupported_media_type:
                 return "UNSUPPORTED_MEDIA_TYPE"
-            case 8:
+            case .range_not_satisfiable:
                 return "RANGE_NOT_SATISFIABLE"
-            case 9:
+            case .invalid_json:
                 return "INVALID_JSON"
-            case 10:
+            case .invalid_form:
                 return "INVALID_FORM"
-            case 11:
+            case .invalid_multipart:
                 return "INVALID_MULTIPART"
-            case 12:
+            case .invalid_path_param:
                 return "INVALID_PATH_PARAM"
-            case 13:
+            case .invalid_query:
                 return "INVALID_QUERY"
-            case 14:
+            case .invalid_cookie:
                 return "INVALID_COOKIE"
-            case 15:
+            case .decompression_limit:
                 return "DECOMPRESSION_LIMIT"
-            case 16:
+            case .corrupt_compressed_body:
                 return "CORRUPT_COMPRESSED_BODY"
-            case 17:
+            case .path_traversal:
                 return "PATH_TRAVERSAL"
-            case 18:
+            case .ws_handshake_failed:
                 return "WS_HANDSHAKE_FAILED"
-            case 19:
+            case .ws_protocol_error:
                 return "WS_PROTOCOL_ERROR"
-            case 20:
+            case .ws_invalid_utf8:
                 return "WS_INVALID_UTF8"
-            case 21:
+            case .ws_message_too_big:
                 return "WS_MESSAGE_TOO_BIG"
-            case 22:
+            case .timeout:
                 return "TIMEOUT"
-            case 23:
+            case .internal:
                 return "INTERNAL"
-            case 24:
+            case .invalid_route:
                 return "INVALID_ROUTE"
-            case 25:
+            case .upgrade_required:
                 return "UPGRADE_REQUIRED"
-            case 26:
+            case .io:
                 return "IO"
-            case 27:
+            case .http:
                 return "HTTP"
-            case 28:
+            case .too_many_requests:
                 return "TOO_MANY_REQUESTS"
-            case 29:
+            case .csrf_failed:
                 return "CSRF_FAILED"
-            case 30:
+            case .invalid_token:
                 return "INVALID_TOKEN"
-            case 31:
+            case .session_error:
                 return "SESSION_ERROR"
-            case 32:
+            case .disk_spool_limit:
                 return "DISK_SPOOL_LIMIT"
-            case _:
-                return "UNKNOWN"
 
     @inline(.always)
     def slug(self) -> StaticString:
         """Lowercase machine-readable error code for JSON error responses."""
-        match self.code:
-            case 0:
+        match self:
+            case .ok:
                 return "ok"
-            case 1:
+            case .bad_request:
                 return "bad_request"
-            case 2:
+            case .unauthorized:
                 return "unauthorized"
-            case 3:
+            case .forbidden:
                 return "forbidden"
-            case 4:
+            case .not_found:
                 return "not_found"
-            case 5:
+            case .method_not_allowed:
                 return "method_not_allowed"
-            case 6:
+            case .payload_too_large:
                 return "payload_too_large"
-            case 7:
+            case .unsupported_media_type:
                 return "unsupported_media_type"
-            case 8:
+            case .range_not_satisfiable:
                 return "range_not_satisfiable"
-            case 9:
+            case .invalid_json:
                 return "invalid_json"
-            case 10:
+            case .invalid_form:
                 return "invalid_form"
-            case 11:
+            case .invalid_multipart:
                 return "invalid_multipart"
-            case 12:
+            case .invalid_path_param:
                 return "invalid_path_param"
-            case 13:
+            case .invalid_query:
                 return "invalid_query"
-            case 14:
+            case .invalid_cookie:
                 return "invalid_cookie"
-            case 15:
+            case .decompression_limit:
                 return "decompression_limit"
-            case 16:
+            case .corrupt_compressed_body:
                 return "corrupt_compressed_body"
-            case 17:
+            case .path_traversal:
                 return "path_traversal"
-            case 18:
+            case .ws_handshake_failed:
                 return "ws_handshake_failed"
-            case 19:
+            case .ws_protocol_error:
                 return "ws_protocol_error"
-            case 20:
+            case .ws_invalid_utf8:
                 return "ws_invalid_utf8"
-            case 21:
+            case .ws_message_too_big:
                 return "ws_message_too_big"
-            case 22:
+            case .timeout:
                 return "timeout"
-            case 23:
+            case .internal:
                 return "internal"
-            case 24:
+            case .invalid_route:
                 return "invalid_route"
-            case 25:
+            case .upgrade_required:
                 return "upgrade_required"
-            case 26:
+            case .io:
                 return "io"
-            case 27:
+            case .http:
                 return "http"
-            case 28:
+            case .too_many_requests:
                 return "too_many_requests"
-            case 29:
+            case .csrf_failed:
                 return "csrf_failed"
-            case 30:
+            case .invalid_token:
                 return "invalid_token"
-            case 31:
+            case .session_error:
                 return "session_error"
-            case 32:
+            case .disk_spool_limit:
                 return "disk_spool_limit"
-            case _:
-                return "unknown"
 
     @inline(.always)
     def default_status(self) -> StatusCode:
-        match self.code:
-            case 1 | 9 | 10 | 11 | 12 | 13 | 14 | 16 | 18 | 19 | 20:
+        match self:
+            case (
+                .bad_request
+                | .invalid_json
+                | .invalid_form
+                | .invalid_multipart
+                | .invalid_path_param
+                | .invalid_query
+                | .invalid_cookie
+                | .corrupt_compressed_body
+                | .ws_handshake_failed
+                | .ws_protocol_error
+                | .ws_invalid_utf8
+            ):
                 return StatusCode.BAD_REQUEST
-            case 2 | 30:
+            case .unauthorized | .invalid_token:
                 return StatusCode.UNAUTHORIZED
-            case 3 | 17 | 29:
+            case .forbidden | .path_traversal | .csrf_failed:
                 return StatusCode.FORBIDDEN
-            case 4:
+            case .not_found:
                 return StatusCode.NOT_FOUND
-            case 5:
+            case .method_not_allowed:
                 return StatusCode.METHOD_NOT_ALLOWED
-            case 6 | 15 | 21 | 32:
+            case (
+                .payload_too_large
+                | .decompression_limit
+                | .ws_message_too_big
+                | .disk_spool_limit
+            ):
                 return StatusCode.PAYLOAD_TOO_LARGE
-            case 7:
+            case .unsupported_media_type:
                 return StatusCode.UNSUPPORTED_MEDIA_TYPE
-            case 8:
+            case .range_not_satisfiable:
                 return StatusCode.RANGE_NOT_SATISFIABLE
-            case 22:
+            case .timeout:
                 return StatusCode.REQUEST_TIMEOUT
-            case 25:
+            case .upgrade_required:
                 return StatusCode.UPGRADE_REQUIRED
-            case 28:
+            case .too_many_requests:
                 return StatusCode.TOO_MANY_REQUESTS
             case _:
                 return StatusCode.INTERNAL_SERVER_ERROR
@@ -258,34 +300,74 @@ struct WebErrorCode(
 
 
 # ===-----------------------------------------------------------------------===#
-# JSON Safe Escaping Helper (No Internal Stack / Path Leaks)
+# HttpErrorCode -> (StatusCode, WebErrorCode) Accurate Mapping
 # ===-----------------------------------------------------------------------===#
 
 
-def _append_json_escaped(mut out: BytesMut, data: Span[UInt8, _]):
-    comptime hex = "0123456789abcdef"
-    for i in range(len(data)):
-        var b = data[i]
-        if b == UInt8(ord('"')):
-            out.extend('\\"'.as_bytes())
-        elif b == UInt8(ord("\\")):
-            out.extend("\\\\".as_bytes())
-        elif b == 0x08:
-            out.extend("\\b".as_bytes())
-        elif b == 0x0C:
-            out.extend("\\f".as_bytes())
-        elif b == 0x0A:
-            out.extend("\\n".as_bytes())
-        elif b == 0x0D:
-            out.extend("\\r".as_bytes())
-        elif b == 0x09:
-            out.extend("\\t".as_bytes())
-        elif b < 0x20:
-            out.extend("\\u00".as_bytes())
-            out.push(hex.as_bytes()[Int(b >> 4)])
-            out.push(hex.as_bytes()[Int(b & 0xF)])
-        else:
-            out.push(b)
+def _map_http_error_code(
+    hcode: HttpErrorCode,
+) -> Tuple[StatusCode, WebErrorCode]:
+    """Maps all 35 `perno_http.HttpErrorCode` variants to accurate HTTP statuses and `WebErrorCode`s.
+    """
+    match hcode.code:
+        case 0:  # OK
+            return (StatusCode.OK, WebErrorCode.OK)
+        case 1:  # INVALID_METHOD
+            return (StatusCode.BAD_REQUEST, WebErrorCode.BAD_REQUEST)
+        case 2:  # INVALID_URI
+            return (StatusCode.BAD_REQUEST, WebErrorCode.BAD_REQUEST)
+        case 3:  # INVALID_VERSION
+            return (StatusCode.HTTP_VERSION_NOT_SUPPORTED, WebErrorCode.HTTP)
+        case 4:  # INVALID_STATUS
+            return (StatusCode.BAD_GATEWAY, WebErrorCode.HTTP)
+        case 5 | 6 | 7 | 8 | 9:  # INVALID_HEADER_*, *_CONTENT_LENGTH, SMUGGLING_CL_TE
+            return (StatusCode.BAD_REQUEST, WebErrorCode.BAD_REQUEST)
+        case 10:  # UNSUPPORTED_TRANSFER_ENCODING
+            return (StatusCode.NOT_IMPLEMENTED, WebErrorCode.HTTP)
+        case 11 | 12:  # HEADER_TOO_LARGE, TOO_MANY_HEADERS
+            return (
+                StatusCode.REQUEST_HEADER_FIELDS_TOO_LARGE,
+                WebErrorCode.BAD_REQUEST,
+            )
+        case 13:  # URI_TOO_LONG
+            return (StatusCode.URI_TOO_LONG, WebErrorCode.BAD_REQUEST)
+        case 14:  # INCOMPLETE
+            return (StatusCode.BAD_REQUEST, WebErrorCode.BAD_REQUEST)
+        case 15:  # BODY_TOO_LARGE
+            return (
+                StatusCode.PAYLOAD_TOO_LARGE,
+                WebErrorCode.PAYLOAD_TOO_LARGE,
+            )
+        case 16:  # EXPECTATION_FAILED
+            return (StatusCode.EXPECTATION_FAILED, WebErrorCode.BAD_REQUEST)
+        case 17 | 18 | 19 | 20 | 22:  # H2 PROTOCOL/FLOW_CONTROL/FRAME_SIZE/COMPRESSION/STREAM_CLOSED
+            return (StatusCode.BAD_REQUEST, WebErrorCode.HTTP)
+        case 21:  # ENHANCE_YOUR_CALM
+            return (
+                StatusCode.TOO_MANY_REQUESTS,
+                WebErrorCode.TOO_MANY_REQUESTS,
+            )
+        case 23 | 26 | 31:  # REFUSED_STREAM, STOPPED, POOL_EXHAUSTED
+            return (StatusCode.SERVICE_UNAVAILABLE, WebErrorCode.HTTP)
+        case 24 | 25:  # CANCEL, TIMEOUT
+            return (StatusCode.REQUEST_TIMEOUT, WebErrorCode.TIMEOUT)
+        case 27:  # IO
+            return (StatusCode.INTERNAL_SERVER_ERROR, WebErrorCode.IO)
+        case 28 | 29:  # TLS, TOO_MANY_REDIRECTS
+            return (StatusCode.BAD_GATEWAY, WebErrorCode.HTTP)
+        case 30:  # NON_REPLAYABLE_REDIRECT_BODY
+            return (StatusCode.BAD_REQUEST, WebErrorCode.HTTP)
+        case 32:  # CONNECTION_CLOSED
+            return (StatusCode.BAD_GATEWAY, WebErrorCode.IO)
+        case 33 | 34:  # INVALID_CONFIG, INTERNAL_ERROR
+            return (StatusCode.INTERNAL_SERVER_ERROR, WebErrorCode.INTERNAL)
+        case _:
+            return (StatusCode.INTERNAL_SERVER_ERROR, WebErrorCode.HTTP)
+
+
+# ===-----------------------------------------------------------------------===#
+# JSON Safe Escaping Helper (No Internal Stack / Path Leaks)
+# ===-----------------------------------------------------------------------===#
 
 
 def _format_rejection_json_span(
@@ -296,9 +378,9 @@ def _format_rejection_json_span(
     var est = 32 + len(slug) + len(msg_to_emit)
     var buf = BytesMut(capacity=est)
     buf.extend('{"error":{"code":"'.as_bytes())
-    _append_json_escaped(buf, slug)
+    append_json_escaped(buf, slug)
     buf.extend('","message":"'.as_bytes())
-    _append_json_escaped(buf, msg_to_emit)
+    append_json_escaped(buf, msg_to_emit)
     buf.extend('"}}'.as_bytes())
     return buf^.freeze()
 
@@ -491,21 +573,21 @@ struct Rejection(
 
     @staticmethod
     def from_http_error(err: HttpError) -> Self:
-        if err.code == HttpErrorCode.BODY_TOO_LARGE:
-            return Self.payload_too_large(err.message)
-        if err.code == HttpErrorCode.TIMEOUT:
-            return Self.timeout(err.message)
-        if (
-            err.code == HttpErrorCode.INVALID_METHOD
-            or err.code == HttpErrorCode.INVALID_URI
-            or err.code == HttpErrorCode.INVALID_HEADER_NAME
-            or err.code == HttpErrorCode.INVALID_HEADER_VALUE
-            or err.code == HttpErrorCode.INVALID_CONTENT_LENGTH
-            or err.code == HttpErrorCode.CONFLICTING_CONTENT_LENGTH
-            or err.code == HttpErrorCode.INCOMPLETE
-        ):
-            return Self.bad_request(err.message)
-        return Self.internal("internal server error")
+        var mapped = _map_http_error_code(err.code)
+        var st = mapped[0]
+        var wcode = mapped[1]
+        if st.as_u16() >= 500:
+            var msg: StaticString = "internal server error"
+            if st == StatusCode.NOT_IMPLEMENTED:
+                msg = "not implemented"
+            elif st == StatusCode.BAD_GATEWAY:
+                msg = "bad gateway"
+            elif st == StatusCode.SERVICE_UNAVAILABLE:
+                msg = "service unavailable"
+            elif st == StatusCode.HTTP_VERSION_NOT_SUPPORTED:
+                msg = "http version not supported"
+            return Self(status=st, code=wcode, message=msg)
+        return Self(status=st, code=wcode, message=err.message)
 
     @staticmethod
     def from_web_error(err: WebError) -> Self:
@@ -681,17 +763,12 @@ struct WebError(
 
     @staticmethod
     def from_http_error(err: HttpError) -> Self:
-        var status = StatusCode.INTERNAL_SERVER_ERROR
-        var code = WebErrorCode.HTTP
-        if err.code == HttpErrorCode.BODY_TOO_LARGE:
-            status = StatusCode.PAYLOAD_TOO_LARGE
-            code = WebErrorCode.PAYLOAD_TOO_LARGE
-        elif err.code == HttpErrorCode.TIMEOUT:
-            status = StatusCode.REQUEST_TIMEOUT
-            code = WebErrorCode.TIMEOUT
+        var mapped = _map_http_error_code(err.code)
+        var st = mapped[0]
+        var wcode = mapped[1]
         return Self(
-            code=code,
-            status=Optional(status),
+            code=wcode,
+            status=Optional(st),
             message=err.message,
             http_error=Optional(err.copy()),
         )

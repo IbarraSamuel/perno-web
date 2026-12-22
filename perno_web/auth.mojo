@@ -245,36 +245,26 @@ struct ApiKeyAuth[header_name: StaticString = "x-api-key"](
 # ===-----------------------------------------------------------------------===#
 
 
-@fieldwise_init
-struct JwtAlgorithm(
-    Copyable,
-    Defaultable,
-    Equatable,
-    Hashable,
-    Movable,
-    Send,
-    Sync,
-    TrivialRegisterPassable,
-    Writable,
-):
+enum JwtAlgorithm(Defaultable, Send, Sync, Writable):
     """Supported JWT signature algorithms (explicitly excludes `alg=none`)."""
 
-    var code: UInt8
+    case hs256
+    case eddsa
 
-    comptime HS256 = Self(1)
-    comptime EDDSA = Self(2)
+    comptime HS256 = Self.hs256
+    comptime EDDSA = Self.eddsa
 
     @inline(.always)
     def __init__(out self):
-        self.code = 1
+        self = Self.hs256
 
     @inline(.always)
     def as_static_string(self) -> StaticString:
-        if self.code == 1:
-            return "HS256"
-        if self.code == 2:
-            return "EdDSA"
-        return "UNKNOWN"
+        match self:
+            case .hs256:
+                return "HS256"
+            case .eddsa:
+                return "EdDSA"
 
     @staticmethod
     def parse(s: Span[UInt8, _]) -> Optional[Self]:
@@ -924,7 +914,7 @@ struct JwtSigner(Deinitable, Movable, Send):
     ) raises WebError -> String:
         var hdr_bm = BytesMut(capacity=64)
         var w = JsonWriter(
-            Pointer(to=hdr_bm).unsafe_origin_cast[MutUntrackedOrigin]()
+            Pointer(to=hdr_bm).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         w.begin_object()
         w.key("alg")
@@ -959,7 +949,7 @@ struct JwtSigner(Deinitable, Movable, Send):
     def sign[Claims: Movable](self, claims: Claims) raises WebError -> String:
         var bm = BytesMut(capacity=256)
         var w = JsonWriter(
-            Pointer(to=bm).unsafe_origin_cast[MutUntrackedOrigin]()
+            Pointer(to=bm).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         write_json_value(claims, w)
         return self.sign_claims_json(bm.as_span())

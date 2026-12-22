@@ -122,8 +122,9 @@ struct RequestIdService[S: Service](
         self._trust_incoming = trust_incoming
         self._pool = LocalRc(
             ResponseScratchPool(
-                slab_size=4096,
+                slab_size=64,
                 ring_size=ResponseScratchPool.DEFAULT_RING_SIZE,
+                max_retained_slab_bytes=256,
                 shard_id=shard_id,
                 epoch_salt=epoch_salt,
                 defer_io_salt_seed=not Bool(epoch_salt),

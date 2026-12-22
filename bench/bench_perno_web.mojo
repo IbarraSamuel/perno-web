@@ -75,8 +75,8 @@ from perno_web.spi import WebIo, serve_on_runtime
 comptime HELLO_BODY: StaticString = "Hello, World!"
 
 comptime _BenchThreadFn = def(
-    MutOpaquePointer[MutUntrackedOrigin]
-) thin -> MutOpaquePointer[MutUntrackedOrigin]
+    MutOpaquePointer[MutUnsafeUntrackedOrigin]
+) thin -> MutOpaquePointer[MutUnsafeUntrackedOrigin]
 
 
 struct _BenchThread(Movable):
@@ -96,11 +96,11 @@ struct _BenchThread(Movable):
 
     @staticmethod
     def spawn(
-        entry: _BenchThreadFn, arg: MutOpaquePointer[MutUntrackedOrigin]
+        entry: _BenchThreadFn, arg: MutOpaquePointer[MutUnsafeUntrackedOrigin]
     ) raises -> Self:
         var t = Self()
         var h: UInt = 0
-        var null_attr = Optional[MutOpaquePointer[MutUntrackedOrigin]]()
+        var null_attr = Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]()
         var rc = external_call["pthread_create", c_int](
             Pointer(to=h), null_attr, entry, arg
         )
@@ -116,8 +116,8 @@ struct _BenchThread(Movable):
         self._active = False
         var null_ret = Optional[
             MutPointer[
-                Optional[MutOpaquePointer[MutUntrackedOrigin]],
-                MutUntrackedOrigin,
+                Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]],
+                MutUnsafeUntrackedOrigin,
             ]
         ]()
         return external_call["pthread_join", c_int](self._handle, null_ret)
@@ -126,8 +126,8 @@ struct _BenchThread(Movable):
         if self._active:
             var null_ret = Optional[
                 MutPointer[
-                    Optional[MutOpaquePointer[MutUntrackedOrigin]],
-                    MutUntrackedOrigin,
+                    Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]],
+                    MutUnsafeUntrackedOrigin,
                 ]
             ]()
             _ = external_call["pthread_join", c_int](self._handle, null_ret)
@@ -265,14 +265,14 @@ def _register_w2_routes(mut app: App) raises:
 
 
 struct _ReadyWatchArgs(not Movable):
-    var ready_flag: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
-    var bound_addr: MutPointer[SockAddr, MutUntrackedOrigin]
+    var ready_flag: MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin]
+    var bound_addr: MutPointer[SockAddr, MutUnsafeUntrackedOrigin]
     var ready_file: String
 
     def __init__(
         out self,
-        ready_flag: MutPointer[Atomic[UInt8], MutUntrackedOrigin],
-        bound_addr: MutPointer[SockAddr, MutUntrackedOrigin],
+        ready_flag: MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin],
+        bound_addr: MutPointer[SockAddr, MutUnsafeUntrackedOrigin],
         ready_file: String,
     ):
         self.ready_flag = ready_flag
@@ -281,8 +281,8 @@ struct _ReadyWatchArgs(not Movable):
 
 
 def _ready_watcher_entry(
-    opaque: MutOpaquePointer[MutUntrackedOrigin],
-) -> MutOpaquePointer[MutUntrackedOrigin]:
+    opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+) -> MutOpaquePointer[MutUnsafeUntrackedOrigin]:
     var arg = opaque.unsafe_bitcast[_ReadyWatchArgs]()
     while arg[].ready_flag[].load[ordering=Ordering.acquire]() == 0:
         sleep(0.002)
@@ -294,7 +294,7 @@ def _ready_watcher_entry(
         except:
             pass
     print("READY", port)
-    return MutOpaquePointer[MutUntrackedOrigin].unsafe_dangling()
+    return MutOpaquePointer[MutUnsafeUntrackedOrigin].unsafe_dangling()
 
 
 def _parse_int(s: String, default_val: Int) -> Int:
@@ -375,22 +375,26 @@ def _run_server_mode(
         var bound_addr = SockAddr()
         var ready = Atomic[UInt8](0)
         var watch_arg = _ReadyWatchArgs(
-            Pointer(to=ready).unsafe_origin_cast[MutUntrackedOrigin](),
-            Pointer(to=bound_addr).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=ready).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+            Pointer(to=bound_addr).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ](),
             ready_file,
         )
         var th = _BenchThread.spawn(
             _ready_watcher_entry,
             Pointer(to=watch_arg)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin](),
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         )
         var bind_addr = SockAddr.loopback(UInt16(port))
         var ob = Optional(
-            Pointer(to=bound_addr).unsafe_origin_cast[MutUntrackedOrigin]()
+            Pointer(to=bound_addr).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
         )
         var rf = Optional(
-            Pointer(to=ready).unsafe_origin_cast[MutUntrackedOrigin]()
+            Pointer(to=ready).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         if mode == "server-w4-h1" or mode == "server-w4-h2-tls":
             var layer = RequestIdLayer() | SecurityHeadersLayer()
@@ -463,9 +467,9 @@ def _build_client_config(
 
 struct _OpenLoopArg(Deinitable, Movable):
     var cli_ptr: MutPointer[
-        ClientHandle[MutUntrackedOrigin], MutUntrackedOrigin
+        ClientHandle[MutUnsafeUntrackedOrigin], MutUnsafeUntrackedOrigin
     ]
-    var hist_ptr: MutPointer[HdrLatencyHistogram, MutUntrackedOrigin]
+    var hist_ptr: MutPointer[HdrLatencyHistogram, MutUnsafeUntrackedOrigin]
     var uri: Uri
     var is_post: Bool
     var body_bytes: Bytes
@@ -475,15 +479,15 @@ struct _OpenLoopArg(Deinitable, Movable):
     var n_workers: Int
     var worker_idx: Int
     var total_reqs: Int
-    var ok_ptr: MutPointer[Int, MutUntrackedOrigin]
-    var err_ptr: MutPointer[Int, MutUntrackedOrigin]
+    var ok_ptr: MutPointer[Int, MutUnsafeUntrackedOrigin]
+    var err_ptr: MutPointer[Int, MutUnsafeUntrackedOrigin]
 
     def __init__(
         out self,
         cli_ptr: MutPointer[
-            ClientHandle[MutUntrackedOrigin], MutUntrackedOrigin
+            ClientHandle[MutUnsafeUntrackedOrigin], MutUnsafeUntrackedOrigin
         ],
-        hist_ptr: MutPointer[HdrLatencyHistogram, MutUntrackedOrigin],
+        hist_ptr: MutPointer[HdrLatencyHistogram, MutUnsafeUntrackedOrigin],
         uri: Uri,
         is_post: Bool,
         var body_bytes: Bytes,
@@ -493,8 +497,8 @@ struct _OpenLoopArg(Deinitable, Movable):
         n_workers: Int,
         worker_idx: Int,
         total_reqs: Int,
-        ok_ptr: MutPointer[Int, MutUntrackedOrigin],
-        err_ptr: MutPointer[Int, MutUntrackedOrigin],
+        ok_ptr: MutPointer[Int, MutUnsafeUntrackedOrigin],
+        err_ptr: MutPointer[Int, MutUnsafeUntrackedOrigin],
     ):
         self.cli_ptr = cli_ptr
         self.hist_ptr = hist_ptr
@@ -599,8 +603,8 @@ def _run_open_loop(
         with client^.closing(io) as cli:
             var cli_ptr = (
                 Pointer(to=cli)
-                .unsafe_bitcast[ClientHandle[MutUntrackedOrigin]]()
-                .unsafe_origin_cast[MutUntrackedOrigin]()
+                .unsafe_bitcast[ClientHandle[MutUnsafeUntrackedOrigin]]()
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             # Warmup connections
             for _ in range(n_conns * 2):
@@ -618,13 +622,13 @@ def _run_open_loop(
             var start_ns = UInt64(perf_counter_ns()) + UInt64(10_000_000)
             for i in range(n_conns):
                 var hp = Pointer(to=hists[i]).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
                 var op = Pointer(to=ok_counts[i]).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
                 var ep = Pointer(to=err_counts[i]).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ]()
                 grp.spawn(
                     io,

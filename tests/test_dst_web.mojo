@@ -31,10 +31,10 @@ from perno import (
     TcpStream,
 )
 from perno.bytes import Bytes, BytesMut
-from perno.core.traits import Send
-from perno.io.fs import File, create_dir
-from perno.io.traits import Io, IoGroup
-from perno.proactor import SimFaultConfig, SimProactor
+from perno.spi import Send
+from perno.spi import File, create_dir
+from perno.spi import Io, IoGroup
+from perno.spi import SimFaultConfig, SimProactor
 from perno.resilience.io import sleep_stoppable
 from perno.service import Service
 from perno.spi import CoreShard, FiberExecutor, ProactorConfig
@@ -248,16 +248,16 @@ def _slow_route(mut ctx: WebContext[WebIo]) raises -> Response:
 
 struct _DstWebSrvArg[S: Service & Copyable & Deinitable](Deinitable, Movable):
     var listener: TcpListener
-    var svc: MutPointer[Self.S, MutUntrackedOrigin]
-    var dc: MutPointer[DateCache, MutUntrackedOrigin]
+    var svc: MutPointer[Self.S, MutUnsafeUntrackedOrigin]
+    var dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin]
     var cfg: ServerConfig
     var tok: StopToken
 
     def __init__(
         out self,
         var listener: TcpListener,
-        svc: MutPointer[Self.S, MutUntrackedOrigin],
-        dc: MutPointer[DateCache, MutUntrackedOrigin],
+        svc: MutPointer[Self.S, MutUnsafeUntrackedOrigin],
+        dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin],
         var cfg: ServerConfig,
         tok: StopToken,
     ):
@@ -356,8 +356,8 @@ def _run_full_stack_dst(seed: UInt64, faults: SimFaultConfig) raises:
             io,
             _DstWebSrvArg(
                 l_plain^,
-                Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=svc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 ServerConfig(),
                 tok,
             ),
@@ -368,8 +368,8 @@ def _run_full_stack_dst(seed: UInt64, faults: SimFaultConfig) raises:
             io,
             _DstWebSrvArg(
                 l_tls^,
-                Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=svc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 ServerConfig(tls_acceptor=Optional(acc^)),
                 tok,
             ),
@@ -713,13 +713,13 @@ def test_dst_websocket_and_sse_abort_strict_fds() raises:
     def _entry(mut io: FiberIo[SimProactor]) raises -> Bool:
         var producer_woke_on_abort = Atomic[UInt8](0)
         var woke_ptr = Pointer(to=producer_woke_on_abort).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var tracker_holder = Optional[
-            MutPointer[ShardStreamTracker, MutUntrackedOrigin]
+            MutPointer[ShardStreamTracker, MutUnsafeUntrackedOrigin]
         ](None)
         var tph_ptr = Pointer(to=tracker_holder).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
 
         def _ws_echo(var ws: WebSocketUpgrade) -> Response:
@@ -787,8 +787,8 @@ def test_dst_websocket_and_sse_abort_strict_fds() raises:
             io,
             _DstWebSrvArg(
                 l^,
-                Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=svc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 ServerConfig(),
                 tok,
             ),

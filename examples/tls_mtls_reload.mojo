@@ -188,15 +188,15 @@ def _make_mtls_client_connector() raises -> TlsConnector:
 
 struct _TlsSrvArg[S: Copyable & Deinitable & Service](Deinitable, Movable):
     var listener: TlsListener
-    var svc: MutPointer[Self.S, MutUntrackedOrigin]
-    var dc: MutPointer[DateCache, MutUntrackedOrigin]
+    var svc: MutPointer[Self.S, MutUnsafeUntrackedOrigin]
+    var dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin]
     var tok: StopToken
 
     def __init__(
         out self,
         var listener: TlsListener,
-        svc: MutPointer[Self.S, MutUntrackedOrigin],
-        dc: MutPointer[DateCache, MutUntrackedOrigin],
+        svc: MutPointer[Self.S, MutUnsafeUntrackedOrigin],
+        dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin],
         tok: StopToken,
     ):
         self.listener = listener^
@@ -250,8 +250,8 @@ def main() raises:
             io,
             _TlsSrvArg(
                 tls_l^,
-                Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=svc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 stop_src.token(),
             ),
             _serve_tls_task[type_of(svc)],

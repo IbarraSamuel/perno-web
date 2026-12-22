@@ -1027,7 +1027,7 @@ def test_session_layer_dst_ttl_regen_destroy_and_lru() raises:
     assert_true(res.zero_leaks)
 
 
-def _noop_test_state_drop(p: MutOpaquePointer[MutUntrackedOrigin]):
+def _noop_test_state_drop(p: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
     _ = p
 
 
@@ -1263,7 +1263,7 @@ def test_jwt_fail_closed_without_clock() raises:
         _TypeStateSlot(
             Pointer(to=ring)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin](),
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             thash,
             tname,
             _noop_test_state_drop,
@@ -1280,7 +1280,7 @@ def test_jwt_fail_closed_without_clock() raises:
     parts._app_states = Optional(
         Pointer(to=slots)
         .unsafe_mut_cast[False]()
-        .unsafe_origin_cast[ImmUntrackedOrigin]()
+        .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     )
     assert_equal(parts.wall_now_ns(), UInt64(0))
     assert_false(Bool(parts.try_wall_now_ns()))
@@ -1320,7 +1320,7 @@ def test_jwt_fail_closed_without_clock() raises:
     parts_ok._app_states = Optional(
         Pointer(to=slots)
         .unsafe_mut_cast[False]()
-        .unsafe_origin_cast[ImmUntrackedOrigin]()
+        .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     )
     parts_ok._wall_now_ns = UInt64(1_700_000_500) * UInt64(1_000_000_000)
     var ok_jwt = VerifiedJwt.from_request_parts(parts_ok)
@@ -1373,6 +1373,56 @@ def test_in_memory_session_store_o1_lru_and_seeded_hashing() raises:
         return True
 
     var res = sim_run(_entry, seed=405, strict_fds=True)
+    assert_true(res.value)
+    assert_true(res.zero_leaks)
+
+
+def test_session_config_validated_before_store_save_and_jwt_enum() raises:
+    """Tests P2-12 (`SessionConfig` validated before `store.save`) & P2-19d (`JwtAlgorithm` enum).
+    """
+    var alg_h: JwtAlgorithm = .hs256
+    var alg_e: JwtAlgorithm = .eddsa
+    assert_equal(alg_h, JwtAlgorithm.HS256)
+    assert_equal(alg_e, JwtAlgorithm.EDDSA)
+    assert_equal(alg_h.as_static_string(), "HS256")
+    assert_equal(alg_e.as_static_string(), "EdDSA")
+
+    def _entry(mut io: FiberIo[SimProactor]) raises -> Bool:
+        var store = InMemorySessionStore(max_sessions=16)
+        # Invalid SessionConfig: default "__Host-sid" with secure=False
+        var bad_cfg = SessionConfig(secure=False)
+        var val_failed = False
+        try:
+            bad_cfg.validate()
+        except err:
+            val_failed = err.code == WebErrorCode.INVALID_COOKIE
+        assert_true(val_failed)
+
+        var r = Router()
+
+        def _login(var sess: Session) raises -> StaticString:
+            sess.insert("uid", "42")
+            return "logged-in"
+
+        r.post("/login", _login)
+        var svc = SessionLayer(store, bad_cfg).layer(App(r^).into_service())
+        var tok = StopToken()
+        var call_failed = False
+        try:
+            _ = svc.call(
+                io,
+                Request(Method.POST, Uri.parse(Bytes.from_static("/login"))),
+                tok,
+            )
+        except:
+            call_failed = True
+        assert_true(call_failed)
+        # Critical P2-12 invariant: ZERO sessions leaked into store!
+        assert_equal(store.len(), 0)
+        svc.on_shard_shutdown(io)
+        return True
+
+    var res = sim_run(_entry, seed=418, strict_fds=True)
     assert_true(res.value)
     assert_true(res.zero_leaks)
 

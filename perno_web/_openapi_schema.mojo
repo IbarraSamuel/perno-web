@@ -6,11 +6,15 @@ Uses ONLY public `std.reflection.reflect[T]` plus opt-in `OpenApiSchema` /
 """
 
 from std.builtin.rebind import downcast
-from std.collections import Dict, List, Span
+from std.builtin.tuple import __TupleLike
+from std.collections import Array, Dict, List, Span
 from std.reflection import reflect
+from std.sys import size_of
 
 from perno.bytes import Bytes, BytesMut
 from perno.spi import Send
+from perno_web._compat import EnumLike
+from perno_web._fmt import escape_json_string
 
 
 comptime OPENAPI_DEFAULT_MAX_DEPTH: Int = 32
@@ -191,31 +195,59 @@ def _sanitize_schema_name(raw: Span[UInt8, _]) -> String:
     return String(unsafe_from_utf8=Span(out))
 
 
+def _sanitize_full_schema_name(raw: Span[UInt8, _]) -> String:
+    """Sanitizes a full module-qualified Mojo type name into a collision-free OpenAPI schema key.
+    """
+    var n = len(raw)
+    var out = List[UInt8](capacity=max(n, 1))
+    for i in range(n):
+        var b = raw[i]
+        var ok = (
+            (b >= UInt8(ord("A")) and b <= UInt8(ord("Z")))
+            or (b >= UInt8(ord("a")) and b <= UInt8(ord("z")))
+            or (b >= UInt8(ord("0")) and b <= UInt8(ord("9")))
+            or b == UInt8(ord("_"))
+            or b == UInt8(ord("-"))
+        )
+        out.append(b if ok else UInt8(ord("_")))
+    if len(out) == 0:
+        return String("Anonymous")
+    return String(unsafe_from_utf8=Span(out))
+
+
 def _escape_json_str(s: Span[UInt8, _]) -> String:
-    comptime HEX = "0123456789abcdef"
-    var hb = HEX.as_bytes()
-    var bm = BytesMut(capacity=len(s) + 8)
-    bm.push(UInt8(ord('"')))
-    for i in range(len(s)):
-        var b = s[i]
-        if b == UInt8(ord('"')):
-            bm.extend('\\"'.as_bytes())
-        elif b == UInt8(ord("\\")):
-            bm.extend("\\\\".as_bytes())
-        elif b == 0x0A:
-            bm.extend("\\n".as_bytes())
-        elif b == 0x0D:
-            bm.extend("\\r".as_bytes())
-        elif b == 0x09:
-            bm.extend("\\t".as_bytes())
-        elif b < 0x20:
-            bm.extend("\\u00".as_bytes())
-            bm.push(hb[Int(b >> 4)])
-            bm.push(hb[Int(b & 0xF)])
-        else:
-            bm.push(b)
-    bm.push(UInt8(ord('"')))
-    return String(unsafe_from_utf8=bm.as_span())
+    return escape_json_string(s)
+
+
+def _is_array_schema_type[T: AnyType]() -> Bool:
+    comptime if reflect[T].base_name() == "Array" and conforms_to(
+        T, IterableOwned
+    ):
+        comptime Elem = downcast[T, IterableOwned].IteratorOwnedType.Element
+        comptime esz = size_of[Elem]()
+        comptime count = (size_of[T]() // esz) if esz > 0 else 0
+        return T == Array[Elem, count]
+    return False
+
+
+def _is_typed_string_dict_schema_type[T: AnyType]() -> Bool:
+    comptime if reflect[T].base_name() == "Dict" and conforms_to(T, Iterable):
+        comptime It = downcast[T, Iterable].IteratorType[origin_of()]
+        comptime if reflect[It].field_count() >= 1:
+            comptime EntryIt = reflect[It].FieldAt[0].T
+            comptime if conforms_to(EntryIt, Iterator):
+                comptime Entry = downcast[EntryIt, Iterator].Element
+                comptime if reflect[Entry].field_count() >= 3:
+                    comptime K = reflect[Entry].FieldAt[1].T
+                    comptime V = reflect[Entry].FieldAt[2].T
+                    comptime if K == String and conforms_to(
+                        V, Copyable
+                    ) and conforms_to(V, Deinitable):
+                        return (
+                            T
+                            == Dict[String, downcast[V, Copyable & Deinitable]]
+                        )
+    return False
 
 
 def _starts_with(sp: Span[UInt8, _], prefix: StaticString) -> Bool:
@@ -281,13 +313,15 @@ def _is_field_optional[T: AnyType]() -> Bool:
 
 
 struct SchemaRegistry(Copyable, Deinitable, Movable, Send):
-    """Startup-only OpenAPI 3.1 `#/components/schemas` registry with cycle & depth guards.
+    """Startup-only OpenAPI 3.1 `#/components/schemas` registry with cycle, depth, and name-collision guards.
     """
 
     var max_depth: Int
     var _schemas: Dict[String, Bytes]
     var _order: List[String]
     var _visiting: List[String]
+    var _full_to_key: Dict[String, String]
+    var _key_to_full: Dict[String, String]
 
     def __init__(out self, *, max_depth: Int = OPENAPI_DEFAULT_MAX_DEPTH):
         self.max_depth = (
@@ -296,16 +330,72 @@ struct SchemaRegistry(Copyable, Deinitable, Movable, Send):
         self._schemas = Dict[String, Bytes]()
         self._order = List[String]()
         self._visiting = List[String]()
+        self._full_to_key = Dict[String, String]()
+        self._key_to_full = Dict[String, String]()
 
     def __init__(out self, *, copy: Self):
         self.max_depth = copy.max_depth
         self._schemas = copy._schemas.copy()
         self._order = copy._order.copy()
         self._visiting = copy._visiting.copy()
+        self._full_to_key = copy._full_to_key.copy()
+        self._key_to_full = copy._key_to_full.copy()
 
     @inline(.always)
     def schema_count(self) -> Int:
         return len(self._order)
+
+    def resolve_component_key(mut self, full_name: StringSpan) -> String:
+        """Resolves a collision-free `#/components/schemas/<Key>` name for `full_name`.
+
+        Uses the short sanitized struct name by default; if two distinct
+        module-qualified types share the same short name (e.g. `v1.User` vs
+        `v2.User`), disambiguates the colliding type using its full sanitized
+        path (and numeric suffix if needed) so schemas never overwrite each other.
+        """
+        var full_str = String(full_name)
+        if full_str in self._full_to_key:
+            try:
+                return self._full_to_key[full_str]
+            except:
+                pass
+
+        var short_key = _sanitize_schema_name(full_name.as_bytes())
+        var chosen = short_key
+        var conflict = False
+        if short_key in self._key_to_full:
+            try:
+                conflict = self._key_to_full[short_key] != full_str
+            except:
+                conflict = True
+        elif short_key in self._schemas:
+            conflict = True
+
+        if conflict:
+            var qual_key = _sanitize_full_schema_name(full_name.as_bytes())
+            chosen = qual_key
+            var suffix = 2
+            while chosen in self._key_to_full or chosen in self._schemas:
+                chosen = String(qual_key, "_", suffix)
+                suffix += 1
+
+        self._full_to_key[full_str] = chosen
+        self._key_to_full[chosen] = full_str
+        return chosen^
+
+    def register_component_schema(
+        mut self, key: StringSpan, schema_json: Span[UInt8, _]
+    ) -> String:
+        """Registers raw schema bytes under an already-resolved component `key` and returns `$ref`.
+        """
+        var k = String(key)
+        if not (k in self._schemas):
+            self._order.append(k)
+            self._schemas[k] = Bytes.copy_from(schema_json)
+        return String('{"$ref":"#/components/schemas/', k, '"}')
+
+    def has_component_key(self, key: StringSpan) -> Bool:
+        return String(key) in self._schemas
 
     def is_visiting(self, name: StringSpan) -> Bool:
         """Returns `True` if `name` is currently on the active schema cycle-guard stack.
@@ -395,6 +485,76 @@ struct SchemaRegistry(Copyable, Deinitable, Movable, Send):
                 ].IteratorOwnedType.Element
                 var inner_s = self.schema_for[Elem](depth + 1)
                 return String('{"type":"array","items":', inner_s, "}")
+            elif _is_array_schema_type[T]():
+                comptime if conforms_to(T, IterableOwned):
+                    comptime Elem = downcast[
+                        T, IterableOwned
+                    ].IteratorOwnedType.Element
+                    comptime esz = size_of[Elem]()
+                    comptime count = (size_of[T]() // esz) if esz > 0 else 0
+                    var inner_s = self.schema_for[Elem](depth + 1)
+                    return String(
+                        '{"type":"array","items":',
+                        inner_s,
+                        ',"minItems":',
+                        count,
+                        ',"maxItems":',
+                        count,
+                        "}",
+                    )
+                else:
+                    return String('{"type":"array"}')
+            elif conforms_to(T, __TupleLike):
+                comptime Elems = TypeList[
+                    Trait=AnyType, downcast[T, __TupleLike].__element_types
+                ]()
+                var s = String('{"type":"array","prefixItems":[')
+                comptime for idx in range(Elems.length):
+                    comptime if idx > 0:
+                        s += ","
+                    s += self.schema_for[Elems[idx]](depth + 1)
+                s += String(
+                    '],"minItems":',
+                    Elems.length,
+                    ',"maxItems":',
+                    Elems.length,
+                    ',"items":false}',
+                )
+                return s^
+            elif _is_typed_string_dict_schema_type[T]():
+                comptime if conforms_to(T, Iterable):
+                    comptime It = downcast[T, Iterable].IteratorType[
+                        origin_of()
+                    ]
+                    comptime Entry = downcast[
+                        reflect[It].FieldAt[0].T, Iterator
+                    ].Element
+                    comptime V = reflect[Entry].FieldAt[2].T
+                    var val_s = self.schema_for[V](depth + 1)
+                    return String(
+                        '{"type":"object","additionalProperties":', val_s, "}"
+                    )
+                else:
+                    return String(
+                        '{"type":"object","additionalProperties":true}'
+                    )
+            elif conforms_to(T, EnumLike):
+                comptime E = downcast[T, EnumLike]
+                comptime if E._enum_has_no_payloads and E._enum_is_exhaustive:
+                    comptime case_names = ParameterList[E._enum_case_names]()
+                    var s = String('{"type":"string","enum":[')
+                    comptime for i in range(len(case_names)):
+                        comptime if i > 0:
+                            s += ","
+                        s += _escape_json_str(
+                            StaticString(
+                                StringLiteral[case_names[i]]()
+                            ).as_bytes()
+                        )
+                    s += "]}"
+                    return s^
+                else:
+                    return String("{}")
             elif _is_optional_name(tname):
                 return String('{"type":["string","null"]}')
             elif _is_list_name(tname):
@@ -402,7 +562,7 @@ struct SchemaRegistry(Copyable, Deinitable, Movable, Send):
             elif _is_dict_name(tname):
                 return String('{"type":"object","additionalProperties":true}')
             elif reflect[T].is_struct():
-                var key = _sanitize_schema_name(tname.as_bytes())
+                var key = self.resolve_component_key(StringSpan(tname))
                 var ref_str = String(
                     '{"$ref":"#/components/schemas/', key, '"}'
                 )

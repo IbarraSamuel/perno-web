@@ -7,12 +7,28 @@ async off-reactor disk spooling built on `perno.io.{File.create_unique_at, remov
 
 from std.builtin.rebind import downcast, rebind_var
 from std.collections import Array, List, Span
-from std.memory import MutPointer, Pointer
+from std.memory import (
+    ArcPointer,
+    MaybeUninit,
+    MutPointer,
+    Pointer,
+    forget_deinit,
+)
+from std.os import remove as _os_remove
 from std.reflection import reflect
+from std.ffi import external_call
 
+from perno import IoError
 from perno.bytes import Bytes, BytesMut, validate_utf8
-from perno.io import File, OpenOptions, remove_file_at, rename
-from perno.spi import Io, Send
+from perno.spi import (
+    File,
+    Io,
+    OpenOptions,
+    Send,
+    remove_file_at,
+    rename,
+    symlink_metadata,
+)
 from perno_http import (
     Body,
     BodyStream,
@@ -43,9 +59,11 @@ from perno_web.extract import (
     FromRequest,
     RequestParts,
     WebIo,
+    _destroy_partial_extractor_struct,
     _is_optional_query_type,
-    _parse_scalar_field,
-    _try_assign_optional_scalar,
+    _none_optional_value,
+    _parse_optional_scalar_value,
+    _parse_scalar_value,
     check_content_length_and_collect,
     parse_decimal_int,
     percent_decode_span,
@@ -130,23 +148,23 @@ struct FormParams(Copyable, Defaultable, Deinitable, Movable, Send, Sized):
         return out^
 
 
-struct Form[T: Defaultable & Deinitable & Movable](
+struct Form[T: Deinitable & Movable](
     Copyable where conforms_to(T, Copyable),
-    Defaultable,
+    Defaultable where conforms_to(T, Defaultable),
     Deinitable,
     FromRequest,
     Movable,
     OpenApiInput,
     Send where conforms_to(T, Send),
 ):
-    """`FromRequest` extractor for `application/x-www-form-urlencoded` payloads via `reflect[T]`.
+    """`FromRequest` extractor for `application/x-www-form-urlencoded` payloads via `reflect[T]` (without requiring `Defaultable`).
     """
 
     var value: Self.T
 
     @inline(.always)
-    def __init__(out self):
-        self.value = Self.T()
+    def __init__(out self) where conforms_to(Self.T, Defaultable):
+        self.value = rebind_var[Self.T](downcast[Self.T, Defaultable]())
 
     @inline(.always)
     def __init__(out self, var value: Self.T):
@@ -209,95 +227,127 @@ struct Form[T: Defaultable & Deinitable & Movable](
                 "Form[T] requires a struct type", WebErrorCode.INVALID_FORM
             )
 
-        var out = Self.T()
+        var uninit = MaybeUninit[Self.T]()
         comptime count = reflect[Self.T].field_count()
         comptime names = reflect[Self.T].field_names()
         var seen = Array[Bool, count](fill=False)
 
-        if n > 0:
-            var pos = 0
-            var field_count = 0
-            while pos <= n:
-                var amp = pos
-                while amp < n and data[amp] != UInt8(ord("&")):
-                    amp += 1
-                if amp > pos:
-                    field_count += 1
-                    if field_count > max_fields:
+        try:
+            if n > 0:
+                var pos = 0
+                var field_count = 0
+                while pos <= n:
+                    var amp = pos
+                    while amp < n and data[amp] != UInt8(ord("&")):
+                        amp += 1
+                    if amp > pos:
+                        field_count += 1
+                        if field_count > max_fields:
+                            raise Rejection.bad_request(
+                                "too many form fields",
+                                WebErrorCode.INVALID_FORM,
+                            )
+                        var eq = -1
+                        for j in range(pos, amp):
+                            if data[j] == UInt8(ord("=")):
+                                eq = j
+                                break
+                        var k_sp = data.unsafe_subspan(
+                            offset=pos, length=eq - pos
+                        ) if eq >= 0 else data.unsafe_subspan(
+                            offset=pos, length=amp - pos
+                        )
+                        var v_sp = (
+                            data.unsafe_subspan(
+                                offset=eq + 1, length=amp - (eq + 1)
+                            ) if eq
+                            >= 0 else Span[UInt8, ImmStaticOrigin]()
+                        )
+                        var k_dec = percent_decode_span(
+                            k_sp, True, WebErrorCode.INVALID_FORM
+                        )
+                        comptime for idx in range(count):
+                            comptime fname = materialize[names[idx]]()
+                            comptime FT = reflect[Self.T].FieldAt[idx].T
+                            comptime assert conforms_to(
+                                FT, Deinitable
+                            ) and conforms_to(
+                                FT, Movable
+                            ), "Form[T] fields must be Deinitable & Movable"
+                            if k_dec.as_bytes() == fname.as_bytes():
+                                comptime FieldT = downcast[
+                                    FT, Deinitable & Movable
+                                ]
+                                var dst_ptr = MutPointer(
+                                    to=reflect[Self.T].field_ref[idx](
+                                        uninit.unsafe_ptr()[]
+                                    )
+                                ).unsafe_bitcast[FieldT]()
+                                comptime if FT == List[String]:
+                                    var v_dec = percent_decode_span(
+                                        v_sp, True, WebErrorCode.INVALID_FORM
+                                    )
+                                    var list_ptr = dst_ptr.unsafe_bitcast[
+                                        List[String]
+                                    ]()
+                                    if not seen[idx]:
+                                        list_ptr.unsafe_write(List[String]())
+                                        seen[idx] = True
+                                    list_ptr[].append(v_dec^)
+                                elif _is_optional_query_type[FT]():
+                                    var parsed = _parse_optional_scalar_value[
+                                        FieldT
+                                    ](v_sp, True, WebErrorCode.INVALID_FORM)
+                                    if seen[idx]:
+                                        dst_ptr[] = parsed^
+                                    else:
+                                        dst_ptr.unsafe_write(parsed^)
+                                        seen[idx] = True
+                                else:
+                                    var parsed = _parse_scalar_value[FieldT](
+                                        v_sp, True, WebErrorCode.INVALID_FORM
+                                    )
+                                    if seen[idx]:
+                                        dst_ptr[] = parsed^
+                                    else:
+                                        dst_ptr.unsafe_write(parsed^)
+                                        seen[idx] = True
+                    pos = amp + 1
+
+            comptime for idx in range(count):
+                comptime FT = reflect[Self.T].FieldAt[idx].T
+                comptime if FT == List[String]:
+                    if not seen[idx]:
+                        var list_ptr = MutPointer(
+                            to=reflect[Self.T].field_ref[idx](
+                                uninit.unsafe_ptr()[]
+                            )
+                        ).unsafe_bitcast[List[String]]()
+                        list_ptr.unsafe_write(List[String]())
+                        seen[idx] = True
+                elif _is_optional_query_type[FT]():
+                    if not seen[idx]:
+                        comptime FieldT = downcast[FT, Deinitable & Movable]
+                        var dst_ptr = MutPointer(
+                            to=reflect[Self.T].field_ref[idx](
+                                uninit.unsafe_ptr()[]
+                            )
+                        ).unsafe_bitcast[FieldT]()
+                        dst_ptr.unsafe_write(_none_optional_value[FieldT]())
+                        seen[idx] = True
+                else:
+                    if not seen[idx]:
                         raise Rejection.bad_request(
-                            "too many form fields",
+                            "missing required form field",
                             WebErrorCode.INVALID_FORM,
                         )
-                    var eq = -1
-                    for j in range(pos, amp):
-                        if data[j] == UInt8(ord("=")):
-                            eq = j
-                            break
-                    var k_sp = data.unsafe_subspan(
-                        offset=pos, length=eq - pos
-                    ) if eq >= 0 else data.unsafe_subspan(
-                        offset=pos, length=amp - pos
-                    )
-                    var v_sp = (
-                        data.unsafe_subspan(
-                            offset=eq + 1, length=amp - (eq + 1)
-                        ) if eq
-                        >= 0 else Span[UInt8, ImmStaticOrigin]()
-                    )
-                    var k_dec = percent_decode_span(
-                        k_sp, True, WebErrorCode.INVALID_FORM
-                    )
-                    comptime for idx in range(count):
-                        comptime fname = materialize[names[idx]]()
-                        comptime FT = reflect[Self.T].FieldAt[idx].T
-                        comptime assert (
-                            conforms_to(FT, Defaultable)
-                            and conforms_to(FT, Deinitable)
-                            and conforms_to(FT, Movable)
-                        ), (
-                            "Form[T] fields must be Defaultable & Deinitable &"
-                            " Movable"
-                        )
-                        if k_dec.as_bytes() == fname.as_bytes():
-                            var dst_ptr = Pointer(
-                                to=reflect[Self.T].field_ref[idx](out)
-                            ).unsafe_bitcast[
-                                downcast[FT, Defaultable & Deinitable & Movable]
-                            ]()
-                            comptime if FT == List[String]:
-                                var v_dec = percent_decode_span(
-                                    v_sp, True, WebErrorCode.INVALID_FORM
-                                )
-                                Pointer(to=dst_ptr[]).unsafe_bitcast[
-                                    List[String]
-                                ]()[].append(v_dec^)
-                            elif _is_optional_query_type[FT]():
-                                _ = _try_assign_optional_scalar(
-                                    v_sp,
-                                    True,
-                                    WebErrorCode.INVALID_FORM,
-                                    dst_ptr[],
-                                )
-                            else:
-                                _parse_scalar_field(
-                                    v_sp,
-                                    True,
-                                    WebErrorCode.INVALID_FORM,
-                                    dst_ptr[],
-                                )
-                            seen[idx] = True
-                pos = amp + 1
+        except rej:
+            _destroy_partial_extractor_struct(uninit, seen)
+            forget_deinit(uninit^)
+            raise rej^
 
-        comptime for idx in range(count):
-            comptime FT = reflect[Self.T].FieldAt[idx].T
-            comptime if not _is_optional_query_type[FT]() and FT != List[
-                String
-            ]:
-                if not seen[idx]:
-                    raise Rejection.bad_request(
-                        "missing required form field",
-                        WebErrorCode.INVALID_FORM,
-                    )
+        var out = uninit.unsafe_ptr().unsafe_take_pointee()
+        forget_deinit(uninit^)
         return Self(out^)
 
     @staticmethod
@@ -488,12 +538,30 @@ struct MultipartParser(Deinitable, Movable):
 # ===-----------------------------------------------------------------------===#
 
 
+@inline(.always)
+def _current_thread_id() -> UInt64:
+    return external_call["pthread_self", UInt64]()
+
+
+struct _SpoolOrphanBox(Deinitable, not Movable):
+    """Shard-affine cleanup context allowing `SpoolFile.__deinit__` to asynchronously close and unlink orphaned temp files even after `Multipart` is dropped.
+    """
+
+    var io: WebIo
+    var owner_tid: UInt64
+
+    def __init__(out self, io: WebIo):
+        self.io = io.copy()
+        self.owner_tid = _current_thread_id()
+
+
 struct SpoolFile(Deinitable, Movable, Send):
     """Movable async disk-spooled file created with `O_CREAT | O_EXCL | O_NOFOLLOW` (`0o600`).
 
-    All request lifecycle, error, and disconnect paths call `async_cleanup(io)`
-    explicitly rather than relying on `__deinit__` (which remains only as a
-    defensive last-resort guard).
+    Callers should invoke `async_cleanup(io)` or `persist_to(io, dst)` explicitly;
+    if dropped early on a handler error path, `SpoolFile.__deinit__` transfers
+    unclosed handles to its owning `Multipart` for async close + unlink (and
+    unlinks real-FS orphans directly if `Multipart` was already dropped).
     """
 
     var _file: Optional[File]
@@ -504,6 +572,7 @@ struct SpoolFile(Deinitable, Movable, Send):
     var size: Int64
     var _persisted: Bool
     var _cleaned: Bool
+    var _orphan_box: Optional[ArcPointer[_SpoolOrphanBox]]
 
     @doc_hidden
     def __init__(
@@ -514,6 +583,7 @@ struct SpoolFile(Deinitable, Movable, Send):
         size: Int64 = 0,
         var dir_file: Optional[File] = None,
         var spool_dir: Optional[String] = None,
+        var orphan_box: Optional[ArcPointer[_SpoolOrphanBox]] = None,
     ):
         self._file = Optional(file^)
         self._dir_file = dir_file^
@@ -523,6 +593,7 @@ struct SpoolFile(Deinitable, Movable, Send):
         self.size = size
         self._persisted = False
         self._cleaned = False
+        self._orphan_box = orphan_box^
 
     def __init__(out self, *, deinit move: Self):
         self._file = move._file^
@@ -533,9 +604,50 @@ struct SpoolFile(Deinitable, Movable, Send):
         self.size = move.size
         self._persisted = move._persisted
         self._cleaned = move._cleaned
+        self._orphan_box = move._orphan_box^
 
     def __deinit__(deinit self):
-        # Defensive last-resort guard only; callers must invoke async_cleanup(io).
+        if self._cleaned:
+            _ = self._file^
+            _ = self._dir_file^
+            return
+        var cleaned_via_io = False
+        if case .some(ref box_arc) = self._orphan_box:
+            ref box = box_arc[]
+            if box.owner_tid == _current_thread_id():
+                var wio = box.io.copy()
+                if self._file:
+                    var f = self._file.unsafe_take()
+                    try:
+                        f^.close(wio)
+                    except:
+                        pass
+                if (
+                    not self._persisted
+                    and self._dirfd >= 0
+                    and self.rel_name.byte_length() > 0
+                ):
+                    try:
+                        remove_file_at(wio, self._dirfd, self.rel_name)
+                    except:
+                        pass
+                if self._dir_file:
+                    var df = self._dir_file.unsafe_take()
+                    try:
+                        df^.close(wio)
+                    except:
+                        pass
+                cleaned_via_io = True
+        if (
+            not cleaned_via_io
+            and not self._persisted
+            and self.rel_name.byte_length() > 0
+        ):
+            if case .some(ref sdir) = self.spool_dir:
+                try:
+                    _os_remove(String(sdir, "/", self.rel_name))
+                except:
+                    pass
         _ = self._file^
         _ = self._dir_file^
 
@@ -598,14 +710,33 @@ struct SpoolFile(Deinitable, Movable, Send):
 
     def persist_to[
         I: Io
-    ](mut self, mut io: I, dst_path: StringSpan) raises WebError:
-        """Persists the spooled file to `dst_path` off-reactor and closes the temp handle cleanly.
+    ](
+        mut self,
+        mut io: I,
+        dst_path: StringSpan,
+        *,
+        overwrite: Bool = False,
+    ) raises WebError:
+        """Persists the spooled file to `dst_path` off-reactor with consistent `overwrite` semantics across same-FS and cross-FS paths.
         """
         if not self._file or self._cleaned:
             raise WebError.simple(
                 WebErrorCode.IO, "spool file is already closed"
             )
         var dst_str = String(dst_path)
+        if not overwrite:
+            var dst_exists: Bool
+            try:
+                _ = symlink_metadata(io, dst_str)
+                dst_exists = True
+            except:
+                dst_exists = False
+            if dst_exists:
+                raise WebError.from_io_error(
+                    IoError.EXIST,
+                    "destination already exists for persist_to",
+                )
+
         var renamed = False
         if case .some(ref sdir) = self.spool_dir:
             var src_path = String(sdir, "/", self.rel_name)
@@ -617,7 +748,9 @@ struct SpoolFile(Deinitable, Movable, Send):
 
         if not renamed:
             # Cross-device or dirfd-only fallback: async copy to dst_path + unlink temp.
-            var opts = OpenOptions.create_new(0o600)
+            var opts = OpenOptions.write_create().with_mode(
+                0o600
+            ) if overwrite else OpenOptions.create_new(0o600)
             var dst_file: File
             try:
                 dst_file = File.open_async(io, dst_str, opts)
@@ -780,11 +913,19 @@ struct UploadedFile(Defaultable, Deinitable, Movable, Send):
 
     def persist_to[
         I: Io
-    ](mut self, mut io: I, dst_path: StringSpan) raises WebError:
+    ](
+        mut self,
+        mut io: I,
+        dst_path: StringSpan,
+        *,
+        overwrite: Bool = False,
+    ) raises WebError:
         if self.spool:
-            self.spool.value().persist_to(io, dst_path)
+            self.spool.value().persist_to(io, dst_path, overwrite=overwrite)
             return
-        var opts = OpenOptions.create_new(0o600)
+        var opts = OpenOptions.write_create().with_mode(
+            0o600
+        ) if overwrite else OpenOptions.create_new(0o600)
         var f: File
         try:
             f = File.open_async(io, String(dst_path), opts)
@@ -1070,6 +1211,12 @@ struct Multipart(Deinitable, FromRequest, Movable, OpenApiInput):
             var f, rel = File.create_unique_at(
                 self._io, dirfd, prefix="perno_spool_", mode=0o600
             )
+            var io_copy = self._io.copy()
+
+            def _mk_box() {io_copy} -> _SpoolOrphanBox:
+                return _SpoolOrphanBox(io_copy)
+
+            var box_arc = ArcPointer(init_with=_mk_box)
             return SpoolFile(
                 f^,
                 dirfd,
@@ -1077,6 +1224,7 @@ struct Multipart(Deinitable, FromRequest, Movable, OpenApiInput):
                 size=0,
                 dir_file=owned_dir^,
                 spool_dir=cfg.spool_dir.copy(),
+                orphan_box=Optional(box_arc^),
             )
         except err:
             if owned_dir:

@@ -14,9 +14,9 @@ from perno import (
     sim_run,
 )
 from perno.bytes import Bytes
-from perno.io.tcp import TcpListener, TcpStream
-from perno.io.traits import Io, IoGroup
-from perno.proactor import SimProactor
+from perno import TcpListener, TcpStream
+from perno.spi import Io, IoGroup
+from perno.spi import SimProactor
 from perno.service import Service
 from perno_http import (
     DateCache,
@@ -105,15 +105,15 @@ def test_sse_event_formatting_and_validation() raises:
 
 struct _SseSrvArg(Deinitable, Movable):
     var listener: TcpListener
-    var svc: MutPointer[RouterService, MutUntrackedOrigin]
-    var dc: MutPointer[DateCache, MutUntrackedOrigin]
+    var svc: MutPointer[RouterService, MutUnsafeUntrackedOrigin]
+    var dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin]
     var tok: StopToken
 
     def __init__(
         out self,
         var listener: TcpListener,
-        svc: MutPointer[RouterService, MutUntrackedOrigin],
-        dc: MutPointer[DateCache, MutUntrackedOrigin],
+        svc: MutPointer[RouterService, MutUnsafeUntrackedOrigin],
+        dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin],
         tok: StopToken,
     ):
         self.listener = listener^
@@ -144,15 +144,15 @@ def test_sse_sim_proactor_stream_and_abort_disconnect() raises:
     def _entry(mut io: FiberIo[SimProactor]) raises:
         var producer_woke_on_abort = Atomic[UInt8](0)
         var woke_ptr = Pointer(to=producer_woke_on_abort).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var events_sent_before_abort = Atomic[Int](0)
         var sent_ptr = Pointer(to=events_sent_before_abort).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var tracker_holder = Optional[ShardStreamTracker](None)
         var tph_ptr = Pointer(to=tracker_holder).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
 
         var tph1 = tph_ptr
@@ -215,8 +215,8 @@ def test_sse_sim_proactor_stream_and_abort_disconnect() raises:
         var tok = stop_src.token()
         var sarg = _SseSrvArg(
             listener^,
-            Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
-            Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=svc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+            Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             tok,
         )
         grp.spawn(io, sarg^, _sse_srv_entry, usable_stack_bytes=256 * 1024)
@@ -278,7 +278,7 @@ def test_sse_router_drop_before_producer_finish_asan() raises:
     def _entry(mut io: FiberIo[SimProactor]) raises:
         var finished = Atomic[UInt8](0)
         var fin_ptr = Pointer(to=finished).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
 
         var fp0 = fin_ptr

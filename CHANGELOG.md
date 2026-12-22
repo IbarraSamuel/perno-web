@@ -6,11 +6,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Security & Bug Fixes
+
+- **JWT Clock & Layered Route Safety (`P0-2`)**: Wired `parts._io` in `_RouteLeafService._dispatch` (`router.mojo`) and made `VerifiedJwt.from_request_parts` fail closed when wall clock is unavailable (`auth.mojo`).
+- **Per-Shard `RateLimitService` `Send` Soundness & Collision Resistance (`P1-25`, `P1-29`)**: Separated local `!Send` vs shared `Send` rate-limit stores, switched `_RateLimitTable` and `InMemorySessionStore` to seeded SipHash-1-3 with O(1) per-bucket hash+LRU indexing, and reduced default `RATE_LIMIT_DEFAULT_MAX_ENTRIES` to `4096`.
+- **Zero-Alloc `Router.layer` & Strict `alloc_spy` (`P1-26`, `P1-30`)**: Eliminated steady-state `Extensions` heap allocations for parameterized layered routes and restricted `alloc_spy.c` 40-byte exemptions strictly to OpenSSL frames.
+- **Untyped `raises` v0.2 Error Codes & H2 WebSocket `ConnectionInfo` (`P1-27`, `P1-28`)**: Mapped all v0.2 `WebErrorCode` variants (`28..32`) in `_error_to_response` and wired `parts.connection_info` on RFC 8441 H2 Extended CONNECT WebSockets.
+- **CSRF, SessionConfig, & `SpoolFile` Lifecycle (`P2-12`, `P2-20d`)**: `CsrfConfig` eagerly validates cookie prefix/attribute invariants (defaulting to `"csrf"` when `secure=False` and raising `WebError` on explicit invalid `__Host-` + `secure=False`), `CsrfService` no longer swallows `Cookie.create` errors, `SessionService` validates `SessionConfig` before mutating `SessionStore`, `SpoolFile` cleans up orphaned temp files on handler error/drop, and `persist_to(..., overwrite=False)` enforces consistent overwrite semantics across same-FS and cross-FS paths.
+
+### Performance & Ergonomics
+
+- **Scratch Pool Shrink Cap & Compact `RequestIdService` (`P2-5`)**: Added `max_retained_slab_bytes` (default `512 KiB`) shrink cap to `ResponseScratchPool` and right-sized `RequestIdService` to `32 x 64 B` (`2 KiB/shard` vs `128 KiB/shard`, `alloc_spy == 0`).
+- **Static Files Caching & O(1) `strict_case` (`P2-6`)**: Cached canonicalized `root` in `ServeDir` (and parent path in `ServeFile`) and replaced per-segment `read_dir` enumeration under `strict_case=True` with single-call canonical verification.
+- **Accurate `HttpErrorCode` Mapping & Async `TestClient` (`P2-14`)**: Mapped all 35 `HttpErrorCode` variants in `WebError.from_http_error` / `Rejection.from_http_error` and added `TestClient.{send_with_io, get_with_io, post_with_io, send_sim, get_sim, post_sim}` for deterministic `SimProactor` async/streaming tests.
+- **`TlsReloadHandle` Introspection (`P2-16b`)**: Added wait-free `reload_count()`, `ticket_rotation_count()`, `has_reloaded()`, and `stats() -> TlsReloadStats` on `TlsReloadHandle` (exported via `perno_web.spi`).
+- **OpenAPI 3.1 Schema Completeness & Interactive CSP Docs (`P2-17`)**: Added `EnumLike`, `Array[T, N]`, `Tuple`, and typed `Dict[String, V]` reflection in `SchemaRegistry`, disambiguated colliding short struct names across `perno_web` and `perno_web_mojn`, preserved multi-header `ApiKeyAuth` schemes, HTML-escaped docs titles/paths, and served a self-contained interactive docs viewer under strict CSP.
+- **Internal Deduplication & Mojo 1.3.0 Idioms (`P2-18d`, `P2-19d`, `P2-21c`)**: Consolidated `_CompStreamTracker` into `ShardStreamTracker`, factored all `WaitNode` task boxes into `perno_web._task_box` (`spawn_tracked_task`), centralized formatting/escaping in `perno_web._fmt`, removed `T: Defaultable` from `Path[T]`/`Query[T]`/`Form[T]` via `MaybeUninit[T]`, converted `WebErrorCode`/`JwtAlgorithm`/`RateLimitAlgorithm`/`RateLimitKeyKind` to native Mojo 1.3.0 `enum`s, eliminated intermediate `List[UInt8]` copies in `JsonReader._unescape_string`, added `fill_hash_seed(io)` to `MojnJwtClaims`, migrated 100% of `*UntrackedOrigin` to `*UnsafeUntrackedOrigin`, and removed internal `perno.io` / test imports.
+
+## [1.3.0] - 2026-12-20
+
 ### Changed
 
 - **Stable Mojo `1.3.0` (`421b1046`) Toolchain Upgrade**:
   - Upgraded core `perno-web` and optional `perno_web_mojn` to stable Mojo **`==1.3.0`** (`421b1046`) on `https://conda.modular.com/max/` across `pixi.toml`, `perno_web_mojn/pixi.toml`, Conda recipes, CI workflows, `perno_web._compat`, and documentation.
-  - Updated pinned upstream dependencies to their Mojo `1.3.0` commits: `perno` (`d839428eb5e2684244b9b1ed4fa287af25576ca0`), `perno-tls` (`cac2fa978261487ae4610eb13d381228838d7d36`), `perno-http` / `perno-compress` / `perno-ws` (`2f5477e453e0d2d3ec4e2711dd626d17cb706429`), and optional `mojn` (`d14d7cd36edd3cdab972a5ca002e53f2d5be2c87`).
+  - Updated pinned upstream dependencies to their `v1.3.0` tags: `perno` (`14a268990e0524cd0cf817c1292e75656ea714c3`), `perno-tls` (`43c1cffe03d9a08c17c8b7c9230e2e19f10501a7`), `perno-http` / `perno-compress` / `perno-ws` (`d14854229351689b6ee0dfe42b7ca3fa06265127`), and optional `mojn` (`d14d7cd36edd3cdab972a5ca002e53f2d5be2c87`).
   - Isolated `EnumLike` (`std.builtin._enum`) in `perno_web._compat`, updated `perno_web/json.mojo` enum reflection to wrap `!kgen.string` case names via `StaticString(StringLiteral[case_names[i]]())`, and migrated declarations across source, tests, examples, and docs to stabilized `enum`/`union` syntax.
 - **Documentation & Benchmarks**:
   - Cleaned up stale prerelease references across `COMPATIBILITY.md`, `README.md`, `DESIGN.md`, `docs/*.md`, and `perno_web_mojn/README.md`.

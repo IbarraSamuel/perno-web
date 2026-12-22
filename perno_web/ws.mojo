@@ -10,19 +10,17 @@ from std.collections import List, Span
 from std.memory import (
     Allocation,
     Layout,
-    MaybeUninit,
     MutOpaquePointer,
     MutPointer,
     Pointer,
     alloc,
     dealloc,
-    forget_deinit,
 )
 from std.reflection import reflect
 
 from perno import StopToken
 from perno.bytes import Bytes
-from perno.spi import Io, Send, WaitNode, WorkerHandle, is_structurally_send
+from perno.spi import Io, Send, is_structurally_send
 from perno_http import (
     ArcConnectionInfo,
     Body,
@@ -73,6 +71,7 @@ from perno_ws.spi import (
     validate_h2_ws_connect,
     validate_ws_key,
 )
+from perno_web._task_box import spawn_tracked_task
 from perno_web.error import Rejection, WebErrorCode
 from perno_web.extract import (
     FromRequest,
@@ -125,7 +124,7 @@ struct _WsThinUpgradeBox(Deinitable, Movable):
 
 
 def _ws_thin_run(
-    raw_ctx: MutOpaquePointer[MutUntrackedOrigin],
+    raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     mut wio: WebIo,
     var upgraded: UpgradedIo,
     var req: Request,
@@ -153,7 +152,7 @@ def _ws_thin_run(
     cb(wio, ws^)
 
 
-def _ws_thin_drop(raw_ctx: MutOpaquePointer[MutUntrackedOrigin]):
+def _ws_thin_drop(raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
     var p = raw_ctx.unsafe_bitcast[_WsThinUpgradeBox]()
     _ = p.unsafe_take_pointee()
     dealloc(
@@ -205,7 +204,7 @@ struct _WsStateUpgradeBox[S: Send & Deinitable](Deinitable, Movable):
 def _ws_state_run[
     S: Send & Deinitable
 ](
-    raw_ctx: MutOpaquePointer[MutUntrackedOrigin],
+    raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     mut wio: WebIo,
     var upgraded: UpgradedIo,
     var req: Request,
@@ -235,7 +234,7 @@ def _ws_state_run[
 
 def _ws_state_drop[
     S: Send & Deinitable
-](raw_ctx: MutOpaquePointer[MutUntrackedOrigin]):
+](raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
     var p = raw_ctx.unsafe_bitcast[_WsStateUpgradeBox[S]]()
     _ = p.unsafe_take_pointee()
     dealloc(
@@ -284,7 +283,7 @@ struct _WsSendFnBox[F: def(mut WebIo, var WebSocket) raises -> None](
 def _ws_send_fn_run[
     F: def(mut WebIo, var WebSocket) raises -> None
 ](
-    raw_ctx: MutOpaquePointer[MutUntrackedOrigin],
+    raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     mut wio: WebIo,
     var upgraded: UpgradedIo,
     var req: Request,
@@ -314,7 +313,7 @@ def _ws_send_fn_run[
 
 def _ws_send_fn_drop[
     F: def(mut WebIo, var WebSocket) raises -> None
-](raw_ctx: MutOpaquePointer[MutUntrackedOrigin]):
+](raw_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
     var p = raw_ctx.unsafe_bitcast[_WsSendFnBox[F]]()
     _ = p.unsafe_take_pointee()
     dealloc(
@@ -329,189 +328,78 @@ def _ws_send_fn_drop[
 # ===-----------------------------------------------------------------------===#
 
 
-struct _H2WsThinTaskBox(Deinitable, not Movable):
-    var done_node: WaitNode
-    var has_payload: Bool
-    var ws: MaybeUninit[WebSocket]
+struct _H2WsThinPayload(Deinitable, Movable):
+    var ws: WebSocket
     var callback: def(mut WebIo, var WebSocket) thin raises -> None
-    var tracker: Optional[ShardStreamTracker]
 
     def __init__(
         out self,
         var ws: WebSocket,
         callback: def(mut WebIo, var WebSocket) thin raises -> None,
-        var tracker: Optional[ShardStreamTracker],
     ):
-        self.done_node = WaitNode()
-        self.has_payload = True
-        self.ws = MaybeUninit[WebSocket](ws^)
+        self.ws = ws^
         self.callback = callback
-        self.tracker = tracker^
 
-    def __deinit__(deinit self):
-        if self.has_payload:
-            self.ws.unsafe_ptr().unsafe_deinit_pointee()
-        forget_deinit(self.ws^)
-
-
-def _h2_ws_thin_done(
-    node_ptr: MutPointer[WaitNode, MutUntrackedOrigin],
-    mut worker: WorkerHandle,
-):
-    _ = worker
-    var box_ptr = node_ptr.unsafe_bitcast[_H2WsThinTaskBox]()
-    var tr_opt = box_ptr[].tracker.copy()
-    box_ptr.unsafe_deinit_pointee()
-    dealloc(
-        Allocation[_H2WsThinTaskBox](
-            unsafe_owned_ptr=box_ptr,
-            layout=Layout[_H2WsThinTaskBox].single(),
-        )
-    )
-    if tr_opt:
-        var tr = tr_opt.unsafe_take()
-        tr.end_producer()
+    def run(deinit self, mut wio: WebIo):
+        try:
+            self.callback(wio, self.ws^)
+        except:
+            pass
 
 
-def _h2_ws_thin_entry(
-    mut wio: WebIo, raw_arg: MutOpaquePointer[MutUntrackedOrigin]
-):
-    var box_ptr = raw_arg.unsafe_bitcast[_H2WsThinTaskBox]()
-    var ws = box_ptr[].ws.unsafe_ptr().unsafe_take_pointee()
-    var cb = box_ptr[].callback
-    box_ptr[].has_payload = False
-    try:
-        cb(wio, ws^)
-    except:
-        pass
+def _h2_ws_thin_entry(mut wio: WebIo, var payload: _H2WsThinPayload):
+    payload^.run(wio)
 
 
-struct _H2WsStateTaskBox[S: Send & Deinitable](Deinitable, not Movable):
-    var done_node: WaitNode
-    var has_payload: Bool
-    var ws: MaybeUninit[WebSocket]
-    var state: MaybeUninit[Self.S]
+struct _H2WsStatePayload[S: Send & Deinitable](Deinitable, Movable):
+    var ws: WebSocket
+    var state: Self.S
     var callback: def(mut WebIo, var WebSocket, var Self.S) thin raises -> None
-    var tracker: Optional[ShardStreamTracker]
 
     def __init__(
         out self,
         var ws: WebSocket,
         var state: Self.S,
         callback: def(mut WebIo, var WebSocket, var Self.S) thin raises -> None,
-        var tracker: Optional[ShardStreamTracker],
     ):
-        self.done_node = WaitNode()
-        self.has_payload = True
-        self.ws = MaybeUninit[WebSocket](ws^)
-        self.state = MaybeUninit[Self.S](state^)
+        self.ws = ws^
+        self.state = state^
         self.callback = callback
-        self.tracker = tracker^
 
-    def __deinit__(deinit self):
-        if self.has_payload:
-            self.ws.unsafe_ptr().unsafe_deinit_pointee()
-            self.state.unsafe_ptr().unsafe_deinit_pointee()
-        forget_deinit(self.ws^)
-        forget_deinit(self.state^)
-
-
-def _h2_ws_state_done[
-    S: Send & Deinitable
-](
-    node_ptr: MutPointer[WaitNode, MutUntrackedOrigin],
-    mut worker: WorkerHandle,
-):
-    _ = worker
-    var box_ptr = node_ptr.unsafe_bitcast[_H2WsStateTaskBox[S]]()
-    var tr_opt = box_ptr[].tracker.copy()
-    box_ptr.unsafe_deinit_pointee()
-    dealloc(
-        Allocation[_H2WsStateTaskBox[S]](
-            unsafe_owned_ptr=box_ptr,
-            layout=Layout[_H2WsStateTaskBox[S]].single(),
-        )
-    )
-    if tr_opt:
-        var tr = tr_opt.unsafe_take()
-        tr.end_producer()
+    def run(deinit self, mut wio: WebIo):
+        try:
+            self.callback(wio, self.ws^, self.state^)
+        except:
+            pass
 
 
 def _h2_ws_state_entry[
     S: Send & Deinitable
-](mut wio: WebIo, raw_arg: MutOpaquePointer[MutUntrackedOrigin]):
-    var box_ptr = raw_arg.unsafe_bitcast[_H2WsStateTaskBox[S]]()
-    var ws = box_ptr[].ws.unsafe_ptr().unsafe_take_pointee()
-    var st = box_ptr[].state.unsafe_ptr().unsafe_take_pointee()
-    var cb = box_ptr[].callback
-    box_ptr[].has_payload = False
-    try:
-        cb(wio, ws^, st^)
-    except:
-        pass
+](mut wio: WebIo, var payload: _H2WsStatePayload[S]):
+    payload^.run(wio)
 
 
-struct _H2WsSendFnTaskBox[F: def(mut WebIo, var WebSocket) raises -> None](
-    Deinitable, not Movable
+struct _H2WsSendFnPayload[F: def(mut WebIo, var WebSocket) raises -> None](
+    Deinitable, Movable
 ):
-    var done_node: WaitNode
-    var has_payload: Bool
-    var ws: MaybeUninit[WebSocket]
-    var callback: MaybeUninit[Self.F]
-    var tracker: Optional[ShardStreamTracker]
+    var ws: WebSocket
+    var callback: Self.F
 
-    def __init__(
-        out self,
-        var ws: WebSocket,
-        var callback: Self.F,
-        var tracker: Optional[ShardStreamTracker],
-    ):
-        self.done_node = WaitNode()
-        self.has_payload = True
-        self.ws = MaybeUninit[WebSocket](ws^)
-        self.callback = MaybeUninit[Self.F](callback^)
-        self.tracker = tracker^
+    def __init__(out self, var ws: WebSocket, var callback: Self.F):
+        self.ws = ws^
+        self.callback = callback^
 
-    def __deinit__(deinit self):
-        if self.has_payload:
-            self.ws.unsafe_ptr().unsafe_deinit_pointee()
-            self.callback.unsafe_ptr().unsafe_deinit_pointee()
-        forget_deinit(self.ws^)
-        forget_deinit(self.callback^)
-
-
-def _h2_ws_send_fn_done[
-    F: def(mut WebIo, var WebSocket) raises -> None
-](
-    node_ptr: MutPointer[WaitNode, MutUntrackedOrigin],
-    mut worker: WorkerHandle,
-):
-    _ = worker
-    var box_ptr = node_ptr.unsafe_bitcast[_H2WsSendFnTaskBox[F]]()
-    var tr_opt = box_ptr[].tracker.copy()
-    box_ptr.unsafe_deinit_pointee()
-    dealloc(
-        Allocation[_H2WsSendFnTaskBox[F]](
-            unsafe_owned_ptr=box_ptr,
-            layout=Layout[_H2WsSendFnTaskBox[F]].single(),
-        )
-    )
-    if tr_opt:
-        var tr = tr_opt.unsafe_take()
-        tr.end_producer()
+    def run(deinit self, mut wio: WebIo):
+        try:
+            self.callback(wio, self.ws^)
+        except:
+            pass
 
 
 def _h2_ws_send_fn_entry[
     F: def(mut WebIo, var WebSocket) raises -> None
-](mut wio: WebIo, raw_arg: MutOpaquePointer[MutUntrackedOrigin]):
-    var box_ptr = raw_arg.unsafe_bitcast[_H2WsSendFnTaskBox[F]]()
-    var ws = box_ptr[].ws.unsafe_ptr().unsafe_take_pointee()
-    var cb = box_ptr[].callback.unsafe_ptr().unsafe_take_pointee()
-    box_ptr[].has_payload = False
-    try:
-        cb(wio, ws^)
-    except:
-        pass
+](mut wio: WebIo, var payload: _H2WsSendFnPayload[F]):
+    payload^.run(wio)
 
 
 # ===-----------------------------------------------------------------------===#
@@ -818,7 +706,7 @@ struct WebSocketUpgrade(Deinitable, FromRequest, Movable):
                 ptr.unsafe_bitcast[NoneType](),
                 _ws_thin_run,
                 Optional[
-                    def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None
+                    def(MutOpaquePointer[MutUnsafeUntrackedOrigin]) thin -> None
                 ](_ws_thin_drop),
             )
             return s._build_101_response(payload^, neg_def)
@@ -832,46 +720,13 @@ struct WebSocketUpgrade(Deinitable, FromRequest, Movable):
                 pass
             return Response(status=StatusCode.OK, headers=hdrs^, body=out_body^)
 
-        var box_alloc = alloc(Layout[_H2WsThinTaskBox].single())
-        var box_ptr = box_alloc^.unsafe_leak()
-        var ws_h = MaybeUninit[WebSocket](ws^)
-        var tr_h = MaybeUninit[Optional[ShardStreamTracker]](tracker.copy())
-        var wsp = ws_h.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-        var trp = tr_h.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-
-        def _mk_box() {imm wsp, imm trp, callback} -> _H2WsThinTaskBox:
-            return _H2WsThinTaskBox(
-                wsp.unsafe_take_pointee(),
-                callback,
-                trp.unsafe_take_pointee(),
-            )
-
-        box_ptr.unsafe_write(init_with=_mk_box)
-        forget_deinit(ws_h^)
-        forget_deinit(tr_h^)
-
-        box_ptr[].done_node.reset(resume_fn=_h2_ws_thin_done)
-        var wn_ptr = Pointer(to=box_ptr[].done_node).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
-        if case .some(ref tr) = tracker:
-            Pointer(to=tr).unsafe_mut_cast[True]()[].begin_producer()
         try:
-            wio.spawn_task(
-                _h2_ws_thin_entry,
-                box_ptr.unsafe_bitcast[NoneType](),
-                wn_ptr,
+            spawn_tracked_task[_H2WsThinPayload, _h2_ws_thin_entry](
+                wio,
+                _H2WsThinPayload(ws^, callback),
+                tracker^,
             )
         except:
-            if case .some(ref tr) = tracker:
-                Pointer(to=tr).unsafe_mut_cast[True]()[].end_producer()
-            box_ptr.unsafe_deinit_pointee()
-            dealloc(
-                Allocation[_H2WsThinTaskBox](
-                    unsafe_owned_ptr=box_ptr,
-                    layout=Layout[_H2WsThinTaskBox].single(),
-                )
-            )
             out_body^.abort()
             return Rejection.internal(
                 "failed to spawn h2 websocket"
@@ -905,7 +760,7 @@ struct WebSocketUpgrade(Deinitable, FromRequest, Movable):
                 ptr.unsafe_bitcast[NoneType](),
                 _ws_state_run[S],
                 Optional[
-                    def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None
+                    def(MutOpaquePointer[MutUnsafeUntrackedOrigin]) thin -> None
                 ](_ws_state_drop[S]),
             )
             return s._build_101_response(payload^, neg_def)
@@ -919,52 +774,13 @@ struct WebSocketUpgrade(Deinitable, FromRequest, Movable):
                 pass
             return Response(status=StatusCode.OK, headers=hdrs^, body=out_body^)
 
-        var box_alloc = alloc(Layout[_H2WsStateTaskBox[S]].single())
-        var box_ptr = box_alloc^.unsafe_leak()
-        var ws_h = MaybeUninit[WebSocket](ws^)
-        var st_h = MaybeUninit[S](state^)
-        var tr_h = MaybeUninit[Optional[ShardStreamTracker]](tracker.copy())
-        var wsp = ws_h.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-        var stp = st_h.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-        var trp = tr_h.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-
-        def _mk_box() {
-            imm wsp, imm stp, imm trp, callback
-        } -> _H2WsStateTaskBox[S]:
-            return _H2WsStateTaskBox[S](
-                wsp.unsafe_take_pointee(),
-                stp.unsafe_take_pointee(),
-                callback,
-                trp.unsafe_take_pointee(),
-            )
-
-        box_ptr.unsafe_write(init_with=_mk_box)
-        forget_deinit(ws_h^)
-        forget_deinit(st_h^)
-        forget_deinit(tr_h^)
-
-        box_ptr[].done_node.reset(resume_fn=_h2_ws_state_done[S])
-        var wn_ptr = Pointer(to=box_ptr[].done_node).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
-        if case .some(ref tr) = tracker:
-            Pointer(to=tr).unsafe_mut_cast[True]()[].begin_producer()
         try:
-            wio.spawn_task(
-                _h2_ws_state_entry[S],
-                box_ptr.unsafe_bitcast[NoneType](),
-                wn_ptr,
+            spawn_tracked_task[_H2WsStatePayload[S], _h2_ws_state_entry[S]](
+                wio,
+                _H2WsStatePayload[S](ws^, state^, callback),
+                tracker^,
             )
         except:
-            if case .some(ref tr) = tracker:
-                Pointer(to=tr).unsafe_mut_cast[True]()[].end_producer()
-            box_ptr.unsafe_deinit_pointee()
-            dealloc(
-                Allocation[_H2WsStateTaskBox[S]](
-                    unsafe_owned_ptr=box_ptr,
-                    layout=Layout[_H2WsStateTaskBox[S]].single(),
-                )
-            )
             out_body^.abort()
             return Rejection.internal(
                 "failed to spawn h2 websocket"
@@ -992,7 +808,7 @@ struct WebSocketUpgrade(Deinitable, FromRequest, Movable):
                 ptr.unsafe_bitcast[NoneType](),
                 _ws_send_fn_run[F],
                 Optional[
-                    def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None
+                    def(MutOpaquePointer[MutUnsafeUntrackedOrigin]) thin -> None
                 ](_ws_send_fn_drop[F]),
             )
             return s._build_101_response(payload^, neg_def)
@@ -1006,49 +822,13 @@ struct WebSocketUpgrade(Deinitable, FromRequest, Movable):
                 pass
             return Response(status=StatusCode.OK, headers=hdrs^, body=out_body^)
 
-        var box_alloc = alloc(Layout[_H2WsSendFnTaskBox[F]].single())
-        var box_ptr = box_alloc^.unsafe_leak()
-        var ws_h = MaybeUninit[WebSocket](ws^)
-        var cb_h = MaybeUninit[F](callback^)
-        var tr_h = MaybeUninit[Optional[ShardStreamTracker]](tracker.copy())
-        var wsp = ws_h.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-        var cbp = cb_h.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-        var trp = tr_h.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-
-        def _mk_box() {imm wsp, imm cbp, imm trp} -> _H2WsSendFnTaskBox[F]:
-            return _H2WsSendFnTaskBox[F](
-                wsp.unsafe_take_pointee(),
-                cbp.unsafe_take_pointee(),
-                trp.unsafe_take_pointee(),
-            )
-
-        box_ptr.unsafe_write(init_with=_mk_box)
-        forget_deinit(ws_h^)
-        forget_deinit(cb_h^)
-        forget_deinit(tr_h^)
-
-        box_ptr[].done_node.reset(resume_fn=_h2_ws_send_fn_done[F])
-        var wn_ptr = Pointer(to=box_ptr[].done_node).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
-        if case .some(ref tr) = tracker:
-            Pointer(to=tr).unsafe_mut_cast[True]()[].begin_producer()
         try:
-            wio.spawn_task(
-                _h2_ws_send_fn_entry[F],
-                box_ptr.unsafe_bitcast[NoneType](),
-                wn_ptr,
+            spawn_tracked_task[_H2WsSendFnPayload[F], _h2_ws_send_fn_entry[F]](
+                wio,
+                _H2WsSendFnPayload[F](ws^, callback^),
+                tracker^,
             )
         except:
-            if case .some(ref tr) = tracker:
-                Pointer(to=tr).unsafe_mut_cast[True]()[].end_producer()
-            box_ptr.unsafe_deinit_pointee()
-            dealloc(
-                Allocation[_H2WsSendFnTaskBox[F]](
-                    unsafe_owned_ptr=box_ptr,
-                    layout=Layout[_H2WsSendFnTaskBox[F]].single(),
-                )
-            )
             out_body^.abort()
             return Rejection.internal(
                 "failed to spawn h2 websocket"

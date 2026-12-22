@@ -31,12 +31,12 @@ from perno import (
     sim_run,
 )
 from perno.bytes import Bytes, BytesMut
-from perno.core.traits import Send, Sync
-from perno.fiber.executor import CoreShard, FiberExecutor
-from perno.io.fs import File, OpenOptions, create_dir
+from perno.spi import Send, Sync
+from perno.spi import CoreShard, FiberExecutor
+from perno.spi import File, OpenOptions, create_dir
 from perno.spi import random_u64
-from perno.io.traits import EagerIo, Io
-from perno.sched.runtime import (
+from perno.spi import EagerIo, Io
+from perno.spi import (
     EpollProactor,
     KqueueProactor,
     Proactor,
@@ -55,7 +55,7 @@ from perno_tls import (
     TlsProtocolPreset,
     TlsServerConfig,
 )
-from perno_tls.backend.openssl3 import OpenSsl3Backend
+from perno_tls.spi import OpenSsl3Backend
 from perno_http import (
     Body,
     ClientBuilder,
@@ -127,7 +127,7 @@ struct _DropTrackerSeed(Copyable, Deinitable, Movable, Send, Sync):
     """`Send & Sync` handle to an atomic `_DropTracker` for multi-shard state factories.
     """
 
-    var ptr: MutPointer[_DropTracker, MutUntrackedOrigin]
+    var ptr: MutPointer[_DropTracker, MutUnsafeUntrackedOrigin]
 
 
 struct _LocalShardState(Deinitable, Movable):
@@ -137,13 +137,13 @@ struct _LocalShardState(Deinitable, Movable):
     var shard_id: Int
     var hits: Int
     var history: List[Int]
-    var tracker: MutPointer[_DropTracker, MutUntrackedOrigin]
+    var tracker: MutPointer[_DropTracker, MutUnsafeUntrackedOrigin]
     var active: Bool
 
     def __init__(
         out self,
         shard_id: Int,
-        tracker: MutPointer[_DropTracker, MutUntrackedOrigin],
+        tracker: MutPointer[_DropTracker, MutUnsafeUntrackedOrigin],
     ):
         self.shard_id = shard_id
         self.hits = 0
@@ -166,7 +166,7 @@ struct _LocalShardState(Deinitable, Movable):
 
 def test_local_rc_scratch_pool_and_make_service_zero_leaks() raises:
     var dt = _DropTracker()
-    var dt_ptr = Pointer(to=dt).unsafe_origin_cast[MutUntrackedOrigin]()
+    var dt_ptr = Pointer(to=dt).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
 
     # 1. LocalRc + ResponseScratchPool churn
     for s in range(8):
@@ -300,8 +300,8 @@ def _sse_lifecycle_route(mut ctx: WebContext[WebIo]) raises -> Response:
 
 
 struct _LifecycleClientArg[P: Proactor](not Movable):
-    var ready_ptr: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
-    var addr_ptr: MutPointer[SockAddr, MutUntrackedOrigin]
+    var ready_ptr: MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin]
+    var addr_ptr: MutPointer[SockAddr, MutUnsafeUntrackedOrigin]
     var connector: Optional[TlsConnector]
     var use_tls: Bool
     var use_h2_prior: Bool
@@ -310,8 +310,8 @@ struct _LifecycleClientArg[P: Proactor](not Movable):
 
     def __init__(
         out self,
-        ready_ptr: MutPointer[Atomic[UInt8], MutUntrackedOrigin],
-        addr_ptr: MutPointer[SockAddr, MutUntrackedOrigin],
+        ready_ptr: MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin],
+        addr_ptr: MutPointer[SockAddr, MutUnsafeUntrackedOrigin],
         var connector: Optional[TlsConnector],
         use_tls: Bool,
         use_h2_prior: Bool,
@@ -328,8 +328,8 @@ struct _LifecycleClientArg[P: Proactor](not Movable):
 
 def _lifecycle_client_worker[
     P: Proactor
-](arg_opaque: MutOpaquePointer[MutUntrackedOrigin]) -> MutOpaquePointer[
-    MutUntrackedOrigin
+](arg_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin]) -> MutOpaquePointer[
+    MutUnsafeUntrackedOrigin
 ]:
     var arg = arg_opaque.unsafe_bitcast[_LifecycleClientArg[P]]()
     while arg[].ready_ptr[].load[ordering=Ordering.acquire]() == 0:
@@ -339,10 +339,12 @@ def _lifecycle_client_worker[
     var use_h2_prior = arg[].use_h2_prior
     var iters = arg[].iters
     var ok_ptr = Pointer(to=arg[].ok_count).unsafe_origin_cast[
-        MutUntrackedOrigin
+        MutUnsafeUntrackedOrigin
     ]()
     var conn_opt = arg[].connector.copy()
-    var conn_ptr = Pointer(to=conn_opt).unsafe_origin_cast[MutUntrackedOrigin]()
+    var conn_ptr = Pointer(to=conn_opt).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
 
     try:
         var shard = CoreShard[P]()
@@ -499,22 +501,22 @@ def _lifecycle_client_worker[
     except:
         pass
 
-    return MutOpaquePointer[MutUntrackedOrigin].unsafe_dangling()
+    return MutOpaquePointer[MutUnsafeUntrackedOrigin].unsafe_dangling()
 
 
 struct _LifecycleCoordArg[P: Proactor](not Movable):
-    var rt_ptr: MutPointer[Runtime[Self.P], MutUntrackedOrigin]
-    var ready_ptr: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
-    var addr_ptr: MutPointer[SockAddr, MutUntrackedOrigin]
+    var rt_ptr: MutPointer[Runtime[Self.P], MutUnsafeUntrackedOrigin]
+    var ready_ptr: MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin]
+    var addr_ptr: MutPointer[SockAddr, MutUnsafeUntrackedOrigin]
     var use_tls: Bool
     var connector: Optional[TlsConnector]
     var ok_total: Atomic[Int]
 
     def __init__(
         out self,
-        rt_ptr: MutPointer[Runtime[Self.P], MutUntrackedOrigin],
-        ready_ptr: MutPointer[Atomic[UInt8], MutUntrackedOrigin],
-        addr_ptr: MutPointer[SockAddr, MutUntrackedOrigin],
+        rt_ptr: MutPointer[Runtime[Self.P], MutUnsafeUntrackedOrigin],
+        ready_ptr: MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin],
+        addr_ptr: MutPointer[SockAddr, MutUnsafeUntrackedOrigin],
         use_tls: Bool,
         var connector: Optional[TlsConnector],
     ):
@@ -528,8 +530,8 @@ struct _LifecycleCoordArg[P: Proactor](not Movable):
 
 def _lifecycle_coord_worker[
     P: Proactor
-](arg_opaque: MutOpaquePointer[MutUntrackedOrigin]) -> MutOpaquePointer[
-    MutUntrackedOrigin
+](arg_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin]) -> MutOpaquePointer[
+    MutUnsafeUntrackedOrigin
 ]:
     var arg = arg_opaque.unsafe_bitcast[_LifecycleCoordArg[P]]()
     while arg[].ready_ptr[].load[ordering=Ordering.acquire]() == 0:
@@ -549,13 +551,13 @@ def _lifecycle_coord_worker[
                 _lifecycle_client_worker[P],
                 Pointer(to=c1)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin](),
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             )
             var t2 = Thread.spawn(
                 _lifecycle_client_worker[P],
                 Pointer(to=c2)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin](),
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             )
             _ = t1.join()
             _ = t2.join()
@@ -578,13 +580,13 @@ def _lifecycle_coord_worker[
                 _lifecycle_client_worker[P],
                 Pointer(to=c1)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin](),
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             )
             var t2 = Thread.spawn(
                 _lifecycle_client_worker[P],
                 Pointer(to=c2)
                 .unsafe_bitcast[NoneType]()
-                .unsafe_origin_cast[MutUntrackedOrigin](),
+                .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             )
             _ = t1.join()
             _ = t2.join()
@@ -600,7 +602,7 @@ def _lifecycle_coord_worker[
         pass
 
     arg[].rt_ptr[].request_stop()
-    return MutOpaquePointer[MutUntrackedOrigin].unsafe_dangling()
+    return MutOpaquePointer[MutUnsafeUntrackedOrigin].unsafe_dangling()
 
 
 def _run_multishard_web_lifecycle[
@@ -663,7 +665,7 @@ def _run_multishard_web_lifecycle[
 
     var drop_tracker = _DropTracker()
     var dt_ptr = Pointer(to=drop_tracker).unsafe_origin_cast[
-        MutUntrackedOrigin
+        MutUnsafeUntrackedOrigin
     ]()
 
     var app = App()
@@ -696,9 +698,11 @@ def _run_multishard_web_lifecycle[
         RuntimeConfig(num_p_shards=num_shards, enable_heartbeat=False)
     ) as rt:
         var coord = _LifecycleCoordArg[P](
-            Pointer(to=rt[]).unsafe_origin_cast[MutUntrackedOrigin](),
-            Pointer(to=ready).unsafe_origin_cast[MutUntrackedOrigin](),
-            Pointer(to=bound_addr).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=rt[]).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+            Pointer(to=ready).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+            Pointer(to=bound_addr).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ](),
             use_tls,
             cli_conn^,
         )
@@ -706,7 +710,7 @@ def _run_multishard_web_lifecycle[
             _lifecycle_coord_worker[P],
             Pointer(to=coord)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin](),
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         )
 
         serve_on_runtime(
@@ -715,10 +719,12 @@ def _run_multishard_web_lifecycle[
             SockAddr.loopback(0),
             config=scfg,
             on_bound=Optional(
-                Pointer(to=bound_addr).unsafe_origin_cast[MutUntrackedOrigin]()
+                Pointer(to=bound_addr).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ]()
             ),
             ready_flag=Optional(
-                Pointer(to=ready).unsafe_origin_cast[MutUntrackedOrigin]()
+                Pointer(to=ready).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             ),
         )
         _ = cthr.join()
@@ -817,8 +823,8 @@ struct _V02TsanArg(Deinitable, not Movable):
 
 
 def _v02_tsan_worker(
-    arg_opaque: MutOpaquePointer[MutUntrackedOrigin],
-) -> MutOpaquePointer[MutUntrackedOrigin]:
+    arg_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+) -> MutOpaquePointer[MutUnsafeUntrackedOrigin]:
     var arg = arg_opaque.unsafe_bitcast[_V02TsanArg]()
     var sh = arg[].shard_id
     var iters = arg[].iters
@@ -904,25 +910,25 @@ def test_v02_multishard_tsan_metrics_and_sessions() raises:
     var t0 = Thread.spawn(
         _v02_tsan_worker,
         Pointer(to=a0)
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         .unsafe_bitcast[NoneType](),
     )
     var t1 = Thread.spawn(
         _v02_tsan_worker,
         Pointer(to=a1)
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         .unsafe_bitcast[NoneType](),
     )
     var t2 = Thread.spawn(
         _v02_tsan_worker,
         Pointer(to=a2)
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         .unsafe_bitcast[NoneType](),
     )
     var t3 = Thread.spawn(
         _v02_tsan_worker,
         Pointer(to=a3)
-        .unsafe_origin_cast[MutUntrackedOrigin]()
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         .unsafe_bitcast[NoneType](),
     )
 

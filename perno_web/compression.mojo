@@ -6,25 +6,14 @@ opt-outs, streaming `Body.Stream` compression over `BodyChannel`, `Vary` + weak
 `ETag` handling, and incremental anti-bomb decompression protection.
 """
 
-from std.atomic import Atomic, Ordering
 from std.builtin.rebind import downcast, rebind_var
 from std.collections import List, Span
-from std.memory import (
-    Allocation,
-    Layout,
-    MaybeUninit,
-    MutOpaquePointer,
-    MutPointer,
-    Pointer,
-    alloc,
-    dealloc,
-    forget_deinit,
-)
+from std.memory import Pointer
 
-from perno import StopSource, StopToken
+from perno import StopToken
 from perno.bytes import Bytes, BytesMut
 from perno.service import Layer, Service
-from perno.spi import Io, LocalNotify, Send, Sync, WaitNode, WorkerHandle
+from perno.spi import Io, Send, Sync
 from perno_http import (
     Body,
     BodyChannel,
@@ -79,8 +68,9 @@ from perno_compress.spi import (
     crc32,
     crc32_update,
 )
+from perno_web._task_box import spawn_tracked_task
 from perno_web.error import Rejection, WebErrorCode
-from perno_web.extract import WebIo, parse_decimal_int
+from perno_web.extract import ShardStreamTracker, WebIo, parse_decimal_int
 from perno_web.metrics import MetricsRegistry
 from perno_web.response import BodyLimitAware
 
@@ -310,102 +300,14 @@ def _weaken_etag(mut headers: HeaderMap):
 # ===-----------------------------------------------------------------------===#
 
 
-struct _CompStreamTrackerInner(Defaultable, Deinitable, not Movable):
-    var refcount: Atomic[Int]
-    var active: Int
-    var shutdown_stop: StopSource
-    var wait_notify: UInt64
+struct _CompStreamPayload(Deinitable, Movable):
+    """Payload for an incremental `Body.Stream` compression producer fiber."""
 
-    def __init__(out self):
-        self.refcount = Atomic[Int](1)
-        self.active = 0
-        self.shutdown_stop = StopSource()
-        self.wait_notify = 0
-
-
-struct _CompStreamTracker(Copyable, Defaultable, Deinitable, Movable, Send):
-    var _ptr: MutPointer[_CompStreamTrackerInner, MutUntrackedOrigin]
-
-    def __init__(out self):
-        var a = alloc(Layout[_CompStreamTrackerInner].single())
-        var p = a^.unsafe_leak()
-
-        def _mk() -> _CompStreamTrackerInner:
-            return _CompStreamTrackerInner()
-
-        p.unsafe_write(init_with=_mk)
-        self._ptr = p
-
-    @inline(.always)
-    def __init__(out self, *, copy: Self):
-        _ = copy._ptr[].refcount.fetch_add[ordering=Ordering.relaxed](1)
-        self._ptr = copy._ptr
-
-    @inline(.always)
-    def __init__(out self, *, deinit move: Self):
-        self._ptr = move._ptr
-
-    def __deinit__(deinit self):
-        var prev = self._ptr[].refcount.fetch_sub[ordering=Ordering.release](1)
-        if prev == 1:
-            _ = self._ptr[].refcount.load[ordering=Ordering.acquire]()
-            self._ptr.unsafe_deinit_pointee()
-            dealloc(
-                Allocation[_CompStreamTrackerInner](
-                    unsafe_owned_ptr=self._ptr,
-                    layout=Layout[_CompStreamTrackerInner].single(),
-                )
-            )
-
-    @inline(.always)
-    def stop_token(self) -> StopToken:
-        return self._ptr[].shutdown_stop.token()
-
-    @inline(.always)
-    def begin_producer(self):
-        self._ptr[].active += 1
-
-    @inline(.always)
-    def end_producer(self):
-        ref inner = self._ptr[]
-        if inner.active > 0:
-            inner.active -= 1
-        if inner.active == 0 and inner.wait_notify != 0:
-            var np = MutPointer[LocalNotify, MutUntrackedOrigin](
-                unsafe_from_address=Int(inner.wait_notify)
-            )
-            np[].notify_all()
-
-    def request_shutdown(self, mut worker: WorkerHandle):
-        _ = self._ptr[].shutdown_stop.request_stop(worker)
-
-    def wait_all[I: Io](self, mut io: I):
-        ref inner = self._ptr[]
-        _ = inner.shutdown_stop.request_stop(io.worker())
-        if inner.active <= 0:
-            return
-        var notify = LocalNotify()
-        inner.wait_notify = UInt64(Int(Pointer(to=notify)))
-        while inner.active > 0:
-            try:
-                io.async_op(notify.notified())
-            except:
-                break
-        inner.wait_notify = 0
-
-
-struct _CompStreamTaskBox(Deinitable, not Movable):
-    """Heap-boxed state for an incremental `Body.Stream` compression producer fiber.
-    """
-
-    var done_node: WaitNode
-    var has_payload: Bool
-    var sender: MaybeUninit[BodySender]
-    var in_stream: MaybeUninit[BodyStream]
+    var sender: BodySender
+    var in_stream: BodyStream
     var extra_stop: StopToken
     var chosen: ContentEncoding
     var config: CompressionConfig
-    var tracker: _CompStreamTracker
 
     def __init__(
         out self,
@@ -414,52 +316,29 @@ struct _CompStreamTaskBox(Deinitable, not Movable):
         extra_stop: StopToken,
         chosen: ContentEncoding,
         config: CompressionConfig,
-        var tracker: _CompStreamTracker,
     ):
-        self.done_node = WaitNode()
-        self.has_payload = True
-        self.sender = MaybeUninit[BodySender](sender^)
-        self.in_stream = MaybeUninit[BodyStream](in_stream^)
+        self.sender = sender^
+        self.in_stream = in_stream^
         self.extra_stop = extra_stop.copy()
         self.chosen = chosen
         self.config = config
-        self.tracker = tracker^
 
-    def __deinit__(deinit self):
-        if self.has_payload:
-            self.sender.unsafe_ptr().unsafe_deinit_pointee()
-            self.in_stream.unsafe_ptr().unsafe_deinit_pointee()
-        forget_deinit(self.sender^)
-        forget_deinit(self.in_stream^)
-
-
-def _on_comp_done_node(
-    node_ptr: MutPointer[WaitNode, MutUntrackedOrigin],
-    mut worker: WorkerHandle,
-):
-    _ = worker
-    var box_ptr = node_ptr.unsafe_bitcast[_CompStreamTaskBox]()
-    var tracker = box_ptr[].tracker.copy()
-    box_ptr.unsafe_deinit_pointee()
-    dealloc(
-        Allocation[_CompStreamTaskBox](
-            unsafe_owned_ptr=box_ptr,
-            layout=Layout[_CompStreamTaskBox].single(),
+    def into_parts(
+        deinit self,
+    ) -> Tuple[
+        BodySender, BodyStream, StopToken, ContentEncoding, CompressionConfig
+    ]:
+        return (
+            self.sender^,
+            self.in_stream^,
+            self.extra_stop^,
+            self.chosen,
+            self.config,
         )
-    )
-    tracker.end_producer()
 
 
-def _compress_stream_producer(
-    mut wio: WebIo, raw_arg: MutOpaquePointer[MutUntrackedOrigin]
-):
-    var box = raw_arg.unsafe_bitcast[_CompStreamTaskBox]()
-    var sender = box[].sender.unsafe_ptr().unsafe_take_pointee()
-    var in_stream = box[].in_stream.unsafe_ptr().unsafe_take_pointee()
-    var extra_stop = box[].extra_stop.copy()
-    var chosen = box[].chosen
-    var config = box[].config
-    box[].has_payload = False
+def _compress_stream_producer(mut wio: WebIo, var payload: _CompStreamPayload):
+    var sender, in_stream, extra_stop, chosen, config = payload^.into_parts()
 
     var peer_stop = sender.peer_stop_token()
     var enc: StreamEncoder
@@ -643,7 +522,6 @@ struct CompressionService[S: Service](
     Copyable where conforms_to(S, Copyable),
     Deinitable where conforms_to(S, Deinitable),
     Movable,
-    Send where conforms_to(S, Send),
     Service,
 ):
     """Middleware `Service` compressing eligible responses via `perno_compress` (`zstd`, `br`, `gzip`, `deflate`).
@@ -655,7 +533,7 @@ struct CompressionService[S: Service](
 
     var _inner: Self.S
     var _config: CompressionConfig
-    var _tracker: _CompStreamTracker
+    var _tracker: ShardStreamTracker
     var _metrics: Optional[MetricsRegistry]
 
     def __init__(
@@ -666,7 +544,7 @@ struct CompressionService[S: Service](
     ):
         self._inner = inner^
         self._config = config
-        self._tracker = _CompStreamTracker()
+        self._tracker = ShardStreamTracker()
         self._metrics = metrics^
 
     def __init__(out self, *, copy: Self) where conforms_to(Self.S, Copyable):
@@ -724,66 +602,15 @@ struct CompressionService[S: Service](
         # into `BodyChannel` since `out_body` outlives `Service.call()`.
         var tx, out_body = BodyChannel.open(io, capacity=8)
 
-        var box_alloc = alloc(Layout[_CompStreamTaskBox].single())
-        var box_ptr = box_alloc^.unsafe_leak()
-        var s_holder = MaybeUninit[BodySender](tx^)
-        var i_holder = MaybeUninit[BodyStream](in_stream^)
-        var sp = s_holder.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-        var ip = i_holder.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-        var cfg_copy = self._config
-        var tr_copy = self._tracker.copy()
-
-        def _mk_box() {
-            imm sp,
-            imm ip,
-            shutdown_tok,
-            chosen,
-            cfg_copy,
-            tr_copy,
-        } -> _CompStreamTaskBox:
-            return _CompStreamTaskBox(
-                sp.unsafe_take_pointee(),
-                ip.unsafe_take_pointee(),
-                shutdown_tok,
-                chosen,
-                cfg_copy,
-                tr_copy.copy(),
-            )
-
-        box_ptr.unsafe_write(init_with=_mk_box)
-        forget_deinit(s_holder^)
-        forget_deinit(i_holder^)
-
-        box_ptr[].done_node.reset(resume_fn=_on_comp_done_node)
-        var dn_ptr = Pointer(to=box_ptr[].done_node).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
-        self._tracker.begin_producer()
-
-        var wio = WebIo.from_io(io)
         try:
-            wio.spawn_task(
-                _compress_stream_producer,
-                box_ptr.unsafe_bitcast[NoneType](),
-                dn_ptr,
+            spawn_tracked_task[_CompStreamPayload, _compress_stream_producer](
+                io,
+                _CompStreamPayload(
+                    tx^, in_stream^, shutdown_tok, chosen, self._config
+                ),
+                Optional(self._tracker.copy()),
             )
         except:
-            self._tracker.end_producer()
-            if box_ptr[].has_payload:
-                var s_drop = box_ptr[].sender.unsafe_ptr().unsafe_take_pointee()
-                var i_drop = (
-                    box_ptr[].in_stream.unsafe_ptr().unsafe_take_pointee()
-                )
-                box_ptr[].has_payload = False
-                s_drop.close()
-                resp.body = Body.stream(i_drop^)
-            box_ptr.unsafe_deinit_pointee()
-            dealloc(
-                Allocation[_CompStreamTaskBox](
-                    unsafe_owned_ptr=box_ptr,
-                    layout=Layout[_CompStreamTaskBox].single(),
-                )
-            )
             out_body^.abort()
             return
 

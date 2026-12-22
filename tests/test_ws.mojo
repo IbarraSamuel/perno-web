@@ -6,9 +6,9 @@ from std.testing import TestSuite, assert_equal, assert_false, assert_true
 
 from perno import Duration, FiberIo, SockAddr, StopSource, StopToken, sim_run
 from perno.bytes import Bytes, BytesMut
-from perno.io.tcp import TcpListener, TcpStream
-from perno.io.traits import EagerIo, Io, IoGroup
-from perno.proactor import SimProactor
+from perno import TcpListener, TcpStream
+from perno.spi import EagerIo, Io, IoGroup
+from perno.spi import SimProactor
 from perno.service import Service
 from perno_http import (
     ArcConnectionInfo,
@@ -359,15 +359,15 @@ def test_ws_handshake_validation_and_http2_reject() raises:
 
 struct _WsSrvArg(Deinitable, Movable):
     var listener: TcpListener
-    var svc: MutPointer[RouterService, MutUntrackedOrigin]
-    var dc: MutPointer[DateCache, MutUntrackedOrigin]
+    var svc: MutPointer[RouterService, MutUnsafeUntrackedOrigin]
+    var dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin]
     var tok: StopToken
 
     def __init__(
         out self,
         var listener: TcpListener,
-        svc: MutPointer[RouterService, MutUntrackedOrigin],
-        dc: MutPointer[DateCache, MutUntrackedOrigin],
+        svc: MutPointer[RouterService, MutUnsafeUntrackedOrigin],
+        dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin],
         tok: StopToken,
     ):
         self.listener = listener^
@@ -445,8 +445,8 @@ def test_ws_sim_proactor_echo_ping_close_and_split() raises:
         var tok = stop_src.token()
         var sarg = _WsSrvArg(
             listener^,
-            Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
-            Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=svc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+            Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             tok,
         )
         grp.spawn(io, sarg^, _ws_srv_entry, usable_stack_bytes=256 * 1024)

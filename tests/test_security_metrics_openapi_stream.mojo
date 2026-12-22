@@ -1,6 +1,6 @@
 """Comprehensive tests for `perno_web.{security, metrics, openapi, stream}`."""
 
-from std.collections import Array, List, Span
+from std.collections import Array, Dict, List, Span
 from std.sys import size_of
 from std.testing import TestSuite, assert_equal, assert_false, assert_true
 
@@ -608,7 +608,7 @@ struct _CreateIn(Defaultable, Deinitable, Movable, Send):
 
 
 @fieldwise_init
-struct _CreateOut(Defaultable, Deinitable, Movable, Send):
+struct _CreateOut(Copyable, Defaultable, Deinitable, Movable, Send):
     var id: Int
     var ok: Bool
 
@@ -940,6 +940,221 @@ def test_rate_limit_default_cap_and_seeded_hashing() raises:
     var h1 = _rl_siphash13(t1.hash_k0, t1.hash_k1, k)
     var h2 = _rl_siphash13(t2.hash_k0, t2.hash_k1, k)
     assert_true(h1 != h2)
+
+
+enum _OaOrderStatus(Writable):
+    case pending
+    case shipped
+    case cancelled
+
+
+@fieldwise_init
+struct _OaRichDto(Defaultable, Deinitable, Movable, Send):
+    var status: _OaOrderStatus
+    var scores: Array[Int, 3]
+    var pair: Tuple[Int, String]
+    var meta: Dict[String, _CreateOut]
+
+    def __init__(out self):
+        self.status = _OaOrderStatus.pending
+        self.scores = Array[Int, 3](fill=0)
+        self.pair = (0, String())
+        self.meta = Dict[String, _CreateOut]()
+
+
+def test_p2_csrf_config_validation_and_non_tls_default() raises:
+    """Tests P2-12: `CsrfConfig(secret, secure=False)` defaults to `"csrf"` and emits `Set-Cookie`; explicit invalid `__Host-` + `secure=False` raises eagerly.
+    """
+    var secret = Array[UInt8, 32](fill=UInt8(0x42))
+
+    # 1. secure=False defaults cookie_name to "csrf" (not "__Host-csrf")
+    var dev_cfg = CsrfConfig(Span(secret), secure=False)
+    assert_equal(dev_cfg.cookie_name, "csrf")
+    assert_false(dev_cfg.secure)
+
+    # 2. Explicit "__Host-csrf" + secure=False raises WebError eagerly
+    var bad_host_failed = False
+    var bad_host_code = WebErrorCode.OK
+    try:
+        _ = CsrfConfig(
+            Span(secret), cookie_name=String("__Host-csrf"), secure=False
+        )
+    except err:
+        bad_host_failed = True
+        bad_host_code = err.code
+    assert_true(bad_host_failed)
+    assert_equal(bad_host_code, WebErrorCode.INVALID_COOKIE)
+
+    # 3. CsrfLayer with CsrfConfig(secret, secure=False) actually emits Set-Cookie!
+    def _entry(mut io: FiberIo[SimProactor]) raises {ref dev_cfg} -> Bool:
+        var r = Router()
+
+        def _ok() -> StaticString:
+            return "ok"
+
+        r.get("/form", _ok)
+        r.post("/submit", _ok)
+        var svc = CsrfLayer(dev_cfg).layer(App(r^).into_service())
+        var tok = StopToken()
+        var r_get = svc.call(
+            io, Request(Method.GET, Uri.parse(Bytes.from_static("/form"))), tok
+        )
+        assert_equal(r_get.status, StatusCode.OK)
+        var sc = String(
+            unsafe_from_utf8=r_get.headers.get_span(HeaderId.SET_COOKIE).value()
+        )
+        assert_true(sc.startswith("csrf="))
+        r_get.take_body().abort()
+        svc.on_shard_shutdown(io)
+        return True
+
+    var res = sim_run(_entry, seed=412, strict_fds=True)
+    assert_true(res.value)
+    assert_true(res.zero_leaks)
+
+
+def test_p2_openapi_rich_types_collisions_multi_apikey_and_interactive_docs() raises:
+    """Tests P2-17: EnumLike/Array/Tuple/typed Dict, collision disambiguation, multi-header apiKeyAuth, HTML-escaped title, and interactive docs UI.
+    """
+    var r = Router()
+
+    def _h_rich(var body: Json[_OaRichDto]) -> Json[_OaRichDto]:
+        return body^
+
+    def _h_key1(var k: ApiKeyAuth["x-api-key"]) -> StaticString:
+        _ = k
+        return "k1"
+
+    def _h_key2(var k: ApiKeyAuth["x-admin-token"]) -> StaticString:
+        _ = k
+        return "k2"
+
+    r.post("/rich", _h_rich)
+    r.get("/k1", _h_key1)
+    r.get("/k2", _h_key2)
+
+    var spec = OpenApiBuilder.from_router(
+        r, OpenApiInfo(String("Rich API"), String("0.2.0"))
+    )
+    var json_str = String(unsafe_from_utf8=spec.json_bytes().as_span())
+
+    # 1. EnumLike, Array[Int, 3], Tuple[Int, String], typed Dict[String, _CreateOut]
+    assert_true('"enum":["pending","shipped","cancelled"]' in json_str)
+    assert_true(
+        '"scores":{"type":"array","items":{"type":"integer"},"minItems":3,"maxItems":3}'
+        in json_str
+    )
+    assert_true(
+        '"pair":{"type":"array","prefixItems":[{"type":"integer"},{"type":"string"}],"minItems":2,"maxItems":2,"items":false}'
+        in json_str
+    )
+    assert_true(
+        '"meta":{"type":"object","additionalProperties":{"$ref":"#/components/schemas/_CreateOut"}}'
+        in json_str
+    )
+
+    # 2. Multi-header ApiKeyAuth schemes both preserved without overwrite!
+    assert_true(
+        '"apiKeyAuth":{"type":"apiKey","in":"header","name":"x-api-key"}'
+        in json_str
+    )
+    assert_true(
+        '"apiKeyAuth_x_admin_token":{"type":"apiKey","in":"header","name":"x-admin-token"}'
+        in json_str
+    )
+    assert_true('{"apiKeyAuth_x_admin_token":[]}' in json_str)
+
+    # 3. Short struct name collision disambiguation in SchemaRegistry
+    var reg = SchemaRegistry()
+    var k1 = reg.resolve_component_key("api.v1.User")
+    var k2 = reg.resolve_component_key("api.v2.User")
+    var k1_again = reg.resolve_component_key("api.v1.User")
+    assert_equal(k1, "User")
+    assert_equal(k1_again, "User")
+    assert_true(k2 != k1)
+    assert_true("v2" in k2)
+
+    # 4. HTML-escaped title + interactive docs UI (.html, .js, .css) without "Loading..."
+    def _entry(mut io: FiberIo[SimProactor]) raises {ref spec} -> Bool:
+        var r_docs = Router()
+        OpenApiDocsRouter.mount(
+            r_docs,
+            spec,
+            OpenApiDocsConfig(
+                enabled=True,
+                title=String('<script>alert("xss")</script> & Docs'),
+            ),
+        )
+        var svc = App(r_docs^).into_service()
+        var tok = StopToken()
+
+        var r_html = svc.call(
+            io, Request(Method.GET, Uri.parse(Bytes.from_static("/docs"))), tok
+        )
+        assert_equal(r_html.status, StatusCode.OK)
+        var csp = String(
+            unsafe_from_utf8=r_html.headers.get_span(
+                "content-security-policy"
+            ).value()
+        )
+        assert_true("script-src 'self'" in csp)
+        var html = String(
+            unsafe_from_utf8=r_html.take_body().collect(io).as_span()
+        )
+        assert_false("<script>alert" in html)
+        assert_true(
+            "&lt;script&gt;alert(&quot;xss&quot;)&lt;/script&gt; &amp; Docs"
+            in html
+        )
+        assert_false(">Loading...</pre>" in html)
+        assert_true("/_openapi_docs.js" in html)
+        assert_true("Rich API" in html)
+
+        var r_js = svc.call(
+            io,
+            Request(
+                Method.GET, Uri.parse(Bytes.from_static("/_openapi_docs.js"))
+            ),
+            tok,
+        )
+        assert_equal(r_js.status, StatusCode.OK)
+        var js_text = String(
+            unsafe_from_utf8=r_js.take_body().collect(io).as_span()
+        )
+        assert_true("fetch(" in js_text)
+
+        var r_css = svc.call(
+            io,
+            Request(
+                Method.GET, Uri.parse(Bytes.from_static("/_openapi_docs.css"))
+            ),
+            tok,
+        )
+        assert_equal(r_css.status, StatusCode.OK)
+        _ = r_css.take_body().collect(io)
+
+        svc.on_shard_shutdown(io)
+        return True
+
+    var res = sim_run(_entry, seed=417, strict_fds=True)
+    assert_true(res.value)
+    assert_true(res.zero_leaks)
+
+
+def test_p2_rate_limit_enums() raises:
+    """Tests P2-19d: native Mojo 1.3.0 `enum` contextual cases & backwards-compatible constants.
+    """
+    var a1: RateLimitAlgorithm = .gcra
+    var a2: RateLimitAlgorithm = .token_bucket
+    assert_equal(a1, RateLimitAlgorithm.GCRA)
+    assert_equal(a2, RateLimitAlgorithm.TOKEN_BUCKET)
+    assert_true(a1 != a2)
+
+    var k1: RateLimitKeyKind = .client_ip
+    var k2: RateLimitKeyKind = .header
+    assert_equal(k1, RateLimitKeyKind.CLIENT_IP)
+    assert_equal(k2, RateLimitKeyKind.HEADER)
+    assert_true(k1 != k2)
 
 
 def main() raises:

@@ -260,7 +260,7 @@ struct _ShardMetricsSlot(Defaultable, Deinitable, not Movable):
 struct _MetricsStore(Defaultable, Deinitable, not Movable):
     var refcount: Atomic[Int]
     var num_shards: Int
-    var slots: MutPointer[_ShardMetricsSlot, MutUntrackedOrigin]
+    var slots: MutPointer[_ShardMetricsSlot, MutUnsafeUntrackedOrigin]
     var tls_acceptor: Optional[TlsAcceptor]
 
     def __init__(out self):
@@ -377,7 +377,7 @@ struct MetricsRegistry(Copyable, Defaultable, Deinitable, Movable, Send, Sync):
     """Shared all-shard metrics registry (`@align(128)` per-shard slots, `alloc_spy == 0` hot path).
     """
 
-    var _ptr: MutPointer[_MetricsStore, MutUntrackedOrigin]
+    var _ptr: MutPointer[_MetricsStore, MutUnsafeUntrackedOrigin]
 
     def __init__(out self):
         var a = alloc(Layout[_MetricsStore].single())
@@ -419,7 +419,7 @@ struct MetricsRegistry(Copyable, Defaultable, Deinitable, Movable, Send, Sync):
     @inline(.always)
     def _slot(
         self, shard_id: Int
-    ) -> MutPointer[_ShardMetricsSlot, MutUntrackedOrigin]:
+    ) -> MutPointer[_ShardMetricsSlot, MutUnsafeUntrackedOrigin]:
         var idx = shard_id & (METRICS_MAX_SHARDS - 1)
         return self._ptr[].slots.unsafe_offset(idx)
 

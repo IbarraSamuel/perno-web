@@ -95,8 +95,8 @@ def register_mojn_schema[T: AnyType](mut reg: SchemaRegistry) -> String:
             return String("{}")
 
     comptime raw_name = reflect[T].name()
-    var key = _sanitize_component_name(raw_name.as_bytes())
-    if reg.has_schema(StringSpan(key)):
+    var key = reg.resolve_component_key(StringSpan(raw_name))
+    if reg.has_component_key(StringSpan(key)):
         return String('{"$ref":"#/components/schemas/', key, '"}')
 
     var ref_prefix = String("#/components/schemas/", key, "/$defs/")
@@ -110,4 +110,4 @@ def register_mojn_schema[T: AnyType](mut reg: SchemaRegistry) -> String:
     except:
         return String("{}")
 
-    return reg.register_raw_schema_str(StringSpan(key), buf.as_span())
+    return reg.register_component_schema(StringSpan(key), buf.as_span())

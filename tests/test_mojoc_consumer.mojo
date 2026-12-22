@@ -21,9 +21,9 @@ from perno import (
     sim_run,
 )
 from perno.bytes import Bytes
-from perno.core.traits import Send
-from perno.io.traits import Io, IoGroup
-from perno.proactor import SimProactor
+from perno.spi import Send
+from perno.spi import Io, IoGroup
+from perno.spi import SimProactor
 from perno.sched import RuntimeApp
 from perno.service import Service
 from perno.spi import Proactor, Runtime, with_default_runtime
@@ -196,15 +196,15 @@ def test_consumer_tiers_routing_extractors_and_subsystems() raises:
 
 struct _ConsumerSrvArg[S: Service & Copyable & Deinitable](Deinitable, Movable):
     var listener: TcpListener
-    var svc: MutPointer[Self.S, MutUntrackedOrigin]
-    var dc: MutPointer[DateCache, MutUntrackedOrigin]
+    var svc: MutPointer[Self.S, MutUnsafeUntrackedOrigin]
+    var dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin]
     var tok: StopToken
 
     def __init__(
         out self,
         var listener: TcpListener,
-        svc: MutPointer[Self.S, MutUntrackedOrigin],
-        dc: MutPointer[DateCache, MutUntrackedOrigin],
+        svc: MutPointer[Self.S, MutUnsafeUntrackedOrigin],
+        dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin],
         tok: StopToken,
     ):
         self.listener = listener^
@@ -275,8 +275,8 @@ def test_consumer_sim_proactor_roundtrip() raises:
             io,
             _ConsumerSrvArg(
                 listener^,
-                Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=svc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 tok,
             ),
             _consumer_srv_entry[SimProactor, type_of(svc)],
@@ -335,13 +335,13 @@ struct _ConsumerLoopbackApp(RuntimeApp):
     comptime Result = Bool
     var spy_active: Bool
     var thread_spy: Bool
-    var dl_ptr: MutPointer[OwnedDLHandle, MutUntrackedOrigin]
+    var dl_ptr: MutPointer[OwnedDLHandle, MutUnsafeUntrackedOrigin]
 
     def __init__(
         out self,
         spy_active: Bool,
         thread_spy: Bool,
-        dl_ptr: MutPointer[OwnedDLHandle, MutUntrackedOrigin],
+        dl_ptr: MutPointer[OwnedDLHandle, MutUnsafeUntrackedOrigin],
     ):
         self.spy_active = spy_active
         self.thread_spy = thread_spy
@@ -373,8 +373,12 @@ struct _ConsumerLoopbackApp(RuntimeApp):
                 io,
                 _ConsumerSrvArg(
                     listener^,
-                    Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
-                    Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+                    Pointer(to=svc).unsafe_origin_cast[
+                        MutUnsafeUntrackedOrigin
+                    ](),
+                    Pointer(to=dc).unsafe_origin_cast[
+                        MutUnsafeUntrackedOrigin
+                    ](),
                     tok,
                 ),
                 _consumer_srv_entry[P, type_of(svc)],
@@ -487,7 +491,7 @@ def test_consumer_live_loopback_and_alloc_spy() raises:
             "PERNO_REQUIRE_ALLOC_SPY=1 set but alloc_spy symbols are missing",
         )
 
-    var dl_ptr = Pointer(to=dl).unsafe_origin_cast[MutUntrackedOrigin]()
+    var dl_ptr = Pointer(to=dl).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     var app = _ConsumerLoopbackApp(spy_active, thread_spy, dl_ptr)
     assert_true(with_default_runtime(app, RuntimeConfig(num_p_shards=1)))
     _ = dl^

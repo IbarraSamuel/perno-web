@@ -699,13 +699,13 @@ struct MojnDoc(
     struct move).
     """
 
-    var _doc: JsonDocument[Mode.strict, ImmUntrackedOrigin]
+    var _doc: JsonDocument[Mode.strict, ImmUnsafeUntrackedOrigin]
     var _raw: Bytes
 
     @doc_hidden
     def __init__(
         out self,
-        var doc: JsonDocument[Mode.strict, ImmUntrackedOrigin],
+        var doc: JsonDocument[Mode.strict, ImmUnsafeUntrackedOrigin],
         var raw: Bytes,
     ):
         self._doc = doc^
@@ -723,13 +723,13 @@ struct MojnDoc(
             raise Rejection.bad_request(
                 "empty json body", WebErrorCode.INVALID_JSON
             )
-        var span = ImmSpan[Byte, ImmUntrackedOrigin](
+        var span = ImmSpan[Byte, ImmUnsafeUntrackedOrigin](
             unsafe_ptr=raw.unsafe_ptr().unsafe_origin_cast[
-                ImmUntrackedOrigin
+                ImmUnsafeUntrackedOrigin
             ](),
             length=len(raw),
         )
-        var doc: JsonDocument[Mode.strict, ImmUntrackedOrigin]
+        var doc: JsonDocument[Mode.strict, ImmUnsafeUntrackedOrigin]
         try:
             doc = parse_json[Mode.strict](span, limits=limits)
         except err:
@@ -971,7 +971,7 @@ struct MojnDoc(
     @inline(.always)
     def write_into_buf(self, mut buf: BytesMut):
         var sink = _BytesMutSink(
-            Pointer(to=buf).unsafe_origin_cast[MutUntrackedOrigin]()
+            Pointer(to=buf).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         self._doc.write_to_sink(sink)
 

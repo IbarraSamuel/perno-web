@@ -63,15 +63,15 @@ def _build_app() raises -> App:
 
 struct _SrvArgs[S: Service & Copyable & Deinitable](Deinitable, Movable):
     var listener: TcpListener
-    var svc: MutPointer[Self.S, MutUntrackedOrigin]
-    var dc: MutPointer[DateCache, MutUntrackedOrigin]
+    var svc: MutPointer[Self.S, MutUnsafeUntrackedOrigin]
+    var dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin]
     var tok: StopToken
 
     def __init__(
         out self,
         var listener: TcpListener,
-        svc: MutPointer[Self.S, MutUntrackedOrigin],
-        dc: MutPointer[DateCache, MutUntrackedOrigin],
+        svc: MutPointer[Self.S, MutUnsafeUntrackedOrigin],
+        dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin],
         tok: StopToken,
     ):
         self.listener = listener^
@@ -141,8 +141,8 @@ def main() raises:
             io,
             _SrvArgs(
                 listener^,
-                Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=svc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 stop_src.token(),
             ),
             _serve_task[type_of(svc)],

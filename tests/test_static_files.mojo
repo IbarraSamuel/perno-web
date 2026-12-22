@@ -622,5 +622,46 @@ def test_static_if_range_rfc9110_validation() raises:
     assert_true(res.zero_leaks)
 
 
+def test_serve_dir_cached_root_and_strict_case_nested() raises:
+    """Tests P2-6: cached canonicalized `root` (1 resolve across N requests) & exact `strict_case` without `read_dir`.
+    """
+    var base, root, _ = _setup_real_fixture()
+    try:
+        var io = EagerIo()
+        var tok = StopToken()
+        var svc = ServeDir(root)
+        assert_equal(svc.root_resolve_count(), 0)
+
+        for _ in range(10):
+            var ok1 = svc.call(io, Request.get("/README.md"), tok)
+            assert_equal(ok1.status, StatusCode.OK)
+            _ = ok1.take_body().collect(io)
+
+            var ok2 = svc.call(io, Request.get("/sub/hello.txt"), tok)
+            assert_equal(ok2.status, StatusCode.OK)
+            _ = ok2.take_body().collect(io)
+
+        # Canonicalize ran exactly ONCE across 20 requests!
+        assert_equal(svc.root_resolve_count(), 1)
+
+        # Wrong-case file and wrong-case nested directory segment both rejected 404
+        assert_equal(
+            svc.call(io, Request.get("/readme.md"), tok).status,
+            StatusCode.NOT_FOUND,
+        )
+        assert_equal(
+            svc.call(io, Request.get("/SUB/hello.txt"), tok).status,
+            StatusCode.NOT_FOUND,
+        )
+        assert_equal(
+            svc.call(io, Request.get("/sub/HELLO.TXT"), tok).status,
+            StatusCode.NOT_FOUND,
+        )
+        # Still 1 root canonicalize!
+        assert_equal(svc.root_resolve_count(), 1)
+    finally:
+        _cleanup_tree(base)
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

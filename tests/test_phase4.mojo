@@ -188,7 +188,7 @@ def test_multishard_request_id_uniqueness_and_dst_determinism() raises:
 
 @fieldwise_init
 struct _ShutdownFlagState(Copyable, Deinitable, Movable, Send):
-    var exited_ptr: MutPointer[Bool, MutUntrackedOrigin]
+    var exited_ptr: MutPointer[Bool, MutUnsafeUntrackedOrigin]
 
 
 def _sse_long_lived(mut ctx: WebContext[WebIo]) raises -> Response:
@@ -223,7 +223,9 @@ def test_on_shard_shutdown_drains_sse_servedir_and_streaming_compression() raise
         var app = App()
         app.with_state(
             _ShutdownFlagState(
-                Pointer(to=sse_exited).unsafe_origin_cast[MutUntrackedOrigin]()
+                Pointer(to=sse_exited).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ]()
             )
         )
         app.get_ctx("/events", _sse_long_lived)
@@ -283,20 +285,20 @@ def test_on_shard_shutdown_drains_sse_servedir_and_streaming_compression() raise
 
 @fieldwise_init
 struct _WsProbeState(Copyable, Deinitable, Movable, Send):
-    var close_elapsed_ns: MutPointer[UInt64, MutUntrackedOrigin]
-    var recv_timed_out: MutPointer[Bool, MutUntrackedOrigin]
-    var seen_req_id_in_upgrade: MutPointer[Bool, MutUntrackedOrigin]
-    var seen_hdr_in_upgrade: MutPointer[Bool, MutUntrackedOrigin]
+    var close_elapsed_ns: MutPointer[UInt64, MutUnsafeUntrackedOrigin]
+    var recv_timed_out: MutPointer[Bool, MutUnsafeUntrackedOrigin]
+    var seen_req_id_in_upgrade: MutPointer[Bool, MutUnsafeUntrackedOrigin]
+    var seen_hdr_in_upgrade: MutPointer[Bool, MutUnsafeUntrackedOrigin]
 
 
 struct _ProbingUpgradeHandler(Copyable, Deinitable, Movable, UpgradeHandler):
-    var seen_req_id: MutPointer[Bool, MutUntrackedOrigin]
-    var seen_hdr: MutPointer[Bool, MutUntrackedOrigin]
+    var seen_req_id: MutPointer[Bool, MutUnsafeUntrackedOrigin]
+    var seen_hdr: MutPointer[Bool, MutUnsafeUntrackedOrigin]
 
     def __init__(
         out self,
-        seen_req_id: MutPointer[Bool, MutUntrackedOrigin],
-        seen_hdr: MutPointer[Bool, MutUntrackedOrigin],
+        seen_req_id: MutPointer[Bool, MutUnsafeUntrackedOrigin],
+        seen_hdr: MutPointer[Bool, MutUnsafeUntrackedOrigin],
     ):
         self.seen_req_id = seen_req_id
         self.seen_hdr = seen_hdr
@@ -362,16 +364,16 @@ def _ws_recv_timeout_route(
 
 struct _WsSrvArg[S: Copyable & Deinitable & Service](Deinitable, Movable):
     var listener: TcpListener
-    var svc: MutPointer[Self.S, MutUntrackedOrigin]
-    var dc: MutPointer[DateCache, MutUntrackedOrigin]
+    var svc: MutPointer[Self.S, MutUnsafeUntrackedOrigin]
+    var dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin]
     var uh: _ProbingUpgradeHandler
     var tok: StopToken
 
     def __init__(
         out self,
         var listener: TcpListener,
-        svc: MutPointer[Self.S, MutUntrackedOrigin],
-        dc: MutPointer[DateCache, MutUntrackedOrigin],
+        svc: MutPointer[Self.S, MutUnsafeUntrackedOrigin],
+        dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin],
         uh: _ProbingUpgradeHandler,
         tok: StopToken,
     ):
@@ -446,15 +448,17 @@ def test_ws_close_bounded_timeout_and_preserved_upgrade_extensions() raises:
         app.with_state(
             _WsProbeState(
                 Pointer(to=close_elapsed_ns).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ](),
                 Pointer(to=recv_timed_out).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ](),
                 Pointer(to=seen_req_id).unsafe_origin_cast[
-                    MutUntrackedOrigin
+                    MutUnsafeUntrackedOrigin
                 ](),
-                Pointer(to=seen_hdr).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=seen_hdr).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ](),
             )
         )
         app.get("/ws-silent", _ws_silent_close_route)
@@ -469,15 +473,17 @@ def test_ws_close_bounded_timeout_and_preserved_upgrade_extensions() raises:
         var tok = ss.token()
         var grp = IoGroup.for_io(io)
         var uh = _ProbingUpgradeHandler(
-            Pointer(to=seen_req_id).unsafe_origin_cast[MutUntrackedOrigin](),
-            Pointer(to=seen_hdr).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=seen_req_id).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ](),
+            Pointer(to=seen_hdr).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         )
         grp.spawn(
             io,
             _WsSrvArg(
                 listener^,
-                Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=svc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 uh,
                 tok,
             ),
@@ -838,15 +844,15 @@ def _mtls_info_handler(ci: ConnInfo) raises -> Response:
 
 struct _TlsSrvArg[S: Copyable & Deinitable & Service](Deinitable, Movable):
     var listener: TlsListener
-    var svc: MutPointer[Self.S, MutUntrackedOrigin]
-    var dc: MutPointer[DateCache, MutUntrackedOrigin]
+    var svc: MutPointer[Self.S, MutUnsafeUntrackedOrigin]
+    var dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin]
     var tok: StopToken
 
     def __init__(
         out self,
         var listener: TlsListener,
-        svc: MutPointer[Self.S, MutUntrackedOrigin],
-        dc: MutPointer[DateCache, MutUntrackedOrigin],
+        svc: MutPointer[Self.S, MutUnsafeUntrackedOrigin],
+        dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin],
         tok: StopToken,
     ):
         self.listener = listener^
@@ -925,6 +931,12 @@ def test_tls_live_reload_ticket_rotation_and_mtls_conn_info() raises:
             _make_mtls_server_cfg(server_chain_pem(), SERVER_KEY_PEM)
         )
         var reload_handle = TlsReloadHandle.from_acceptor(acc)
+        assert_equal(reload_handle.reload_count(), UInt64(0))
+        assert_equal(reload_handle.ticket_rotation_count(), UInt64(0))
+        assert_false(reload_handle.has_reloaded())
+        var st0 = reload_handle.stats()
+        assert_equal(st0.reload_count, UInt64(0))
+        assert_equal(st0.ticket_rotation_count, UInt64(0))
 
         var tcp_l = TcpListener.bind(io, SockAddr.loopback(0))
         var addr = tcp_l.local_addr()
@@ -937,8 +949,8 @@ def test_tls_live_reload_ticket_rotation_and_mtls_conn_info() raises:
             io,
             _TlsSrvArg(
                 tls_l^,
-                Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=svc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 tok,
             ),
             _run_tls_srv[type_of(svc)],
@@ -974,6 +986,13 @@ def test_tls_live_reload_ticket_rotation_and_mtls_conn_info() raises:
             reload_handle.reload(
                 _make_mtls_server_cfg(String(ALT_CERT_PEM), ALT_KEY_PEM)
             )
+            assert_equal(reload_handle.reload_count(), UInt64(1))
+            assert_equal(reload_handle.ticket_rotation_count(), UInt64(1))
+            assert_true(reload_handle.has_reloaded())
+            var st1 = reload_handle.stats()
+            assert_equal(st1.reload_count, UInt64(1))
+            assert_equal(st1.ticket_rotation_count, UInt64(1))
+            assert_true(st1.ticket_ring_total_keys >= 1)
 
             # 3. Connect AFTER live reload using SNI="api.perno.test" (strict FULL verification!)
             var tcp2 = TcpStream.connect(io, addr)

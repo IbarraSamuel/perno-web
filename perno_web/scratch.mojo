@@ -79,10 +79,12 @@ struct ResponseScratchPool(Defaultable, Deinitable, Movable):
 
     comptime DEFAULT_SLAB_SIZE: Int = 65536
     comptime DEFAULT_RING_SIZE: Int = 32
+    comptime DEFAULT_MAX_RETAINED_SLAB_BYTES: Int = 512 * 1024
 
     var slabs: List[BytesMut]
     var cursor: Int
     var slab_size: Int
+    var max_retained_slab_bytes: Int
     var shard_id: Int
     var request_id_seq: UInt64
     var epoch_salt: UInt64
@@ -92,6 +94,7 @@ struct ResponseScratchPool(Defaultable, Deinitable, Movable):
         self = Self(
             slab_size=Self.DEFAULT_SLAB_SIZE,
             ring_size=Self.DEFAULT_RING_SIZE,
+            max_retained_slab_bytes=Self.DEFAULT_MAX_RETAINED_SLAB_BYTES,
             shard_id=0,
             epoch_salt=None,
         )
@@ -101,18 +104,29 @@ struct ResponseScratchPool(Defaultable, Deinitable, Movable):
         *,
         slab_size: Int = Self.DEFAULT_SLAB_SIZE,
         ring_size: Int = Self.DEFAULT_RING_SIZE,
+        max_retained_slab_bytes: Int = Self.DEFAULT_MAX_RETAINED_SLAB_BYTES,
         shard_id: Int = 0,
         epoch_salt: Optional[UInt64] = None,
         defer_io_salt_seed: Bool = False,
     ):
-        var sz = slab_size if slab_size >= 4096 else 4096
+        var sz = slab_size if slab_size >= 64 else 64
         var count = ring_size if ring_size >= 1 else 1
-        var pool = BytesSlabPool(slab_size=sz, max_slabs=count)
         self.slabs = List[BytesMut](capacity=count)
-        for _ in range(count):
-            self.slabs.append(pool.acquire(sz))
+        if sz >= 4096:
+            var pool = BytesSlabPool(slab_size=sz, max_slabs=count)
+            for _ in range(count):
+                self.slabs.append(pool.acquire(sz))
+        else:
+            for _ in range(count):
+                self.slabs.append(BytesMut(capacity=sz))
         self.cursor = 0
         self.slab_size = sz
+        if max_retained_slab_bytes <= 0:
+            self.max_retained_slab_bytes = 0
+        elif max_retained_slab_bytes < sz:
+            self.max_retained_slab_bytes = sz
+        else:
+            self.max_retained_slab_bytes = max_retained_slab_bytes
         self.shard_id = shard_id
         self.request_id_seq = UInt64(0)
         if case .some(salt) = epoch_salt:
@@ -147,10 +161,24 @@ struct ResponseScratchPool(Defaultable, Deinitable, Movable):
         return len(self.slabs)
 
     @inline(.always)
+    def total_retained_bytes(self) -> Int:
+        """Returns the sum of backing capacities across all slabs in the ring.
+        """
+        var total = 0
+        for i in range(len(self.slabs)):
+            total += self.slabs[i].capacity()
+        return total
+
+    @inline(.always)
     def acquire_slab(
         mut self, min_bytes: Int = 4096
     ) -> MutPointer[BytesMut, origin_of(self)]:
         """Selects the next slab in the ring and ensures at least `min_bytes` capacity.
+
+        If a previously oversized slab exceeds `max_retained_slab_bytes` and the
+        new request fits within baseline `slab_size`, the oversized buffer is
+        replaced with a fresh baseline slab so high-water spikes do not stay
+        pinned indefinitely.
         """
         var idx = self.cursor
         var next_idx = idx + 1
@@ -164,6 +192,12 @@ struct ResponseScratchPool(Defaultable, Deinitable, Movable):
         ]()
         ptr[].clear()
         _ = ptr[].reclaim_if_unique()
+        if (
+            self.max_retained_slab_bytes > 0
+            and ptr[].capacity() > self.max_retained_slab_bytes
+            and need <= self.slab_size
+        ):
+            ptr[] = BytesMut(capacity=self.slab_size)
         if ptr[].spare_capacity() < need:
             ptr[].reserve(need)
         return ptr

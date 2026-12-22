@@ -31,8 +31,8 @@ from std.time import sleep
 from perno import RuntimeConfig, SockAddr
 from perno.bytes import Bytes
 from perno.spi import EagerIo, create_dir, random_u64
-from perno.core.traits import Send
-from perno.sched.runtime import EpollProactor, KqueueProactor, Proactor, Runtime
+from perno.spi import Send
+from perno.spi import EpollProactor, KqueueProactor, Proactor, Runtime
 from perno.sys.thread import Thread
 from perno_tls import (
     CertKeyPair,
@@ -197,7 +197,7 @@ def _ws_small(var ws: WebSocketUpgrade) -> Response:
 struct _WebInteropCtx[P: Proactor](not Movable):
     var use_tls: Bool
     var static_root: String
-    var rt_ptr: Optional[MutPointer[Runtime[Self.P], MutUntrackedOrigin]]
+    var rt_ptr: Optional[MutPointer[Runtime[Self.P], MutUnsafeUntrackedOrigin]]
     var bound_addr: SockAddr
     var ready: Atomic[UInt8]
     var failed: Atomic[UInt8]
@@ -213,8 +213,8 @@ struct _WebInteropCtx[P: Proactor](not Movable):
 
 def _web_interop_worker[
     P: Proactor
-](arg_opaque: MutOpaquePointer[MutUntrackedOrigin]) -> MutOpaquePointer[
-    MutUntrackedOrigin
+](arg_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin]) -> MutOpaquePointer[
+    MutUnsafeUntrackedOrigin
 ]:
     var ctx = arg_opaque.unsafe_bitcast[_WebInteropCtx[P]]()
     try:
@@ -259,7 +259,7 @@ def _web_interop_worker[
             RuntimeConfig(num_p_shards=1, enable_heartbeat=False)
         ) as rt:
             ctx[].rt_ptr = Optional(
-                Pointer(to=rt[]).unsafe_origin_cast[MutUntrackedOrigin]()
+                Pointer(to=rt[]).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
             )
             serve_on_runtime(
                 rt[],
@@ -268,12 +268,12 @@ def _web_interop_worker[
                 config=scfg,
                 on_bound=Optional(
                     Pointer(to=ctx[].bound_addr).unsafe_origin_cast[
-                        MutUntrackedOrigin
+                        MutUnsafeUntrackedOrigin
                     ]()
                 ),
                 ready_flag=Optional(
                     Pointer(to=ctx[].ready).unsafe_origin_cast[
-                        MutUntrackedOrigin
+                        MutUnsafeUntrackedOrigin
                     ]()
                 ),
             )
@@ -281,12 +281,14 @@ def _web_interop_worker[
     except:
         ctx[].failed.store[ordering=Ordering.release](UInt8(1))
         ctx[].ready.store[ordering=Ordering.release](UInt8(2))
-    return MutOpaquePointer[MutUntrackedOrigin].unsafe_dangling()
+    return MutOpaquePointer[MutUnsafeUntrackedOrigin].unsafe_dangling()
 
 
 def _wait_ready[
     P: Proactor
-](ctx: MutPointer[_WebInteropCtx[P], MutUntrackedOrigin]) raises -> UInt16:
+](
+    ctx: MutPointer[_WebInteropCtx[P], MutUnsafeUntrackedOrigin]
+) raises -> UInt16:
     for _ in range(500):
         var st = ctx[].ready.load[ordering=Ordering.acquire]()
         if st == 1:
@@ -299,7 +301,10 @@ def _wait_ready[
 
 def _stop_server_quiet[
     P: Proactor
-](ctx: MutPointer[_WebInteropCtx[P], MutUntrackedOrigin], var thr: Thread):
+](
+    ctx: MutPointer[_WebInteropCtx[P], MutUnsafeUntrackedOrigin],
+    var thr: Thread,
+):
     if case .some(rtp) = ctx[].rt_ptr:
         rtp[].request_stop()
     _ = thr.join()
@@ -455,8 +460,8 @@ def _cleanup_interop_dir(base: String):
 
 
 def _write_bytes_file(path: String, data: Span[UInt8, _]) raises:
-    from perno.io.fs import File, OpenOptions
-    from perno.io.traits import EagerIo
+    from perno import File, OpenOptions
+    from perno.spi import EagerIo
 
     var io = EagerIo()
     var fh = File.open(io, path, OpenOptions.write_create())
@@ -507,7 +512,7 @@ def test_curl_h1_h2_and_python_rfc6455_ws_interop() raises:
     try:
         var plain_ctx = _WebInteropCtx[P](use_tls=False, static_root=static_dir)
         var plain_ptr = Pointer(to=plain_ctx).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var plain_thr = Thread.spawn(
             _web_interop_worker[P],
@@ -516,7 +521,7 @@ def test_curl_h1_h2_and_python_rfc6455_ws_interop() raises:
 
         var tls_ctx = _WebInteropCtx[P](use_tls=True, static_root=static_dir)
         var tls_ptr = Pointer(to=tls_ctx).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var tls_thr = Thread.spawn(
             _web_interop_worker[P],

@@ -7,6 +7,7 @@ from std.memory import (
     ArcPointer,
     ImmPointer,
     Layout,
+    MaybeUninit,
     MutOpaquePointer,
     MutPointer,
     Pointer,
@@ -85,7 +86,9 @@ struct ShardStreamTracker(Copyable, Defaultable, Deinitable, Movable):
     """Ref-counted shard-local (`!Send`) active `BodyStream` producer tracker & cancellation gate.
     """
 
-    var _ptr: Optional[MutPointer[_ShardStreamTrackerInner, MutUntrackedOrigin]]
+    var _ptr: Optional[
+        MutPointer[_ShardStreamTrackerInner, MutUnsafeUntrackedOrigin]
+    ]
 
     def __init__(out self):
         var a = alloc(Layout[_ShardStreamTrackerInner].single())
@@ -132,25 +135,25 @@ struct ShardStreamTracker(Copyable, Defaultable, Deinitable, Movable):
         return 0
 
     @inline(.always)
-    def stop_token(mut self) -> StopToken:
+    def stop_token(self) -> StopToken:
         return self._ptr.unsafe_value()[].shutdown_stop.token()
 
     @inline(.always)
-    def begin_producer(mut self):
+    def begin_producer(self):
         self._ptr.unsafe_value()[].active_producers += 1
 
     @inline(.always)
-    def end_producer(mut self):
+    def end_producer(self):
         ref inner = self._ptr.unsafe_value()[]
         if inner.active_producers > 0:
             inner.active_producers -= 1
         if inner.active_producers == 0:
             inner.done_notify.notify_all()
 
-    def request_shutdown(mut self, mut worker: WorkerHandle):
+    def request_shutdown(self, mut worker: WorkerHandle):
         _ = self._ptr.unsafe_value()[].shutdown_stop.request_stop(worker)
 
-    def wait_all[I: Io](mut self, mut io: I):
+    def wait_all[I: Io](self, mut io: I):
         self.request_shutdown(io.worker())
         ref inner = self._ptr.unsafe_value()[]
         while inner.active_producers > 0:
@@ -161,7 +164,7 @@ struct ShardStreamTracker(Copyable, Defaultable, Deinitable, Movable):
 
 
 comptime WebUpgradeRunFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
     mut WebIo,
     var UpgradedIo,
     var Request,
@@ -170,7 +173,7 @@ comptime WebUpgradeRunFn = def(
 ) thin raises -> None
 
 comptime WebUpgradeDropFn = def(
-    MutOpaquePointer[MutUntrackedOrigin]
+    MutOpaquePointer[MutUnsafeUntrackedOrigin]
 ) thin -> None
 
 
@@ -178,13 +181,13 @@ struct WebUpgradePayload(Deinitable, Movable, Send):
     """`Send + Deinitable` upgrade handoff stored in `req.extensions` for `WebUpgradeHandler`.
     """
 
-    var ctx: MutOpaquePointer[MutUntrackedOrigin]
+    var ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]
     var run_fn: WebUpgradeRunFn
     var drop_fn: Optional[WebUpgradeDropFn]
 
     def __init__(
         out self,
-        ctx: MutOpaquePointer[MutUntrackedOrigin],
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
         run_fn: WebUpgradeRunFn,
         drop_fn: Optional[WebUpgradeDropFn] = None,
     ):
@@ -412,17 +415,17 @@ struct PathParams(Copyable, Defaultable, Deinitable, Movable, Send, Sized):
 
 
 struct _TypeStateSlot(Deinitable, Movable, Send):
-    var ptr: MutOpaquePointer[MutUntrackedOrigin]
+    var ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin]
     var type_hash: UInt64
     var type_name: StaticString
-    var drop_fn: def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None
+    var drop_fn: def(MutOpaquePointer[MutUnsafeUntrackedOrigin]) thin -> None
 
     def __init__(
         out self,
-        ptr: MutOpaquePointer[MutUntrackedOrigin],
+        ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin],
         type_hash: UInt64,
         type_name: StaticString,
-        drop_fn: def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None,
+        drop_fn: def(MutOpaquePointer[MutUnsafeUntrackedOrigin]) thin -> None,
     ):
         self.ptr = ptr
         self.type_hash = type_hash
@@ -442,17 +445,17 @@ struct _TypeStateSlot(Deinitable, Movable, Send):
 struct _ShardStateSlot(Deinitable, Movable):
     """Per-shard `!Send` type-keyed state slot."""
 
-    var ptr: MutOpaquePointer[MutUntrackedOrigin]
+    var ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin]
     var type_hash: UInt64
     var type_name: StaticString
-    var drop_fn: def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None
+    var drop_fn: def(MutOpaquePointer[MutUnsafeUntrackedOrigin]) thin -> None
 
     def __init__(
         out self,
-        ptr: MutOpaquePointer[MutUntrackedOrigin],
+        ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin],
         type_hash: UInt64,
         type_name: StaticString,
-        drop_fn: def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None,
+        drop_fn: def(MutOpaquePointer[MutUnsafeUntrackedOrigin]) thin -> None,
     ):
         self.ptr = ptr
         self.type_hash = type_hash
@@ -471,10 +474,12 @@ struct _ShardStateSlot(Deinitable, Movable):
 
 @inline(.always)
 def _lookup_app_state_ptr(
-    slots_opt: Optional[ImmPointer[List[_TypeStateSlot], ImmUntrackedOrigin]],
+    slots_opt: Optional[
+        ImmPointer[List[_TypeStateSlot], ImmUnsafeUntrackedOrigin]
+    ],
     expected_hash: UInt64,
     expected_name: StaticString,
-) -> Optional[MutOpaquePointer[MutUntrackedOrigin]]:
+) -> Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]:
     if case .some(slots_ptr) = slots_opt:
         ref slots = slots_ptr[]
         for i in range(len(slots)):
@@ -488,10 +493,12 @@ def _lookup_app_state_ptr(
 
 @inline(.always)
 def _lookup_shard_state_ptr(
-    slots_opt: Optional[ImmPointer[List[_ShardStateSlot], ImmUntrackedOrigin]],
+    slots_opt: Optional[
+        ImmPointer[List[_ShardStateSlot], ImmUnsafeUntrackedOrigin]
+    ],
     expected_hash: UInt64,
     expected_name: StaticString,
-) -> Optional[MutOpaquePointer[MutUntrackedOrigin]]:
+) -> Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]:
     if case .some(slots_ptr) = slots_opt:
         ref slots = slots_ptr[]
         for i in range(len(slots)):
@@ -525,14 +532,16 @@ struct RequestParts(Deinitable, Movable):
     var shard_id: Int
     var stop_token: StopToken
     var _app_states: Optional[
-        ImmPointer[List[_TypeStateSlot], ImmUntrackedOrigin]
+        ImmPointer[List[_TypeStateSlot], ImmUnsafeUntrackedOrigin]
     ]
     var _shard_states: Optional[
-        ImmPointer[List[_ShardStateSlot], ImmUntrackedOrigin]
+        ImmPointer[List[_ShardStateSlot], ImmUnsafeUntrackedOrigin]
     ]
-    var _scratch: Optional[MutPointer[ResponseScratchPool, MutUntrackedOrigin]]
+    var _scratch: Optional[
+        MutPointer[ResponseScratchPool, MutUnsafeUntrackedOrigin]
+    ]
     var _stream_tracker: Optional[
-        MutPointer[ShardStreamTracker, MutUntrackedOrigin]
+        MutPointer[ShardStreamTracker, MutUnsafeUntrackedOrigin]
     ]
     var _io: Optional[WebIo]
     var _wall_now_ns: UInt64
@@ -600,9 +609,15 @@ struct RequestParts(Deinitable, Movable):
         return 0
 
     @inline(.always)
+    def io_opt(self) -> Optional[WebIo]:
+        """Returns a copy of the request's `WebIo` capability when wired by the router/server.
+        """
+        return self._io.copy()
+
+    @inline(.always)
     def _find_app_state[
         S: Copyable & Deinitable & Send
-    ](self) -> Optional[ImmPointer[S, ImmUntrackedOrigin]]:
+    ](self) -> Optional[ImmPointer[S, ImmUnsafeUntrackedOrigin]]:
         comptime tname = reflect[S].name()
         comptime thash = _type_fnv1a_64(tname)
         var raw = _lookup_app_state_ptr(self._app_states, thash, tname)
@@ -610,7 +625,7 @@ struct RequestParts(Deinitable, Movable):
             return Optional(
                 p.unsafe_bitcast[S]()
                 .unsafe_mut_cast[False]()
-                .unsafe_origin_cast[ImmUntrackedOrigin]()
+                .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
             )
         return None
 
@@ -694,13 +709,13 @@ struct RequestParts(Deinitable, Movable):
     @inline(.always)
     def scratch_ptr(
         self,
-    ) -> Optional[MutPointer[ResponseScratchPool, MutUntrackedOrigin]]:
+    ) -> Optional[MutPointer[ResponseScratchPool, MutUnsafeUntrackedOrigin]]:
         return self._scratch
 
     @inline(.always)
     def stream_tracker_ptr(
         self,
-    ) -> Optional[MutPointer[ShardStreamTracker, MutUntrackedOrigin]]:
+    ) -> Optional[MutPointer[ShardStreamTracker, MutUnsafeUntrackedOrigin]]:
         return self._stream_tracker
 
 
@@ -862,82 +877,143 @@ def _parse_f64_span(
         raise Rejection.bad_request("invalid float parameter", err_code)
 
 
-def _parse_scalar_field[
-    T: Defaultable & Deinitable & Movable
+def _parse_scalar_value[
+    T: Deinitable & Movable
 ](
     raw: Span[UInt8, _],
     plus_as_space: Bool,
     err_code: WebErrorCode,
-    mut dst: T,
-) raises Rejection:
+) raises Rejection -> T:
     comptime if T == Int:
-        var v = _parse_i64_span(raw, err_code)
-        Pointer(to=dst).unsafe_bitcast[Int]()[] = Int(v)
+        var v = Int(_parse_i64_span(raw, err_code))
+        return rebind_var[T](v)
     elif T == Int64:
-        Pointer(to=dst).unsafe_bitcast[Int64]()[] = _parse_i64_span(
-            raw, err_code
-        )
+        var v = _parse_i64_span(raw, err_code)
+        return rebind_var[T](v)
     elif T == Int32:
         var v = _parse_i64_span(raw, err_code)
         if v < Int64(Int32.min) or v > Int64(Int32.max):
             raise Rejection.bad_request("int32 overflow", err_code)
-        Pointer(to=dst).unsafe_bitcast[Int32]()[] = Int32(v)
+        var out = Int32(v)
+        return rebind_var[T](out)
     elif T == Int16:
         var v = _parse_i64_span(raw, err_code)
         if v < Int64(Int16.min) or v > Int64(Int16.max):
             raise Rejection.bad_request("int16 overflow", err_code)
-        Pointer(to=dst).unsafe_bitcast[Int16]()[] = Int16(v)
+        var out = Int16(v)
+        return rebind_var[T](out)
     elif T == Int8:
         var v = _parse_i64_span(raw, err_code)
         if v < Int64(Int8.min) or v > Int64(Int8.max):
             raise Rejection.bad_request("int8 overflow", err_code)
-        Pointer(to=dst).unsafe_bitcast[Int8]()[] = Int8(v)
+        var out = Int8(v)
+        return rebind_var[T](out)
     elif T == UInt:
-        var v = _parse_u64_span(raw, err_code)
-        Pointer(to=dst).unsafe_bitcast[UInt]()[] = UInt(v)
+        var v = UInt(_parse_u64_span(raw, err_code))
+        return rebind_var[T](v)
     elif T == UInt64:
-        Pointer(to=dst).unsafe_bitcast[UInt64]()[] = _parse_u64_span(
-            raw, err_code
-        )
+        var v = _parse_u64_span(raw, err_code)
+        return rebind_var[T](v)
     elif T == UInt32:
         var v = _parse_u64_span(raw, err_code)
         if v > UInt64(UInt32.max):
             raise Rejection.bad_request("uint32 overflow", err_code)
-        Pointer(to=dst).unsafe_bitcast[UInt32]()[] = UInt32(v)
+        var out = UInt32(v)
+        return rebind_var[T](out)
     elif T == UInt16:
         var v = _parse_u64_span(raw, err_code)
         if v > UInt64(UInt16.max):
             raise Rejection.bad_request("uint16 overflow", err_code)
-        Pointer(to=dst).unsafe_bitcast[UInt16]()[] = UInt16(v)
+        var out = UInt16(v)
+        return rebind_var[T](out)
     elif T == UInt8:
         var v = _parse_u64_span(raw, err_code)
         if v > UInt64(UInt8.max):
             raise Rejection.bad_request("uint8 overflow", err_code)
-        Pointer(to=dst).unsafe_bitcast[UInt8]()[] = UInt8(v)
+        var out = UInt8(v)
+        return rebind_var[T](out)
     elif T == Float64:
-        Pointer(to=dst).unsafe_bitcast[Float64]()[] = _parse_f64_span(
-            raw, err_code
-        )
+        var v = _parse_f64_span(raw, err_code)
+        return rebind_var[T](v)
     elif T == Float32:
-        Pointer(to=dst).unsafe_bitcast[Float32]()[] = Float32(
-            _parse_f64_span(raw, err_code)
-        )
+        var v = Float32(_parse_f64_span(raw, err_code))
+        return rebind_var[T](v)
     elif T == Bool:
-        Pointer(to=dst).unsafe_bitcast[Bool]()[] = _parse_bool_span(
-            raw, err_code
-        )
+        var v = _parse_bool_span(raw, err_code)
+        return rebind_var[T](v)
     elif T == String:
         var decoded = percent_decode_span(raw, plus_as_space, err_code)
-        Pointer(to=dst).unsafe_bitcast[String]()[] = decoded^
+        return rebind_var[T](decoded^)
     elif T == Bytes:
         var decoded = percent_decode_span(raw, plus_as_space, err_code)
-        Pointer(to=dst).unsafe_bitcast[Bytes]()[] = Bytes.copy_from(
-            decoded.as_bytes()
-        )
+        var out = Bytes.copy_from(decoded.as_bytes())
+        return rebind_var[T](out^)
     else:
         raise Rejection.bad_request(
             "unsupported extractor field type", err_code
         )
+
+
+def _destroy_partial_extractor_struct[
+    T: Deinitable & Movable, count: Int
+](mut uninit: MaybeUninit[T], ref seen: Array[Bool, count]):
+    """Destroys only initialized fields of `uninit` on extraction failure."""
+    comptime for idx in range(count):
+        comptime FT = reflect[T].FieldAt[idx].T
+        comptime assert conforms_to(FT, Deinitable) and conforms_to(
+            FT, Movable
+        ), "extractor struct fields must be Deinitable & Movable"
+        if seen[idx]:
+            MutPointer(
+                to=reflect[T].field_ref[idx](uninit.unsafe_ptr()[])
+            ).unsafe_bitcast[
+                downcast[FT, Deinitable & Movable]
+            ]().unsafe_deinit_pointee()
+
+
+def _parse_optional_scalar_value[
+    OptT: Deinitable & Movable
+](
+    raw: Span[UInt8, _],
+    plus_as_space: Bool,
+    err_code: WebErrorCode,
+) raises Rejection -> OptT:
+    """Parses `raw` into any `Optional[Scalar]` without requiring `Defaultable`.
+    """
+    comptime if reflect[OptT].base_name() == "Optional" and conforms_to(
+        OptT, IterableOwned
+    ):
+        comptime Elem = downcast[OptT, IterableOwned].IteratorOwnedType.Element
+        comptime if (
+            OptT == Optional[Elem]
+            and _is_scalar_field_type[Elem]()
+            and conforms_to(Elem, Deinitable)
+            and conforms_to(Elem, Movable)
+        ):
+            comptime ScalarElem = downcast[Elem, Deinitable & Movable]
+            var v = _parse_scalar_value[ScalarElem](
+                raw, plus_as_space, err_code
+            )
+            var opt = Optional(rebind_var[downcast[Elem, Movable]](v^))
+            return rebind_var[OptT](opt^)
+    raise Rejection.bad_request(
+        "unsupported optional extractor field", err_code
+    )
+
+
+def _none_optional_value[OptT: Deinitable & Movable]() -> OptT:
+    """Constructs `None` for any `Optional[Scalar]` field."""
+    comptime if reflect[OptT].base_name() == "Optional" and conforms_to(
+        OptT, IterableOwned
+    ):
+        comptime Elem = downcast[OptT, IterableOwned].IteratorOwnedType.Element
+        comptime if OptT == Optional[Elem]:
+            var opt = Optional[downcast[Elem, Movable]](None)
+            return rebind_var[OptT](opt^)
+    var uninit = MaybeUninit[OptT]()
+    var out = uninit.unsafe_ptr().unsafe_take_pointee()
+    forget_deinit(uninit^)
+    return out^
 
 
 def _is_scalar_field_type[T: AnyType]() -> Bool:
@@ -965,7 +1041,7 @@ def _is_scalar_field_type[T: AnyType]() -> Bool:
 # ===-----------------------------------------------------------------------===#
 
 
-struct Path[T: Defaultable & Deinitable & Movable](
+struct Path[T: Deinitable & Movable](
     Copyable where conforms_to(T, Copyable),
     Deinitable,
     FromRequestParts,
@@ -973,7 +1049,7 @@ struct Path[T: Defaultable & Deinitable & Movable](
     OpenApiInput,
     Send where conforms_to(T, Send),
 ):
-    """Typed path parameter extractor (`Path[Int]`, `Path[String]`, or struct via `reflect[T]`).
+    """Typed path parameter extractor (`Path[Int]`, `Path[String]`, or any struct via `reflect[T]` without `Defaultable`).
     """
 
     var value: Self.T
@@ -1020,49 +1096,52 @@ struct Path[T: Defaultable & Deinitable & Movable](
                     WebErrorCode.INVALID_PATH_PARAM,
                 )
             var raw = path_sp.unsafe_subspan(offset=s, length=n)
-            var out = Self.T()
-            _parse_scalar_field(
-                raw, False, WebErrorCode.INVALID_PATH_PARAM, out
+            var out = _parse_scalar_value[Self.T](
+                raw, False, WebErrorCode.INVALID_PATH_PARAM
             )
             return Self(out^)
         elif reflect[Self.T].is_struct():
-            var out = Self.T()
+            var uninit = MaybeUninit[Self.T]()
             comptime count = reflect[Self.T].field_count()
             comptime names = reflect[Self.T].field_names()
-            comptime for idx in range(count):
-                comptime fname = materialize[names[idx]]()
-                comptime FT = reflect[Self.T].FieldAt[idx].T
-                comptime assert (
-                    conforms_to(FT, Defaultable)
-                    and conforms_to(FT, Deinitable)
-                    and conforms_to(FT, Movable)
-                ), (
-                    "Path[T] struct fields must be Defaultable & Deinitable &"
-                    " Movable"
-                )
-                var slot_opt = parts.path_params.get_slot(fname)
-                if not slot_opt:
-                    raise Rejection.bad_request(
-                        "missing path parameter",
-                        WebErrorCode.INVALID_PATH_PARAM,
+            var seen = Array[Bool, count](fill=False)
+            try:
+                comptime for idx in range(count):
+                    comptime fname = materialize[names[idx]]()
+                    comptime FT = reflect[Self.T].FieldAt[idx].T
+                    comptime assert conforms_to(FT, Deinitable) and conforms_to(
+                        FT, Movable
+                    ), "Path[T] struct fields must be Deinitable & Movable"
+                    var slot_opt = parts.path_params.get_slot(fname)
+                    if not slot_opt:
+                        raise Rejection.bad_request(
+                            "missing path parameter",
+                            WebErrorCode.INVALID_PATH_PARAM,
+                        )
+                    var slot = slot_opt.unsafe_take()
+                    var s = Int(slot.start)
+                    var n = Int(slot.length)
+                    if s < 0 or s + n > len(path_sp):
+                        raise Rejection.bad_request(
+                            "invalid path parameter span",
+                            WebErrorCode.INVALID_PATH_PARAM,
+                        )
+                    var raw = path_sp.unsafe_subspan(offset=s, length=n)
+                    comptime FieldT = downcast[FT, Deinitable & Movable]
+                    var parsed = _parse_scalar_value[FieldT](
+                        raw, False, WebErrorCode.INVALID_PATH_PARAM
                     )
-                var slot = slot_opt.unsafe_take()
-                var s = Int(slot.start)
-                var n = Int(slot.length)
-                if s < 0 or s + n > len(path_sp):
-                    raise Rejection.bad_request(
-                        "invalid path parameter span",
-                        WebErrorCode.INVALID_PATH_PARAM,
-                    )
-                var raw = path_sp.unsafe_subspan(offset=s, length=n)
-                var dst_ptr = Pointer(
-                    to=reflect[Self.T].field_ref[idx](out)
-                ).unsafe_bitcast[
-                    downcast[FT, Defaultable & Deinitable & Movable]
-                ]()
-                _parse_scalar_field(
-                    raw, False, WebErrorCode.INVALID_PATH_PARAM, dst_ptr[]
-                )
+                    var dst_ptr = MutPointer(
+                        to=reflect[Self.T].field_ref[idx](uninit.unsafe_ptr()[])
+                    ).unsafe_bitcast[FieldT]()
+                    dst_ptr.unsafe_write(parsed^)
+                    seen[idx] = True
+            except rej:
+                _destroy_partial_extractor_struct(uninit, seen)
+                forget_deinit(uninit^)
+                raise rej^
+            var out = uninit.unsafe_ptr().unsafe_take_pointee()
+            forget_deinit(uninit^)
             return Self(out^)
         else:
             raise Rejection.bad_request(
@@ -1102,13 +1181,13 @@ struct QueryParams(
         if len(qsp) == 0:
             return None
         var key_b = key.as_bytes()
-        var q_imm = Span[UInt8, ImmUntrackedOrigin](
+        var q_imm = Span[UInt8, ImmUnsafeUntrackedOrigin](
             unsafe_ptr=qsp.unsafe_ptr()
             .unsafe_mut_cast[False]()
-            .unsafe_origin_cast[ImmUntrackedOrigin](),
+            .unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
             length=len(qsp),
         )
-        var it = QueryPairIter[ImmUntrackedOrigin](q_imm)
+        var it = QueryPairIter[ImmUnsafeUntrackedOrigin](q_imm)
         while True:
             var pair_opt = it.next()
             if not pair_opt:
@@ -1125,49 +1204,6 @@ struct QueryParams(
         return None
 
 
-def _try_assign_optional_scalar[
-    OptT: Defaultable & Deinitable & Movable
-](
-    raw: Span[UInt8, _],
-    plus_as_space: Bool,
-    err_code: WebErrorCode,
-    mut dst: OptT,
-) raises Rejection -> Bool:
-    """Attempts to parse `raw` into any `Optional[Scalar]`; returns `False` if unsupported.
-    """
-    comptime if reflect[OptT].base_name() == "Optional" and conforms_to(
-        OptT, IterableOwned
-    ):
-        comptime Elem = downcast[OptT, IterableOwned].IteratorOwnedType.Element
-        comptime if (
-            OptT == Optional[Elem]
-            and _is_scalar_field_type[Elem]()
-            and conforms_to(Elem, Defaultable)
-            and conforms_to(Elem, Deinitable)
-            and conforms_to(Elem, Movable)
-        ):
-            comptime ScalarElem = downcast[
-                Elem, Defaultable & Deinitable & Movable
-            ]
-            var v = ScalarElem()
-            _parse_scalar_field(raw, plus_as_space, err_code, v)
-            Pointer(to=dst).unsafe_bitcast[
-                Optional[downcast[Elem, Movable]]
-            ]()[] = Optional(rebind_var[downcast[Elem, Movable]](v^))
-            return True
-    return False
-
-
-def _try_assign_optional_query[
-    OptT: Defaultable & Deinitable & Movable
-](raw: Span[UInt8, _], mut dst: OptT) raises Rejection -> Bool:
-    """Attempts to parse `raw` into any `Optional[Scalar]` for query parameters.
-    """
-    return _try_assign_optional_scalar(
-        raw, True, WebErrorCode.INVALID_QUERY, dst
-    )
-
-
 def _is_optional_query_type[T: AnyType]() -> Bool:
     comptime if reflect[T].base_name() == "Optional" and conforms_to(
         T, IterableOwned
@@ -1177,7 +1213,7 @@ def _is_optional_query_type[T: AnyType]() -> Bool:
     return False
 
 
-struct Query[T: Defaultable & Deinitable & Movable](
+struct Query[T: Deinitable & Movable](
     Copyable where conforms_to(T, Copyable),
     Deinitable,
     FromRequestParts,
@@ -1185,7 +1221,7 @@ struct Query[T: Defaultable & Deinitable & Movable](
     OpenApiInput,
     Send where conforms_to(T, Send),
 ):
-    """Typed query-string extractor decoding `application/x-www-form-urlencoded` pairs via `reflect[T]`.
+    """Typed query-string extractor decoding `application/x-www-form-urlencoded` pairs via `reflect[T]` (without `Defaultable`).
     """
 
     var value: Self.T
@@ -1219,68 +1255,88 @@ struct Query[T: Defaultable & Deinitable & Movable](
             raise Rejection.bad_request(
                 "Query[T] requires a struct type", WebErrorCode.INVALID_QUERY
             )
-        var out = Self.T()
+        var uninit = MaybeUninit[Self.T]()
         comptime count = reflect[Self.T].field_count()
         comptime names = reflect[Self.T].field_names()
         var seen = Array[Bool, count](fill=False)
 
-        if case .some(qsp) = parts.uri.query_span():
-            var q_imm = Span[UInt8, ImmUntrackedOrigin](
-                unsafe_ptr=qsp.unsafe_ptr()
-                .unsafe_mut_cast[False]()
-                .unsafe_origin_cast[ImmUntrackedOrigin](),
-                length=len(qsp),
-            )
-            var it = QueryPairIter[ImmUntrackedOrigin](q_imm)
-            while True:
-                var pair_opt = it.next()
-                if not pair_opt:
-                    break
-                var pair = pair_opt.value()
-                var k_sp = pair[0]
-                var v_sp = pair[1]
-                # Validate key percent-encoding even if unknown.
-                var k_dec = percent_decode_span(
-                    k_sp,
-                    plus_as_space=True,
-                    err_code=WebErrorCode.INVALID_QUERY,
+        try:
+            if case .some(qsp) = parts.uri.query_span():
+                var q_imm = Span[UInt8, ImmUnsafeUntrackedOrigin](
+                    unsafe_ptr=qsp.unsafe_ptr()
+                    .unsafe_mut_cast[False]()
+                    .unsafe_origin_cast[ImmUnsafeUntrackedOrigin](),
+                    length=len(qsp),
                 )
-                comptime for idx in range(count):
-                    comptime fname = materialize[names[idx]]()
-                    comptime FT = reflect[Self.T].FieldAt[idx].T
-                    comptime assert (
-                        conforms_to(FT, Defaultable)
-                        and conforms_to(FT, Deinitable)
-                        and conforms_to(FT, Movable)
-                    ), (
-                        "Query[T] fields must be Defaultable & Deinitable &"
-                        " Movable"
+                var it = QueryPairIter[ImmUnsafeUntrackedOrigin](q_imm)
+                while True:
+                    var pair_opt = it.next()
+                    if not pair_opt:
+                        break
+                    var pair = pair_opt.value()
+                    var k_sp = pair[0]
+                    var v_sp = pair[1]
+                    # Validate key percent-encoding even if unknown.
+                    var k_dec = percent_decode_span(
+                        k_sp,
+                        plus_as_space=True,
+                        err_code=WebErrorCode.INVALID_QUERY,
                     )
-                    if k_dec.as_bytes() == fname.as_bytes():
-                        var dst_ptr = Pointer(
-                            to=reflect[Self.T].field_ref[idx](out)
-                        ).unsafe_bitcast[
-                            downcast[FT, Defaultable & Deinitable & Movable]
-                        ]()
-                        comptime if _is_optional_query_type[FT]():
-                            _ = _try_assign_optional_query(v_sp, dst_ptr[])
-                        else:
-                            _parse_scalar_field(
-                                v_sp,
-                                True,
-                                WebErrorCode.INVALID_QUERY,
-                                dst_ptr[],
-                            )
-                        seen[idx] = True
+                    comptime for idx in range(count):
+                        comptime fname = materialize[names[idx]]()
+                        comptime FT = reflect[Self.T].FieldAt[idx].T
+                        comptime assert conforms_to(
+                            FT, Deinitable
+                        ) and conforms_to(
+                            FT, Movable
+                        ), "Query[T] fields must be Deinitable & Movable"
+                        if k_dec.as_bytes() == fname.as_bytes():
+                            comptime FieldT = downcast[FT, Deinitable & Movable]
+                            var parsed: FieldT
+                            comptime if _is_optional_query_type[FT]():
+                                parsed = _parse_optional_scalar_value[FieldT](
+                                    v_sp, True, WebErrorCode.INVALID_QUERY
+                                )
+                            else:
+                                parsed = _parse_scalar_value[FieldT](
+                                    v_sp, True, WebErrorCode.INVALID_QUERY
+                                )
+                            var dst_ptr = MutPointer(
+                                to=reflect[Self.T].field_ref[idx](
+                                    uninit.unsafe_ptr()[]
+                                )
+                            ).unsafe_bitcast[FieldT]()
+                            if seen[idx]:
+                                dst_ptr[] = parsed^
+                            else:
+                                dst_ptr.unsafe_write(parsed^)
+                                seen[idx] = True
 
-        comptime for idx in range(count):
-            comptime FT = reflect[Self.T].FieldAt[idx].T
-            comptime if not _is_optional_query_type[FT]():
-                if not seen[idx]:
-                    raise Rejection.bad_request(
-                        "missing required query parameter",
-                        WebErrorCode.INVALID_QUERY,
-                    )
+            comptime for idx in range(count):
+                comptime FT = reflect[Self.T].FieldAt[idx].T
+                comptime if _is_optional_query_type[FT]():
+                    if not seen[idx]:
+                        comptime FieldT = downcast[FT, Deinitable & Movable]
+                        var dst_ptr = MutPointer(
+                            to=reflect[Self.T].field_ref[idx](
+                                uninit.unsafe_ptr()[]
+                            )
+                        ).unsafe_bitcast[FieldT]()
+                        dst_ptr.unsafe_write(_none_optional_value[FieldT]())
+                        seen[idx] = True
+                else:
+                    if not seen[idx]:
+                        raise Rejection.bad_request(
+                            "missing required query parameter",
+                            WebErrorCode.INVALID_QUERY,
+                        )
+        except rej:
+            _destroy_partial_extractor_struct(uninit, seen)
+            forget_deinit(uninit^)
+            raise rej^
+
+        var out = uninit.unsafe_ptr().unsafe_take_pointee()
+        forget_deinit(uninit^)
         return Self(out^)
 
 
@@ -1373,11 +1429,11 @@ struct StateRef[S: Deinitable & Send](
     """Zero-copy borrowed view of shared `Send` application state (no per-request clone).
     """
 
-    var _ptr: ImmPointer[Self.S, ImmUntrackedOrigin]
+    var _ptr: ImmPointer[Self.S, ImmUnsafeUntrackedOrigin]
 
     @doc_hidden
     @inline(.always)
-    def __init__(out self, ptr: ImmPointer[Self.S, ImmUntrackedOrigin]):
+    def __init__(out self, ptr: ImmPointer[Self.S, ImmUnsafeUntrackedOrigin]):
         self._ptr = ptr
 
     @staticmethod
@@ -1390,7 +1446,7 @@ struct StateRef[S: Deinitable & Send](
             var ptr = (
                 raw.unsafe_bitcast[Self.S]()
                 .unsafe_mut_cast[False]()
-                .unsafe_origin_cast[ImmUntrackedOrigin]()
+                .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
             )
             return Self(ptr)
         raise Rejection.internal("application state not configured")
@@ -1400,7 +1456,7 @@ struct StateRef[S: Deinitable & Send](
         return self._ptr.unsafe_origin_cast[origin_of(self)]()[]
 
     @inline(.always)
-    def as_ptr(self) -> ImmPointer[Self.S, ImmUntrackedOrigin]:
+    def as_ptr(self) -> ImmPointer[Self.S, ImmUnsafeUntrackedOrigin]:
         return self._ptr
 
 
@@ -1410,11 +1466,11 @@ struct ShardState[S: Movable & Deinitable](
     """Per-shard `!Send` state extractor (zero locks, zero atomics, compile-time `!Send`).
     """
 
-    var _ptr: MutPointer[Self.S, MutUntrackedOrigin]
+    var _ptr: MutPointer[Self.S, MutUnsafeUntrackedOrigin]
 
     @doc_hidden
     @inline(.always)
-    def __init__(out self, ptr: MutPointer[Self.S, MutUntrackedOrigin]):
+    def __init__(out self, ptr: MutPointer[Self.S, MutUnsafeUntrackedOrigin]):
         self._ptr = ptr
 
     @staticmethod
@@ -1436,7 +1492,7 @@ struct ShardState[S: Movable & Deinitable](
         return self._ptr[]
 
     @inline(.always)
-    def as_mut_ptr(self) -> MutPointer[Self.S, MutUntrackedOrigin]:
+    def as_mut_ptr(self) -> MutPointer[Self.S, MutUnsafeUntrackedOrigin]:
         return self._ptr
 
 

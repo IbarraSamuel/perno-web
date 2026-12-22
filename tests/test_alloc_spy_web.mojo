@@ -21,8 +21,8 @@ from perno import (
     TcpListener,
 )
 from perno.bytes import Bytes, BytesMut
-from perno.core.traits import Send
-from perno.io.traits import EagerIo, Io, IoGroup
+from perno.spi import Send
+from perno.spi import EagerIo, Io, IoGroup
 from perno.sched import RuntimeApp
 from perno.service import Layer, Service
 from perno.spi import Proactor, Runtime, Sync, with_default_runtime
@@ -150,18 +150,18 @@ def _build_hot_service() raises -> (
 
 
 struct _WebSrvArg[S: Service & Copyable & Deinitable](Deinitable, Movable):
-    var srv: MutPointer[HttpServer, MutUntrackedOrigin]
+    var srv: MutPointer[HttpServer, MutUnsafeUntrackedOrigin]
     var listener: TcpListener
-    var svc: MutPointer[Self.S, MutUntrackedOrigin]
-    var dc: MutPointer[DateCache, MutUntrackedOrigin]
+    var svc: MutPointer[Self.S, MutUnsafeUntrackedOrigin]
+    var dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin]
     var tok: StopToken
 
     def __init__(
         out self,
-        srv: MutPointer[HttpServer, MutUntrackedOrigin],
+        srv: MutPointer[HttpServer, MutUnsafeUntrackedOrigin],
         var listener: TcpListener,
-        svc: MutPointer[Self.S, MutUntrackedOrigin],
-        dc: MutPointer[DateCache, MutUntrackedOrigin],
+        svc: MutPointer[Self.S, MutUnsafeUntrackedOrigin],
+        dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin],
         tok: StopToken,
     ):
         self.srv = srv
@@ -193,12 +193,12 @@ def _web_srv_entry[
 
 
 struct _H2ReqArg(Copyable, Deinitable, Movable):
-    var client: MutPointer[HttpClient, MutUntrackedOrigin]
+    var client: MutPointer[HttpClient, MutUnsafeUntrackedOrigin]
     var uri: Uri
 
     def __init__(
         out self,
-        client: MutPointer[HttpClient, MutUntrackedOrigin],
+        client: MutPointer[HttpClient, MutUnsafeUntrackedOrigin],
         uri: Uri,
     ):
         self.client = client
@@ -218,7 +218,7 @@ def _run_h1_keepalive_zero_alloc[
     P: Proactor
 ](
     mut rt: Runtime[P],
-    spy_ptr: MutPointer[AllocSpy, MutUntrackedOrigin],
+    spy_ptr: MutPointer[AllocSpy, MutUnsafeUntrackedOrigin],
 ) raises -> Bool:
     def _entry(mut io: FiberIo[P]) raises {var spy_ptr} -> Bool:
         var srv = HttpServer(ServerConfig())
@@ -230,9 +230,15 @@ def _run_h1_keepalive_zero_alloc[
         var tok = stop_src.token()
         var grp = IoGroup.for_io(io)
 
-        var srv_ptr = Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin]()
-        var svc_ptr = Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin]()
-        var dc_ptr = Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin]()
+        var srv_ptr = Pointer(to=srv).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+        var svc_ptr = Pointer(to=svc).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+        var dc_ptr = Pointer(to=dc).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
 
         grp.spawn(
             io,
@@ -334,7 +340,7 @@ def _run_h2_multiplexed_zero_alloc[
     P: Proactor
 ](
     mut rt: Runtime[P],
-    spy_ptr: MutPointer[AllocSpy, MutUntrackedOrigin],
+    spy_ptr: MutPointer[AllocSpy, MutUnsafeUntrackedOrigin],
 ) raises -> Bool:
     def _entry(mut io: FiberIo[P]) raises {var spy_ptr} -> Bool:
         var srv = HttpServer(ServerConfig())
@@ -346,9 +352,15 @@ def _run_h2_multiplexed_zero_alloc[
         var tok = stop_src.token()
         var grp = IoGroup.for_io(io)
 
-        var srv_ptr = Pointer(to=srv).unsafe_origin_cast[MutUntrackedOrigin]()
-        var svc_ptr = Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin]()
-        var dc_ptr = Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin]()
+        var srv_ptr = Pointer(to=srv).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+        var svc_ptr = Pointer(to=svc).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+        var dc_ptr = Pointer(to=dc).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
 
         grp.spawn(
             io,
@@ -369,11 +381,13 @@ def _run_h2_multiplexed_zero_alloc[
                         ).as_bytes()
                     )
                 )
-                var c_ptr = c._ptr.unsafe_origin_cast[MutUntrackedOrigin]()
+                var c_ptr = c._ptr.unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ]()
 
                 def _batch_4(
                     mut io3: FiberIo[P],
-                    cptr: MutPointer[HttpClient, MutUntrackedOrigin],
+                    cptr: MutPointer[HttpClient, MutUnsafeUntrackedOrigin],
                     ref u: Uri,
                 ) raises:
                     var cgrp = IoGroup.for_io(io3)
@@ -438,9 +452,11 @@ def _run_h2_multiplexed_zero_alloc[
 struct _WebAllocSpyApp(RuntimeApp):
     comptime Result = Bool
 
-    var spy_ptr: MutPointer[AllocSpy, MutUntrackedOrigin]
+    var spy_ptr: MutPointer[AllocSpy, MutUnsafeUntrackedOrigin]
 
-    def __init__(out self, spy_ptr: MutPointer[AllocSpy, MutUntrackedOrigin]):
+    def __init__(
+        out self, spy_ptr: MutPointer[AllocSpy, MutUnsafeUntrackedOrigin]
+    ):
         self.spy_ptr = spy_ptr
 
     def run[P: Proactor](mut self, mut rt: Runtime[P]) raises -> Bool:
@@ -452,7 +468,7 @@ struct _WebAllocSpyApp(RuntimeApp):
 def test_web_hot_path_zero_alloc() raises:
     var spy = AllocSpy()
     var app = _WebAllocSpyApp(
-        Pointer(to=spy).unsafe_origin_cast[MutUntrackedOrigin]()
+        Pointer(to=spy).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     var cfg = RuntimeConfig(num_p_shards=1)
     assert_true(with_default_runtime(app, cfg))
@@ -753,7 +769,7 @@ def test_alloc_spy_40b_non_openssl_not_exempted() raises:
     if not spy.active:
         return
     spy.reset()
-    var p = external_call["malloc", MutOpaquePointer[MutUntrackedOrigin]](
+    var p = external_call["malloc", MutOpaquePointer[MutUnsafeUntrackedOrigin]](
         Int(40)
     )
     p.unsafe_bitcast[UInt8]().unsafe_store(UInt8(0x5A))

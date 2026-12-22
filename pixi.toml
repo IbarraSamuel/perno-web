@@ -85,7 +85,7 @@ trap "rm -rf \\"$TMP_DIR\\"" EXIT
 cat <<EOF > "$TMP_DIR/pixi.toml"
 [workspace]
 name = "perno-web-mojn-pixi-build-consumer"
-version = "0.1.0"
+version = "0.2.0"
 channels = ["https://conda.modular.com/max/", "conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 preview = ["pixi-build"]
@@ -246,7 +246,7 @@ test-bench-build = "sh -c 'set -e; for f in bench/bench_perno_web.mojo bench/ben
 test-prelude = """sh -eu -c '
 ! awk "/^from / { f=1 } f { if (\\$0 !~ / as _/) print } /\\)/ { f=0 }" perno_web/__init__.mojo | grep -qE "\\b(RadixTree|WsFrameCodec|DeflateEncoder|GzipDecoder|MultipartParser|PathSecurity|PathParams|ResponseScratchPool|WebSocketUpgradeHandler|WebLimitsConfig)\\b"
 ! grep -rnE "^(from|import)[[:space:]]+mojn\\b" perno_web/
-! grep -rnE "^(from|import)[[:space:]]+perno\\.(core|sys|proactor|sched)\\b" perno_web/
+! grep -rnE "^(from|import)[[:space:]]+perno\\.(core|io|sys|proactor|sched)\\b" perno_web/
 count=$(awk "
   /^from / { in_from=1 }
   in_from {
@@ -408,7 +408,7 @@ trap "rm -rf \\"$TMP_DIR\\"" EXIT
 cat <<EOF > "$TMP_DIR/pixi.toml"
 [workspace]
 name = "perno-web-pixi-build-consumer"
-version = "0.1.0"
+version = "0.2.0"
 channels = ["https://conda.modular.com/max/", "conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 preview = ["pixi-build"]

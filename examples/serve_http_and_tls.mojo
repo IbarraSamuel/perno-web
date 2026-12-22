@@ -194,15 +194,15 @@ def _run_tls_server(port: UInt16) raises:
 
 struct _HttpSrvArg[S: Copyable & Deinitable & Service](Deinitable, Movable):
     var listener: TcpListener
-    var svc: MutPointer[Self.S, MutUntrackedOrigin]
-    var dc: MutPointer[DateCache, MutUntrackedOrigin]
+    var svc: MutPointer[Self.S, MutUnsafeUntrackedOrigin]
+    var dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin]
     var tok: StopToken
 
     def __init__(
         out self,
         var listener: TcpListener,
-        svc: MutPointer[Self.S, MutUntrackedOrigin],
-        dc: MutPointer[DateCache, MutUntrackedOrigin],
+        svc: MutPointer[Self.S, MutUnsafeUntrackedOrigin],
+        dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin],
         tok: StopToken,
     ):
         self.listener = listener^
@@ -233,15 +233,15 @@ def _serve_http_task[
 
 struct _TlsSrvArg[S: Copyable & Deinitable & Service](Deinitable, Movable):
     var listener: TlsListener
-    var svc: MutPointer[Self.S, MutUntrackedOrigin]
-    var dc: MutPointer[DateCache, MutUntrackedOrigin]
+    var svc: MutPointer[Self.S, MutUnsafeUntrackedOrigin]
+    var dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin]
     var tok: StopToken
 
     def __init__(
         out self,
         var listener: TlsListener,
-        svc: MutPointer[Self.S, MutUntrackedOrigin],
-        dc: MutPointer[DateCache, MutUntrackedOrigin],
+        svc: MutPointer[Self.S, MutUnsafeUntrackedOrigin],
+        dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin],
         tok: StopToken,
     ):
         self.listener = listener^
@@ -287,8 +287,12 @@ def _verify_self_contained_roundtrip() raises:
             io,
             _HttpSrvArg(
                 http_l^,
-                Pointer(to=http_svc).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=http_dc).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=http_svc).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ](),
+                Pointer(to=http_dc).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ](),
                 http_stop.token(),
             ),
             _serve_http_task[type_of(http_svc)],
@@ -348,8 +352,12 @@ def _verify_self_contained_roundtrip() raises:
             io,
             _TlsSrvArg(
                 tls_l^,
-                Pointer(to=tls_svc).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=tls_dc).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=tls_svc).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ](),
+                Pointer(to=tls_dc).unsafe_origin_cast[
+                    MutUnsafeUntrackedOrigin
+                ](),
                 tls_stop.token(),
             ),
             _serve_tls_task[type_of(tls_svc)],

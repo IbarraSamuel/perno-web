@@ -1,20 +1,9 @@
 """Static file serving (`ServeDir`, `ServeFile`, `PathSecurity`, `MimeType`) with async `openat`/`fstat`/`canonicalize`, `BodyChannel`, `ETag`, `Range`, and traversal/symlink defense."""
 
+from std.atomic import Atomic, Ordering
 from std.collections import Array, List, Span
-from std.memory import (
-    Allocation,
-    ArcPointer,
-    ImmPointer,
-    Layout,
-    MaybeUninit,
-    MutOpaquePointer,
-    MutPointer,
-    Pointer,
-    alloc,
-    dealloc,
-    forget_deinit,
-)
-from std.sys import inlined_assembly
+from std.memory import ArcPointer, ImmPointer, MutPointer, Pointer
+from std.sys import CompilationTarget, inlined_assembly
 
 from perno import Duration, File, IoError, OpenOptions, StopToken
 from perno.bytes import Bytes, BytesMut, validate_utf8
@@ -23,9 +12,8 @@ from perno.spi import (
     FileMetadata,
     Io,
     Send,
-    WaitNode,
-    WorkerHandle,
     canonicalize,
+    cpu_relax as _cpu_relax,
     read_dir,
     sendfile_to as perno_sendfile_to,
     symlink_metadata,
@@ -56,6 +44,8 @@ from perno_http.spi import (
     parse_byte_range_from_headers,
     parse_http_date,
 )
+from perno_web._fmt import append_hex_u64
+from perno_web._task_box import spawn_tracked_task_with_cleanup
 from perno_web.error import Rejection, WebError, WebErrorCode
 from perno_web.extract import ShardStreamTracker, WebIo
 from perno_web.metrics import MetricsRegistry
@@ -79,20 +69,7 @@ def _hex_val(b: UInt8) -> Int:
 
 
 def _u64_to_hex_bytes(val: UInt64, mut out: BytesMut):
-    comptime HEX = "0123456789abcdef"
-    var digits = HEX.as_bytes()
-    if val == 0:
-        out.push(UInt8(ord("0")))
-        return
-    var buf = Array[UInt8, 16](fill=UInt8(0))
-    var n = 0
-    var v = val
-    while v > 0:
-        buf[n] = digits[Int(v & UInt64(0xF))]
-        v >>= UInt64(4)
-        n += 1
-    for i in range(n):
-        out.push(buf[n - 1 - i])
+    append_hex_u64(val, out)
 
 
 @inline(.always)
@@ -414,6 +391,23 @@ struct PathSecurity:
             raise Rejection.not_found("static root not found")
 
     @staticmethod
+    def _verify_canonical_exact_case[
+        I: Io
+    ](mut io: I, expected_path: String) raises Rejection:
+        """Verifies exact on-disk casing of an already-opened non-symlink path via a single O(1) `canonicalize` (zero `read_dir` scans).
+        """
+        comptime if CompilationTarget.is_macos():
+            var real_path: String
+            try:
+                real_path = canonicalize(io, expected_path)
+            except err:
+                if err == IoError.ACCES:
+                    raise Rejection.forbidden()
+                raise Rejection.not_found()
+            if real_path != expected_path:
+                raise Rejection.not_found()
+
+    @staticmethod
     def _verify_exact_case[
         I: Io
     ](mut io: I, parent_dir: String, entry_name: String) raises Rejection:
@@ -456,21 +450,26 @@ struct PathSecurity:
         """
         var cur_path = root_resolved
         var cur_meta = Self._lstat_checked(io, cur_path)
+        var saw_symlink = False
 
         for i in range(len(segments)):
             if not cur_meta.is_dir():
                 raise Rejection.not_found()
             var seg = segments[i]
-            if strict_case:
-                Self._verify_exact_case(io, cur_path, seg)
-            cur_path = _join_path(cur_path, seg)
-            cur_meta = Self._lstat_checked(io, cur_path)
+            var next_path = _join_path(cur_path, seg)
+            cur_meta = Self._lstat_checked(io, next_path)
             if cur_meta.is_symlink():
                 if not follow_symlinks:
                     raise _reject_symlink(hide_symlinks)
+                comptime if CompilationTarget.is_macos():
+                    if strict_case:
+                        if not saw_symlink:
+                            Self._verify_canonical_exact_case(io, cur_path)
+                        Self._verify_exact_case(io, cur_path, seg)
+                saw_symlink = True
                 var target_real: String
                 try:
-                    target_real = canonicalize(io, cur_path)
+                    target_real = canonicalize(io, next_path)
                 except:
                     raise Rejection.not_found()
                 if not _is_within_root(target_real, root_resolved):
@@ -483,19 +482,25 @@ struct PathSecurity:
                 except:
                     raise Rejection.not_found()
                 cur_path = target_real^
+            else:
+                cur_path = next_path^
 
         if cur_meta.is_dir():
             if case .some(ref idx_name) = index_file:
-                if strict_case:
-                    Self._verify_exact_case(io, cur_path, idx_name)
-                cur_path = _join_path(cur_path, idx_name)
-                cur_meta = Self._lstat_checked(io, cur_path)
+                var next_path = _join_path(cur_path, idx_name)
+                cur_meta = Self._lstat_checked(io, next_path)
                 if cur_meta.is_symlink():
                     if not follow_symlinks:
                         raise _reject_symlink(hide_symlinks)
+                    comptime if CompilationTarget.is_macos():
+                        if strict_case:
+                            if not saw_symlink:
+                                Self._verify_canonical_exact_case(io, cur_path)
+                            Self._verify_exact_case(io, cur_path, idx_name)
+                    saw_symlink = True
                     var target_real: String
                     try:
-                        target_real = canonicalize(io, cur_path)
+                        target_real = canonicalize(io, next_path)
                     except:
                         raise Rejection.not_found()
                     if not _is_within_root(target_real, root_resolved):
@@ -508,6 +513,8 @@ struct PathSecurity:
                     except:
                         raise Rejection.not_found()
                     cur_path = target_real^
+                else:
+                    cur_path = next_path^
             else:
                 raise Rejection.not_found()
 
@@ -522,7 +529,13 @@ struct PathSecurity:
                 raise Rejection.not_found()
             if not _is_within_root(final_real, root_resolved):
                 raise _reject_symlink_escape(hide_symlinks)
+            comptime if CompilationTarget.is_macos():
+                if strict_case and not saw_symlink and final_real != cur_path:
+                    raise Rejection.not_found()
             return (final_real^, cur_meta)
+
+        if strict_case:
+            Self._verify_canonical_exact_case(io, cur_path)
 
         return (cur_path^, cur_meta)
 
@@ -621,12 +634,6 @@ struct PathSecurity:
         if n_segs > 1:
             for i in range(n_segs - 1):
                 var seg = segments[i]
-                if strict_case:
-                    try:
-                        Self._verify_exact_case(io, cur_path, seg)
-                    except rej:
-                        _close_file_quiet(io, cur_dir^)
-                        raise rej^
                 var next_path = _join_path(cur_path, seg)
                 var next_dir: File
                 try:
@@ -660,12 +667,6 @@ struct PathSecurity:
             guard case .some(ref idx_name) = index_file else:
                 _close_file_quiet(io, cur_dir^)
                 raise Rejection.not_found()
-            if strict_case:
-                try:
-                    Self._verify_exact_case(io, cur_path, idx_name)
-                except rej:
-                    _close_file_quiet(io, cur_dir^)
-                    raise rej^
             var idx_file: File
             try:
                 idx_file = Self._open_at_nofollow_checked(
@@ -684,16 +685,16 @@ struct PathSecurity:
             if not meta.is_file():
                 _close_file_quiet(io, idx_file^)
                 raise Rejection.not_found()
-            return (_join_path(cur_path, idx_name), idx_file^, meta)
+            var idx_path = _join_path(cur_path, idx_name)
+            if strict_case:
+                try:
+                    Self._verify_canonical_exact_case(io, idx_path)
+                except rej:
+                    _close_file_quiet(io, idx_file^)
+                    raise rej^
+            return (idx_path^, idx_file^, meta)
 
         var last_seg = segments[n_segs - 1]
-        if strict_case:
-            try:
-                Self._verify_exact_case(io, cur_path, last_seg)
-            except rej:
-                _close_file_quiet(io, cur_dir^)
-                raise rej^
-
         var leaf_file: File
         try:
             leaf_file = Self._open_at_nofollow_checked(
@@ -716,12 +717,6 @@ struct PathSecurity:
             guard case .some(ref idx_name) = index_file else:
                 _close_file_quiet(io, leaf_file^)
                 raise Rejection.not_found()
-            if strict_case:
-                try:
-                    Self._verify_exact_case(io, cur_path, idx_name)
-                except rej:
-                    _close_file_quiet(io, leaf_file^)
-                    raise rej^
             var idx_file: File
             try:
                 idx_file = Self._open_at_nofollow_checked(
@@ -740,11 +735,25 @@ struct PathSecurity:
             if not idx_meta.is_file():
                 _close_file_quiet(io, idx_file^)
                 raise Rejection.not_found()
-            return (_join_path(cur_path, idx_name), idx_file^, idx_meta)
+            var idx_path = _join_path(cur_path, idx_name)
+            if strict_case:
+                try:
+                    Self._verify_canonical_exact_case(io, idx_path)
+                except rej:
+                    _close_file_quiet(io, idx_file^)
+                    raise rej^
+            return (idx_path^, idx_file^, idx_meta)
 
         if not leaf_meta.is_file():
             _close_file_quiet(io, leaf_file^)
             raise Rejection.not_found()
+
+        if strict_case:
+            try:
+                Self._verify_canonical_exact_case(io, cur_path)
+            except rej:
+                _close_file_quiet(io, leaf_file^)
+                raise rej^
 
         return (cur_path^, leaf_file^, leaf_meta)
 
@@ -791,16 +800,12 @@ def _is_not_modified(headers: HeaderMap, etag: Bytes, mtime_ns: Int64) -> Bool:
 # ===-----------------------------------------------------------------------===#
 
 
-struct _FileStreamTaskBox(Deinitable, not Movable):
-    """Offset-0 `WaitNode` task box for async static file streaming over `BodyChannel`.
-    """
+struct _FileStreamPayload(Deinitable, Movable):
+    """Payload for async static file streaming over `BodyChannel`."""
 
-    var done_node: WaitNode
-    var has_payload: Bool
-    var sender: MaybeUninit[BodySender]
-    var file: MaybeUninit[File]
+    var sender: BodySender
+    var file: File
     var extra_stop: StopToken
-    var tracker: Optional[ShardStreamTracker]
     var start_offset: Int64
     var total_len: Int64
     var chunk_size: Int
@@ -810,59 +815,43 @@ struct _FileStreamTaskBox(Deinitable, not Movable):
         var sender: BodySender,
         var file: File,
         extra_stop: StopToken,
-        var tracker: Optional[ShardStreamTracker],
         start_offset: Int64,
         total_len: Int64,
         chunk_size: Int,
     ):
-        self.done_node = WaitNode()
-        self.has_payload = True
-        self.sender = MaybeUninit[BodySender](sender^)
-        self.file = MaybeUninit[File](file^)
+        self.sender = sender^
+        self.file = file^
         self.extra_stop = extra_stop.copy()
-        self.tracker = tracker^
         self.start_offset = start_offset
         self.total_len = total_len
         self.chunk_size = chunk_size
 
-    def __deinit__(deinit self):
-        if self.has_payload:
-            self.sender.unsafe_ptr().unsafe_deinit_pointee()
-            self.file.unsafe_ptr().unsafe_deinit_pointee()
-        forget_deinit(self.sender^)
-        forget_deinit(self.file^)
+    def close_on_fail(deinit self, mut wio: WebIo):
+        self.sender.close()
+        _close_file_quiet(wio, self.file^)
 
-
-def _on_file_done_node(
-    node_ptr: MutPointer[WaitNode, MutUntrackedOrigin],
-    mut worker: WorkerHandle,
-):
-    _ = worker
-    var box_ptr = node_ptr.unsafe_bitcast[_FileStreamTaskBox]()
-    var tracker_opt = box_ptr[].tracker.copy()
-    box_ptr.unsafe_deinit_pointee()
-    dealloc(
-        Allocation[_FileStreamTaskBox](
-            unsafe_owned_ptr=box_ptr,
-            layout=Layout[_FileStreamTaskBox].single(),
+    def into_parts(
+        deinit self,
+    ) -> Tuple[BodySender, File, StopToken, Int64, Int64, Int]:
+        return (
+            self.sender^,
+            self.file^,
+            self.extra_stop^,
+            self.start_offset,
+            self.total_len,
+            self.chunk_size,
         )
+
+
+def _file_stream_on_spawn_fail(mut wio: WebIo, var payload: _FileStreamPayload):
+    payload^.close_on_fail(wio)
+
+
+def _file_stream_producer(mut wio: WebIo, var payload: _FileStreamPayload):
+    var sender, file, extra_stop, start_offset, total_len, raw_chunk = (
+        payload^.into_parts()
     )
-    if tracker_opt:
-        var tr = tracker_opt.unsafe_take()
-        tr.end_producer()
-
-
-def _file_stream_producer(
-    mut wio: WebIo, raw_arg: MutOpaquePointer[MutUntrackedOrigin]
-):
-    var box = raw_arg.unsafe_bitcast[_FileStreamTaskBox]()
-    var sender = box[].sender.unsafe_ptr().unsafe_take_pointee()
-    var file = box[].file.unsafe_ptr().unsafe_take_pointee()
-    var extra_stop = box[].extra_stop.copy()
-    var start_offset = box[].start_offset
-    var total_len = box[].total_len
-    var chunk_sz = box[].chunk_size if box[].chunk_size >= 1024 else 65536
-    box[].has_payload = False
+    var chunk_sz = raw_chunk if raw_chunk >= 1024 else 65536
 
     var peer_stop = sender.peer_stop_token()
     var sent: Int64 = 0
@@ -889,7 +878,7 @@ def _file_stream_producer(
         var rem = total_len - sent
         var want = Int(rem) if rem < Int64(chunk_sz) else chunk_sz
         var bm_ptr = Pointer(to=slabs[slab_idx]).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         slab_idx += 1
         if slab_idx >= ring_n:
@@ -898,7 +887,7 @@ def _file_stream_producer(
         _ = bm_ptr[].reclaim_if_unique()
         var spare = bm_ptr[].writable_spare_span(want)
         var dst_ptr = spare.unsafe_ptr().unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         inlined_assembly[
             "", NoneType, constraints="r,~{memory}", has_side_effect=True
@@ -970,7 +959,7 @@ def _serve_opened_file[
     chunk_size: Int,
     cache_control: Optional[String],
     tracker: Optional[
-        MutPointer[ShardStreamTracker, MutUntrackedOrigin]
+        MutPointer[ShardStreamTracker, MutUnsafeUntrackedOrigin]
     ] = None,
 ) raises Rejection -> Response:
     if method != Method.GET and method != Method.HEAD:
@@ -1093,74 +1082,19 @@ def _serve_opened_file[
         # `peer_stop_token()`), and shard shutdown cancels via `extra_stop`.
         var tx, stream_body = BodyChannel.open(io, capacity=16)
 
-        var box_alloc = alloc(Layout[_FileStreamTaskBox].single())
-        var box_ptr = box_alloc^.unsafe_leak()
-
-        var s_holder = MaybeUninit[BodySender](tx^)
-        var f_holder = MaybeUninit[File](opened^)
-        var t_holder = MaybeUninit[Optional[ShardStreamTracker]](
-            retained_tracker.copy()
-        )
-        var sp = s_holder.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-        var fp = f_holder.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-        var tp_m = t_holder.unsafe_ptr().unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
-
-        def _mk_box() {
-            imm sp,
-            imm fp,
-            imm tp_m,
-            extra_stop,
-            start_off,
-            serve_len,
-            chunk_size,
-        } -> _FileStreamTaskBox:
-            return _FileStreamTaskBox(
-                sp.unsafe_take_pointee(),
-                fp.unsafe_take_pointee(),
-                extra_stop,
-                tp_m.unsafe_take_pointee(),
-                start_off,
-                serve_len,
-                chunk_size,
-            )
-
-        box_ptr.unsafe_write(init_with=_mk_box)
-        forget_deinit(s_holder^)
-        forget_deinit(f_holder^)
-        forget_deinit(t_holder^)
-
-        box_ptr[].done_node.reset(resume_fn=_on_file_done_node)
-        var dn_ptr = Pointer(to=box_ptr[].done_node).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
-        if case .some(ref tr) = retained_tracker:
-            Pointer(to=tr).unsafe_mut_cast[True]()[].begin_producer()
-
-        var wio = WebIo.from_io(io)
         try:
-            wio.spawn_task(
+            spawn_tracked_task_with_cleanup[
+                _FileStreamPayload,
                 _file_stream_producer,
-                box_ptr.unsafe_bitcast[NoneType](),
-                dn_ptr,
+                _file_stream_on_spawn_fail,
+            ](
+                io,
+                _FileStreamPayload(
+                    tx^, opened^, extra_stop, start_off, serve_len, chunk_size
+                ),
+                retained_tracker^,
             )
         except:
-            if case .some(ref tr) = retained_tracker:
-                Pointer(to=tr).unsafe_mut_cast[True]()[].end_producer()
-            if box_ptr[].has_payload:
-                var f_drop = box_ptr[].file.unsafe_ptr().unsafe_take_pointee()
-                var s_drop = box_ptr[].sender.unsafe_ptr().unsafe_take_pointee()
-                box_ptr[].has_payload = False
-                s_drop.close()
-                _close_file_quiet(io, f_drop^)
-            box_ptr.unsafe_deinit_pointee()
-            dealloc(
-                Allocation[_FileStreamTaskBox](
-                    unsafe_owned_ptr=box_ptr,
-                    layout=Layout[_FileStreamTaskBox].single(),
-                )
-            )
             stream_body^.abort()
             raise Rejection.internal("failed to spawn static file stream task")
 
@@ -1206,6 +1140,69 @@ def _serve_opened_file[
 # ===-----------------------------------------------------------------------===#
 
 
+struct _ResolvedRootCache(Deinitable, not Movable):
+    """Thread-safe one-time canonicalized path cache shared across `ServeDir`/`ServeFile` clones.
+    """
+
+    var lock: Atomic[UInt8]
+    var raw_key: String
+    var resolved: Optional[String]
+    var resolve_count: Int
+
+    def __init__(out self):
+        self.lock = Atomic[UInt8](UInt8(0))
+        self.raw_key = String()
+        self.resolved = None
+        self.resolve_count = 0
+
+    @inline(.always)
+    def _acquire(mut self):
+        while True:
+            var expected: UInt8 = 0
+            if self.lock.compare_exchange[
+                success_ordering=Ordering.acquire,
+                failure_ordering=Ordering.relaxed,
+            ](expected, UInt8(1)):
+                return
+            _cpu_relax()
+
+    @inline(.always)
+    def _release(mut self):
+        self.lock.store[ordering=Ordering.release](UInt8(0))
+
+    def get_or_resolve[
+        I: Io
+    ](mut self, mut io: I, raw: StringSpan) raises Rejection -> String:
+        var raw_str = String(raw)
+        self._acquire()
+        if self.raw_key == raw_str:
+            if case .some(ref cached) = self.resolved:
+                var out = cached
+                self._release()
+                return out^
+        self._release()
+
+        var resolved_val = PathSecurity.resolve_root(io, raw)
+
+        self._acquire()
+        if self.raw_key == raw_str:
+            if case .some(ref existing) = self.resolved:
+                var out = existing
+                self._release()
+                return out^
+        self.raw_key = raw_str^
+        self.resolved = Optional(resolved_val)
+        self.resolve_count += 1
+        self._release()
+        return resolved_val^
+
+    def count(mut self) -> Int:
+        self._acquire()
+        var c = self.resolve_count
+        self._release()
+        return c
+
+
 struct ServeFile(Copyable, Deinitable, Movable, Send, Service):
     """Static single-file HTTP `Service` with TOCTOU-free `openat`/`fstat`, `ETag`, `Range`, `HEAD`, `BodyChannel`, and `sendfile_to`.
     """
@@ -1222,6 +1219,7 @@ struct ServeFile(Copyable, Deinitable, Movable, Send, Service):
     var hide_symlinks: Bool
     var strict_case: Bool
     var cache_control: Optional[String]
+    var _parent_cache: ArcPointer[_ResolvedRootCache]
 
     def __init__(
         out self,
@@ -1244,6 +1242,11 @@ struct ServeFile(Copyable, Deinitable, Movable, Send, Service):
         self.strict_case = strict_case
         self.cache_control = cache_control.copy()
 
+        def _mk_cache() -> _ResolvedRootCache:
+            return _ResolvedRootCache()
+
+        self._parent_cache = ArcPointer(init_with=_mk_cache)
+
     def __init__(out self, *, copy: Self):
         self.file_path = copy.file_path
         self.mime_type = copy.mime_type.copy()
@@ -1253,14 +1256,13 @@ struct ServeFile(Copyable, Deinitable, Movable, Send, Service):
         self.hide_symlinks = copy.hide_symlinks
         self.strict_case = copy.strict_case
         self.cache_control = copy.cache_control.copy()
+        self._parent_cache = copy._parent_cache
 
     def _open_validated[
         I: Io
     ](self, mut io: I) raises Rejection -> Tuple[File, FileMetadata]:
         var parent, base = _parent_and_base(self.file_path)
-        var parent_resolved = PathSecurity.resolve_root(io, parent)
-        if self.strict_case:
-            PathSecurity._verify_exact_case(io, parent_resolved, base)
+        var parent_resolved = self._parent_cache[].get_or_resolve(io, parent)
 
         var opened: File
         if not self.follow_symlinks:
@@ -1279,7 +1281,25 @@ struct ServeFile(Copyable, Deinitable, Movable, Send, Service):
                 _close_file_quiet(io, dir_f^)
                 raise rej^
             _close_file_quiet(io, dir_f^)
+            if self.strict_case:
+                try:
+                    PathSecurity._verify_canonical_exact_case(
+                        io, _join_path(parent_resolved, base)
+                    )
+                except rej:
+                    _close_file_quiet(io, opened^)
+                    raise rej^
         else:
+            comptime if CompilationTarget.is_macos():
+                if self.strict_case:
+                    var full_p = _join_path(parent_resolved, base)
+                    var sym_m = PathSecurity._lstat_checked(io, full_p)
+                    if sym_m.is_symlink():
+                        PathSecurity._verify_exact_case(
+                            io, parent_resolved, base
+                        )
+                    else:
+                        PathSecurity._verify_canonical_exact_case(io, full_p)
             try:
                 opened = File.open_async(
                     io, self.file_path, OpenOptions.read_only()
@@ -1356,7 +1376,7 @@ struct ServeFile(Copyable, Deinitable, Movable, Send, Service):
         ref headers: HeaderMap,
         tok: StopToken,
         tracker: Optional[
-            MutPointer[ShardStreamTracker, MutUntrackedOrigin]
+            MutPointer[ShardStreamTracker, MutUnsafeUntrackedOrigin]
         ] = None,
     ) raises Rejection -> Response:
         var opened, meta = self._open_validated(io)
@@ -1391,10 +1411,10 @@ struct ServeFile(Copyable, Deinitable, Movable, Send, Service):
         var tok = ctx.stop_token.copy()
         _ = ctx.take_body().abort()
         var method_ptr = ImmPointer(to=ctx.parts.method).unsafe_origin_cast[
-            ImmUntrackedOrigin
+            ImmUnsafeUntrackedOrigin
         ]()
         var hdrs_ptr = ImmPointer(to=ctx.parts.headers).unsafe_origin_cast[
-            ImmUntrackedOrigin
+            ImmUnsafeUntrackedOrigin
         ]()
         try:
             return self._serve(
@@ -1444,6 +1464,7 @@ struct ServeDir(Copyable, Deinitable, Movable, Send, Service):
     var chunk_size: Int
     var cache_control: Optional[String]
     var _metrics: Optional[MetricsRegistry]
+    var _root_cache: ArcPointer[_ResolvedRootCache]
 
     def __init__(
         out self,
@@ -1474,6 +1495,11 @@ struct ServeDir(Copyable, Deinitable, Movable, Send, Service):
         self.cache_control = cache_control.copy()
         self._metrics = metrics^
 
+        def _mk_cache() -> _ResolvedRootCache:
+            return _ResolvedRootCache()
+
+        self._root_cache = ArcPointer(init_with=_mk_cache)
+
     def __init__(out self, *, copy: Self):
         self.root = copy.root
         self.strip_prefix = copy.strip_prefix
@@ -1487,6 +1513,13 @@ struct ServeDir(Copyable, Deinitable, Movable, Send, Service):
         self.chunk_size = copy.chunk_size
         self.cache_control = copy.cache_control.copy()
         self._metrics = copy._metrics.copy()
+        self._root_cache = copy._root_cache
+
+    @inline(.always)
+    def root_resolve_count(self) -> Int:
+        """Returns the number of times `canonicalize(root)` was invoked for this `ServeDir` (cached to 1 after first request).
+        """
+        return self._root_cache[].count()
 
     def with_metrics(self, metrics: MetricsRegistry) -> Self:
         var out = self.copy()
@@ -1538,7 +1571,7 @@ struct ServeDir(Copyable, Deinitable, Movable, Send, Service):
         tok: StopToken,
         rel_override: Optional[String] = None,
         tracker: Optional[
-            MutPointer[ShardStreamTracker, MutUntrackedOrigin]
+            MutPointer[ShardStreamTracker, MutUnsafeUntrackedOrigin]
         ] = None,
     ) raises Rejection -> Response:
         if method != Method.GET and method != Method.HEAD:
@@ -1559,7 +1592,7 @@ struct ServeDir(Copyable, Deinitable, Movable, Send, Service):
             allow_dotfiles=self.allow_dotfiles,
             hide_dotfiles=self.hide_dotfiles,
         )
-        var root_resolved = PathSecurity.resolve_root(io, self.root)
+        var root_resolved = self._root_cache[].get_or_resolve(io, self.root)
         var final_path, opened, meta = PathSecurity.open_and_validate(
             io,
             root_resolved,
@@ -1610,13 +1643,13 @@ struct ServeDir(Copyable, Deinitable, Movable, Send, Service):
         ):
             ov = Optional(String(unsafe_from_utf8=raw_sp))
         var method_ptr = ImmPointer(to=ctx.parts.method).unsafe_origin_cast[
-            ImmUntrackedOrigin
+            ImmUnsafeUntrackedOrigin
         ]()
         var hdrs_ptr = ImmPointer(to=ctx.parts.headers).unsafe_origin_cast[
-            ImmUntrackedOrigin
+            ImmUnsafeUntrackedOrigin
         ]()
         var uri_ptr = ImmPointer(to=ctx.parts.uri).unsafe_origin_cast[
-            ImmUntrackedOrigin
+            ImmUnsafeUntrackedOrigin
         ]()
         try:
             return self._serve(
@@ -1643,13 +1676,13 @@ struct ServeDir(Copyable, Deinitable, Movable, Send, Service):
             var tok = ctx.stop_token.copy()
             _ = ctx.take_body().abort()
             var method_ptr = ImmPointer(to=ctx.parts.method).unsafe_origin_cast[
-                ImmUntrackedOrigin
+                ImmUnsafeUntrackedOrigin
             ]()
             var hdrs_ptr = ImmPointer(to=ctx.parts.headers).unsafe_origin_cast[
-                ImmUntrackedOrigin
+                ImmUnsafeUntrackedOrigin
             ]()
             var uri_ptr = ImmPointer(to=ctx.parts.uri).unsafe_origin_cast[
-                ImmUntrackedOrigin
+                ImmUnsafeUntrackedOrigin
             ]()
             try:
                 return d_arc1[]._serve(

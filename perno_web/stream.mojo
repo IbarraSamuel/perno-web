@@ -8,21 +8,11 @@ and follows `Sse`'s `BodyChannel` rule against binding stack-pinned `TimeoutLaye
 """
 
 from std.collections import List, Span
-from std.memory import (
-    Allocation,
-    Layout,
-    MaybeUninit,
-    MutOpaquePointer,
-    MutPointer,
-    Pointer,
-    alloc,
-    dealloc,
-    forget_deinit,
-)
+from std.memory import MutPointer, Pointer
 
 from perno import StopToken
 from perno.bytes import Bytes, BytesMut, memchr
-from perno.spi import Io, Send, WaitNode, WorkerHandle
+from perno.spi import Io, Send
 from perno_http import (
     Body,
     BodyChannel,
@@ -40,6 +30,7 @@ from perno_web._openapi_schema import (
     RouteSchema,
     SchemaRegistry,
 )
+from perno_web._task_box import spawn_tracked_task
 from perno_web.error import IntoResponse, Rejection, WebError, WebErrorCode
 from perno_web.extract import (
     FromRequest,
@@ -448,7 +439,7 @@ struct Ndjson[T: Deinitable & Movable](
     def into_response(deinit self) -> Response:
         var bm = BytesMut(capacity=256)
         var w = JsonWriter(
-            Pointer(to=bm).unsafe_origin_cast[MutUntrackedOrigin]()
+            Pointer(to=bm).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         for i in range(len(self.items)):
             write_json_value(self.items[i], w)
@@ -521,7 +512,7 @@ struct NdjsonSender[T: Movable](Deinitable, Movable):
             raise WebError.simple(WebErrorCode.IO, "ndjson stream closed")
         self._buf.clear()
         var w = JsonWriter(
-            Pointer(to=self._buf).unsafe_origin_cast[MutUntrackedOrigin]()
+            Pointer(to=self._buf).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         write_json_value(item, w)
         self._buf.push(UInt8(0x0A))
@@ -540,71 +531,31 @@ struct NdjsonSender[T: Movable](Deinitable, Movable):
             s._tx.close()
 
 
-struct _NdjsonTaskBox[
+struct _NdjsonTaskPayload[
     T: Movable,
     F: def(mut WebIo, mut NdjsonSender[T]) raises -> None,
-](Deinitable, not Movable):
-    var done_node: WaitNode
-    var has_payload: Bool
-    var func: MaybeUninit[Self.F]
-    var sender: MaybeUninit[NdjsonSender[Self.T]]
-    var tracker: Optional[ShardStreamTracker]
+](Deinitable, Movable):
+    var func: Self.F
+    var sender: NdjsonSender[Self.T]
 
-    def __init__(
-        out self,
-        var func: Self.F,
-        var sender: NdjsonSender[Self.T],
-        var tracker: Optional[ShardStreamTracker],
-    ):
-        self.done_node = WaitNode()
-        self.has_payload = True
-        self.func = MaybeUninit[Self.F](func^)
-        self.sender = MaybeUninit[NdjsonSender[Self.T]](sender^)
-        self.tracker = tracker^
+    def __init__(out self, var func: Self.F, var sender: NdjsonSender[Self.T]):
+        self.func = func^
+        self.sender = sender^
 
-    def __deinit__(deinit self):
-        if self.has_payload:
-            self.func.unsafe_ptr().unsafe_deinit_pointee()
-            self.sender.unsafe_ptr().unsafe_deinit_pointee()
-        forget_deinit(self.func^)
-        forget_deinit(self.sender^)
-
-
-def _ndjson_done_resume[
-    T: Movable,
-    F: def(mut WebIo, mut NdjsonSender[T]) raises -> None,
-](
-    node_ptr: MutPointer[WaitNode, MutUntrackedOrigin],
-    mut worker: WorkerHandle,
-):
-    _ = worker
-    var box_ptr = node_ptr.unsafe_bitcast[_NdjsonTaskBox[T, F]]()
-    var tracker_opt = box_ptr[].tracker.copy()
-    box_ptr.unsafe_deinit_pointee()
-    dealloc(
-        Allocation[_NdjsonTaskBox[T, F]](
-            unsafe_owned_ptr=box_ptr,
-            layout=Layout[_NdjsonTaskBox[T, F]].single(),
-        )
-    )
-    if tracker_opt:
-        var tr = tracker_opt.unsafe_take()
-        tr.end_producer()
+    def run(deinit self, mut wio: WebIo):
+        var sender = self.sender^
+        try:
+            self.func(wio, sender)
+        except:
+            pass
+        sender^.finish(wio)
 
 
 def _ndjson_spawn_entry[
     T: Movable,
     F: def(mut WebIo, mut NdjsonSender[T]) raises -> None,
-](mut wio: WebIo, raw_arg: MutOpaquePointer[MutUntrackedOrigin]):
-    var box_ptr = raw_arg.unsafe_bitcast[_NdjsonTaskBox[T, F]]()
-    var func = box_ptr[].func.unsafe_ptr().unsafe_take_pointee()
-    var sender = box_ptr[].sender.unsafe_ptr().unsafe_take_pointee()
-    box_ptr[].has_payload = False
-    try:
-        func(wio, sender)
-    except:
-        pass
-    sender^.finish(wio)
+](mut wio: WebIo, var payload: _NdjsonTaskPayload[T, F]):
+    payload^.run(wio)
 
 
 struct NdjsonResponse(Deinitable, IntoResponse, Movable):
@@ -642,7 +593,7 @@ struct NdjsonResponse(Deinitable, IntoResponse, Movable):
         capacity: Int = 16,
         parent_stop: StopToken = StopToken(),
         tracker: Optional[
-            MutPointer[ShardStreamTracker, MutUntrackedOrigin]
+            MutPointer[ShardStreamTracker, MutUnsafeUntrackedOrigin]
         ] = None,
     ) -> Tuple[NdjsonResponse, NdjsonSender[T]]:
         var retained = _retain_tracker_ptr(tracker)
@@ -666,7 +617,7 @@ struct NdjsonResponse(Deinitable, IntoResponse, Movable):
         capacity: Int = 16,
         parent_stop: StopToken = StopToken(),
         tracker: Optional[
-            MutPointer[ShardStreamTracker, MutUntrackedOrigin]
+            MutPointer[ShardStreamTracker, MutUnsafeUntrackedOrigin]
         ] = None,
         usable_stack_bytes: Int = 0,
     ) raises WebError -> Self:
@@ -677,53 +628,16 @@ struct NdjsonResponse(Deinitable, IntoResponse, Movable):
         )
         var resp = NdjsonResponse(body^)
         var sender = NdjsonSender[T](tx^, extra_stop, retained.copy())
-        var box_alloc = alloc(Layout[_NdjsonTaskBox[T, F]].single())
-        var box_ptr = box_alloc^.unsafe_leak()
-
-        var f_h = MaybeUninit[F](producer^)
-        var s_h = MaybeUninit[NdjsonSender[T]](sender^)
-        var t_h = MaybeUninit[Optional[ShardStreamTracker]](retained.copy())
-        var fp = f_h.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-        var sp = s_h.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-        var tp = t_h.unsafe_ptr().unsafe_origin_cast[MutUntrackedOrigin]()
-
-        def _mk_box() {imm fp, imm sp, imm tp} -> _NdjsonTaskBox[T, F]:
-            return _NdjsonTaskBox[T, F](
-                fp.unsafe_take_pointee(),
-                sp.unsafe_take_pointee(),
-                tp.unsafe_take_pointee(),
-            )
-
-        box_ptr.unsafe_write(init_with=_mk_box)
-        forget_deinit(f_h^)
-        forget_deinit(s_h^)
-        forget_deinit(t_h^)
-
-        box_ptr[].done_node.reset(resume_fn=_ndjson_done_resume[T, F])
-        var wn_ptr = Pointer(to=box_ptr[].done_node).unsafe_origin_cast[
-            MutUntrackedOrigin
-        ]()
-        if case .some(ref tr) = retained:
-            Pointer(to=tr).unsafe_mut_cast[True]()[].begin_producer()
-
-        var wio = WebIo.from_io(io)
         try:
-            wio.spawn_task(
-                _ndjson_spawn_entry[T, F],
-                box_ptr.unsafe_bitcast[NoneType](),
-                wn_ptr,
+            spawn_tracked_task[
+                _NdjsonTaskPayload[T, F], _ndjson_spawn_entry[T, F]
+            ](
+                io,
+                _NdjsonTaskPayload[T, F](producer^, sender^),
+                retained^,
                 usable_stack_bytes,
             )
         except err:
-            if case .some(ref tr) = retained:
-                Pointer(to=tr).unsafe_mut_cast[True]()[].end_producer()
-            box_ptr.unsafe_deinit_pointee()
-            dealloc(
-                Allocation[_NdjsonTaskBox[T, F]](
-                    unsafe_owned_ptr=box_ptr,
-                    layout=Layout[_NdjsonTaskBox[T, F]].single(),
-                )
-            )
             _ = resp^
             raise WebError.from_io_error(err, "failed to spawn ndjson producer")
         return resp^

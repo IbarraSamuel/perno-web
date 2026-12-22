@@ -2,11 +2,12 @@
 
 from std.builtin.rebind import rebind_var
 from std.collections import Span
+from std.memory import MutPointer, Pointer
 
-from perno import StopToken
+from perno import FiberIo, StopToken, sim_run
 from perno.bytes import Bytes, BytesMut, validate_utf8
 from perno.service import Service
-from perno.spi import EagerIo
+from perno.spi import EagerIo, Io, SimProactor
 from perno_http import (
     Body,
     HeaderId,
@@ -124,7 +125,14 @@ struct TestClient[S: Service & Deinitable = RouterService](Deinitable, Movable):
         var svc = router^.into_service(shard_id)
         return TestClient[RouterService](svc^)
 
-    def send(mut self, var req: Request) raises HttpError -> TestResponse:
+    def send_with_io[
+        I: Io
+    ](mut self, mut io: I, var req: Request) raises HttpError -> TestResponse:
+        """Dispatches `req` against the wrapped service using an explicit `I: Io` (e.g. `FiberIo[SimProactor]`).
+
+        Enables testing async fiber/streaming handlers (`Sse`, `NdjsonResponse`,
+        `ServeDir`, `BodyChannel`, timers, virtual clocks) directly via `TestClient`.
+        """
         comptime assert (
             Self.S.Request == Request
         ), "TestClient Service.Request must be perno_http.Request"
@@ -134,7 +142,6 @@ struct TestClient[S: Service & Deinitable = RouterService](Deinitable, Movable):
         comptime assert (
             Self.S.Error == HttpError
         ), "TestClient Service.Error must be perno_http.HttpError"
-        var io = EagerIo()
         var resp: Response
         try:
             var raw = self._svc.call(
@@ -149,6 +156,145 @@ struct TestClient[S: Service & Deinitable = RouterService](Deinitable, Movable):
         var headers = resp.headers.copy()
         var body_bytes = resp.take_body().collect(io)
         return TestResponse(status, headers^, body_bytes^)
+
+    def send(mut self, var req: Request) raises HttpError -> TestResponse:
+        var io = EagerIo()
+        return self.send_with_io(io, req^)
+
+    def send_sim(
+        mut self,
+        var req: Request,
+        *,
+        seed: UInt64 = 1,
+        strict_fds: Bool = True,
+    ) raises -> TestResponse:
+        """Executes `req` inside a deterministic `SimProactor` fiber, collecting streaming bodies and draining shard tasks.
+        """
+        var client_ptr = Pointer(to=self).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+        var req_opt = Optional(req^)
+        var req_ptr = Pointer(to=req_opt).unsafe_origin_cast[
+            MutUnsafeUntrackedOrigin
+        ]()
+
+        def _entry(
+            mut io: FiberIo[SimProactor],
+        ) raises {imm client_ptr, imm req_ptr} -> TestResponse:
+            var r = req_ptr[].unsafe_take()
+            var out = client_ptr[].send_with_io(io, r^)
+            client_ptr[]._svc.on_shard_shutdown(io)
+            return out^
+
+        var sim = sim_run(_entry, seed=seed, strict_fds=strict_fds)
+        _ = req_opt^
+        return sim.value.copy()
+
+    def request_with_io[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        method: Method,
+        uri: StringSpan,
+        var body: Bytes = Bytes(),
+        var headers: HeaderMap = HeaderMap(),
+    ) raises HttpError -> TestResponse:
+        var parsed_uri = Uri.parse(Bytes.copy_from(uri.as_bytes()))
+        var req_body = Body.full(body^) if len(body) > 0 else Body.empty()
+        var req = Request(
+            method=method,
+            uri=parsed_uri^,
+            headers=headers^,
+            body=req_body^,
+        )
+        return self.send_with_io(io, req^)
+
+    def get_with_io[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        uri: StringSpan,
+        var headers: HeaderMap = HeaderMap(),
+    ) raises HttpError -> TestResponse:
+        return self.request_with_io(io, Method.GET, uri, Bytes(), headers^)
+
+    def post_with_io[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        uri: StringSpan,
+        var body: Bytes = Bytes(),
+        content_type: Optional[StaticString] = None,
+    ) raises HttpError -> TestResponse:
+        var hdrs = HeaderMap()
+        if case .some(ct) = content_type:
+            hdrs.append_validated(
+                HeaderId.CONTENT_TYPE, Bytes(), Bytes.from_static(ct)
+            )
+        return self.request_with_io(io, Method.POST, uri, body^, hdrs^)
+
+    def request_sim(
+        mut self,
+        method: Method,
+        uri: StringSpan,
+        var body: Bytes = Bytes(),
+        var headers: HeaderMap = HeaderMap(),
+        *,
+        seed: UInt64 = 1,
+        strict_fds: Bool = True,
+    ) raises -> TestResponse:
+        var parsed_uri = Uri.parse(Bytes.copy_from(uri.as_bytes()))
+        var req_body = Body.full(body^) if len(body) > 0 else Body.empty()
+        var req = Request(
+            method=method,
+            uri=parsed_uri^,
+            headers=headers^,
+            body=req_body^,
+        )
+        return self.send_sim(req^, seed=seed, strict_fds=strict_fds)
+
+    def get_sim(
+        mut self,
+        uri: StringSpan,
+        var headers: HeaderMap = HeaderMap(),
+        *,
+        seed: UInt64 = 1,
+        strict_fds: Bool = True,
+    ) raises -> TestResponse:
+        return self.request_sim(
+            Method.GET,
+            uri,
+            Bytes(),
+            headers^,
+            seed=seed,
+            strict_fds=strict_fds,
+        )
+
+    def post_sim(
+        mut self,
+        uri: StringSpan,
+        var body: Bytes = Bytes(),
+        content_type: Optional[StaticString] = None,
+        *,
+        seed: UInt64 = 1,
+        strict_fds: Bool = True,
+    ) raises -> TestResponse:
+        var hdrs = HeaderMap()
+        if case .some(ct) = content_type:
+            hdrs.append_validated(
+                HeaderId.CONTENT_TYPE, Bytes(), Bytes.from_static(ct)
+            )
+        return self.request_sim(
+            Method.POST,
+            uri,
+            body^,
+            hdrs^,
+            seed=seed,
+            strict_fds=strict_fds,
+        )
 
     def request(
         mut self,
@@ -222,7 +368,7 @@ struct TestClient[S: Service & Deinitable = RouterService](Deinitable, Movable):
     ) raises HttpError -> TestResponse:
         var buf = BytesMut(capacity=256)
         var w = JsonWriter(
-            Pointer(to=buf).unsafe_origin_cast[MutUntrackedOrigin]()
+            Pointer(to=buf).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         write_json_value(payload, w)
         return self.post(
@@ -238,7 +384,7 @@ struct TestClient[S: Service & Deinitable = RouterService](Deinitable, Movable):
     ) raises HttpError -> TestResponse:
         var buf = BytesMut(capacity=256)
         var w = JsonWriter(
-            Pointer(to=buf).unsafe_origin_cast[MutUntrackedOrigin]()
+            Pointer(to=buf).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         write_json_value(payload, w)
         var hdrs = HeaderMap()
@@ -256,7 +402,7 @@ struct TestClient[S: Service & Deinitable = RouterService](Deinitable, Movable):
     ) raises HttpError -> TestResponse:
         var buf = BytesMut(capacity=256)
         var w = JsonWriter(
-            Pointer(to=buf).unsafe_origin_cast[MutUntrackedOrigin]()
+            Pointer(to=buf).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         write_json_value(payload, w)
         var hdrs = HeaderMap()

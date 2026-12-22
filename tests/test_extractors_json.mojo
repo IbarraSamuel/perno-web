@@ -5,23 +5,25 @@ from std.memory import bitcast
 from std.testing import TestSuite, assert_equal, assert_false, assert_true
 
 from perno.bytes import Bytes, BytesMut
-from perno.core.stop import StopToken
-from perno.core.traits import Send
-from perno.io.tcp import SockAddr
-from perno.io.traits import EagerIo
+from perno import StopToken
+from perno.spi import Send
+from perno import SockAddr
+from perno.spi import EagerIo
 from perno.service import Service
 from perno_http import (
     ArcConnectionInfo,
     Body,
     BodyStream,
     HeaderId,
+    HttpError,
+    HttpErrorCode,
     Method,
     Request,
     Response,
     StatusCode,
     Uri,
 )
-from perno_web.error import IntoResponse, Rejection, WebErrorCode
+from perno_web.error import IntoResponse, Rejection, WebError, WebErrorCode
 from perno_web.extract import (
     ConnInfo,
     Extension,
@@ -809,6 +811,161 @@ def test_json_web_limits_non_defaultable_extended_reflection_and_diagnostics() r
     assert_equal(
         svc.call(io, req_wf_too_many^, tok).status, StatusCode.BAD_REQUEST
     )
+
+
+@fieldwise_init
+struct _NonDefaultPath(Deinitable, Movable):
+    var org: String
+    var id: Int
+
+
+@fieldwise_init
+struct _NonDefaultQuery(Deinitable, Movable):
+    var q: String
+    var page: Int
+    var tag: Optional[String]
+
+
+def test_p2_non_defaultable_path_and_query_extractors() raises:
+    """Tests P2-19d: `Path[T]` and `Query[T]` accept non-`Defaultable` structs via `MaybeUninit[T]`.
+    """
+
+    def _h(
+        var p: Path[_NonDefaultPath], var q: Query[_NonDefaultQuery]
+    ) -> String:
+        var tag_s = q.value.tag.or_else("none")
+        return String(
+            p.value.org,
+            ":",
+            p.value.id,
+            ":",
+            q.value.q,
+            ":",
+            q.value.page,
+            ":",
+            tag_s,
+        )
+
+    var r = Router()
+    r.get("/orgs/{org}/items/{id}", _h)
+    var svc = r^.into_service()
+    var io = EagerIo()
+    var tok = StopToken()
+
+    var ok = svc.call(
+        io, Request.get("/orgs/modular/items/99?q=mojo&page=2&tag=v1"), tok
+    )
+    assert_equal(ok.status, StatusCode.OK)
+    assert_equal(
+        ok.take_body().collect(io), Bytes.from_static("modular:99:mojo:2:v1")
+    )
+
+    # Omitted optional + duplicate query key overwrite
+    var ok2 = svc.call(
+        io, Request.get("/orgs/acme/items/5?q=first&q=second&page=1"), tok
+    )
+    assert_equal(ok2.status, StatusCode.OK)
+    assert_equal(
+        ok2.take_body().collect(io), Bytes.from_static("acme:5:second:1:none")
+    )
+
+    # Error after partial init (org initialized, id invalid; q initialized, page invalid) -> leak-free!
+    assert_equal(
+        svc.call(
+            io, Request.get("/orgs/modular/items/bad?q=x&page=1"), tok
+        ).status,
+        StatusCode.BAD_REQUEST,
+    )
+    assert_equal(
+        svc.call(
+            io, Request.get("/orgs/modular/items/1?q=x&page=bad"), tok
+        ).status,
+        StatusCode.BAD_REQUEST,
+    )
+
+
+def test_p2_web_error_from_http_error_all_34_codes() raises:
+    """Tests P2-14 & P2-19d: accurate `WebError.from_http_error` mapping across all 35 `HttpErrorCode` values & `WebErrorCode` enum.
+    """
+    var c_enum: WebErrorCode = .bad_request
+    assert_equal(c_enum, WebErrorCode.BAD_REQUEST)
+    assert_equal(c_enum.name(), "BAD_REQUEST")
+    assert_equal(c_enum.slug(), "bad_request")
+
+    var expected_status = List[UInt16]()
+    # 0 OK
+    expected_status.append(200)
+    # 1..2 INVALID_METHOD, INVALID_URI
+    expected_status.append(400)
+    expected_status.append(400)
+    # 3 INVALID_VERSION -> 505
+    expected_status.append(505)
+    # 4 INVALID_STATUS -> 502
+    expected_status.append(502)
+    # 5..9 INVALID_HEADER_*, *_CONTENT_LENGTH, SMUGGLING_CL_TE -> 400
+    for _ in range(5):
+        expected_status.append(400)
+    # 10 UNSUPPORTED_TRANSFER_ENCODING -> 501
+    expected_status.append(501)
+    # 11..12 HEADER_TOO_LARGE, TOO_MANY_HEADERS -> 431
+    expected_status.append(431)
+    expected_status.append(431)
+    # 13 URI_TOO_LONG -> 414
+    expected_status.append(414)
+    # 14 INCOMPLETE -> 400
+    expected_status.append(400)
+    # 15 BODY_TOO_LARGE -> 413
+    expected_status.append(413)
+    # 16 EXPECTATION_FAILED -> 417
+    expected_status.append(417)
+    # 17..20 PROTOCOL/FLOW_CONTROL/FRAME_SIZE/COMPRESSION -> 400
+    for _ in range(4):
+        expected_status.append(400)
+    # 21 ENHANCE_YOUR_CALM -> 429
+    expected_status.append(429)
+    # 22 STREAM_CLOSED -> 400
+    expected_status.append(400)
+    # 23 REFUSED_STREAM -> 503
+    expected_status.append(503)
+    # 24..25 CANCEL, TIMEOUT -> 408
+    expected_status.append(408)
+    expected_status.append(408)
+    # 26 STOPPED -> 503
+    expected_status.append(503)
+    # 27 IO -> 500
+    expected_status.append(500)
+    # 28..29 TLS, TOO_MANY_REDIRECTS -> 502
+    expected_status.append(502)
+    expected_status.append(502)
+    # 30 NON_REPLAYABLE_REDIRECT_BODY -> 400
+    expected_status.append(400)
+    # 31 POOL_EXHAUSTED -> 503
+    expected_status.append(503)
+    # 32 CONNECTION_CLOSED -> 502
+    expected_status.append(502)
+    # 33..34 INVALID_CONFIG, INTERNAL_ERROR -> 500
+    expected_status.append(500)
+    expected_status.append(500)
+
+    assert_equal(len(expected_status), 35)
+    for raw_code in range(35):
+        var herr = HttpError(code=HttpErrorCode(Int32(raw_code)), message="m")
+        var werr = WebError.from_http_error(herr)
+        assert_equal(
+            werr.status.as_u16(),
+            expected_status[raw_code],
+            String("mismatch for HttpErrorCode ", raw_code),
+        )
+        var rej = Rejection.from_http_error(herr)
+        assert_equal(rej.status.as_u16(), expected_status[raw_code])
+
+
+def test_p2_json_unescape_direct_string() raises:
+    """Tests P2-19d: direct-to-`String` `JsonReader._unescape_string` (escapes, UTF-8, surrogate pairs).
+    """
+    var raw = '"hello\\n\\t\\"world\\"\\/\\\\\\u0041\\u00e9\\uD83D\\uDE00"'
+    var parsed = Json[String].from_bytes(raw.as_bytes())
+    assert_equal(parsed.value, 'hello\n\t"world"/\\Aé😀')
 
 
 def main() raises:

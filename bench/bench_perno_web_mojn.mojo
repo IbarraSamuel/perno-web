@@ -26,8 +26,8 @@ from perno_web_mojn import Mojn
 
 
 comptime _BenchThreadFn = def(
-    MutOpaquePointer[MutUntrackedOrigin]
-) thin -> MutOpaquePointer[MutUntrackedOrigin]
+    MutOpaquePointer[MutUnsafeUntrackedOrigin]
+) thin -> MutOpaquePointer[MutUnsafeUntrackedOrigin]
 
 
 struct _BenchThread(Movable):
@@ -47,11 +47,11 @@ struct _BenchThread(Movable):
 
     @staticmethod
     def spawn(
-        entry: _BenchThreadFn, arg: MutOpaquePointer[MutUntrackedOrigin]
+        entry: _BenchThreadFn, arg: MutOpaquePointer[MutUnsafeUntrackedOrigin]
     ) raises -> Self:
         var t = Self()
         var h: UInt = 0
-        var null_attr = Optional[MutOpaquePointer[MutUntrackedOrigin]]()
+        var null_attr = Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]]()
         var rc = external_call["pthread_create", c_int](
             Pointer(to=h), null_attr, entry, arg
         )
@@ -67,8 +67,8 @@ struct _BenchThread(Movable):
         self._active = False
         var null_ret = Optional[
             MutPointer[
-                Optional[MutOpaquePointer[MutUntrackedOrigin]],
-                MutUntrackedOrigin,
+                Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]],
+                MutUnsafeUntrackedOrigin,
             ]
         ]()
         return external_call["pthread_join", c_int](self._handle, null_ret)
@@ -77,8 +77,8 @@ struct _BenchThread(Movable):
         if self._active:
             var null_ret = Optional[
                 MutPointer[
-                    Optional[MutOpaquePointer[MutUntrackedOrigin]],
-                    MutUntrackedOrigin,
+                    Optional[MutOpaquePointer[MutUnsafeUntrackedOrigin]],
+                    MutUnsafeUntrackedOrigin,
                 ]
             ]()
             _ = external_call["pthread_join", c_int](self._handle, null_ret)
@@ -110,14 +110,14 @@ def _w3_echo_mojn(var body: Mojn[EchoReq]) -> Mojn[EchoResp]:
 
 
 struct _ReadyWatchArgs(not Movable):
-    var ready_flag: MutPointer[Atomic[UInt8], MutUntrackedOrigin]
-    var bound_addr: MutPointer[SockAddr, MutUntrackedOrigin]
+    var ready_flag: MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin]
+    var bound_addr: MutPointer[SockAddr, MutUnsafeUntrackedOrigin]
     var ready_file: String
 
     def __init__(
         out self,
-        ready_flag: MutPointer[Atomic[UInt8], MutUntrackedOrigin],
-        bound_addr: MutPointer[SockAddr, MutUntrackedOrigin],
+        ready_flag: MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin],
+        bound_addr: MutPointer[SockAddr, MutUnsafeUntrackedOrigin],
         ready_file: String,
     ):
         self.ready_flag = ready_flag
@@ -126,8 +126,8 @@ struct _ReadyWatchArgs(not Movable):
 
 
 def _ready_watcher_entry(
-    opaque: MutOpaquePointer[MutUntrackedOrigin],
-) -> MutOpaquePointer[MutUntrackedOrigin]:
+    opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+) -> MutOpaquePointer[MutUnsafeUntrackedOrigin]:
     var arg = opaque.unsafe_bitcast[_ReadyWatchArgs]()
     while arg[].ready_flag[].load[ordering=Ordering.acquire]() == 0:
         sleep(0.002)
@@ -139,7 +139,7 @@ def _ready_watcher_entry(
         except:
             pass
     print("READY", port)
-    return MutOpaquePointer[MutUntrackedOrigin].unsafe_dangling()
+    return MutOpaquePointer[MutUnsafeUntrackedOrigin].unsafe_dangling()
 
 
 def _parse_int(s: String, default_val: Int) -> Int:
@@ -200,22 +200,26 @@ def main() raises:
         var bound_addr = SockAddr()
         var ready = Atomic[UInt8](0)
         var watch_arg = _ReadyWatchArgs(
-            Pointer(to=ready).unsafe_origin_cast[MutUntrackedOrigin](),
-            Pointer(to=bound_addr).unsafe_origin_cast[MutUntrackedOrigin](),
+            Pointer(to=ready).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+            Pointer(to=bound_addr).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ](),
             ready_file,
         )
         var th = _BenchThread.spawn(
             _ready_watcher_entry,
             Pointer(to=watch_arg)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin](),
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         )
         var bind_addr = SockAddr.loopback(UInt16(port))
         var ob = Optional(
-            Pointer(to=bound_addr).unsafe_origin_cast[MutUntrackedOrigin]()
+            Pointer(to=bound_addr).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
         )
         var rf = Optional(
-            Pointer(to=ready).unsafe_origin_cast[MutUntrackedOrigin]()
+            Pointer(to=ready).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         serve_on_runtime(
             rt[],

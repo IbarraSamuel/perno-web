@@ -33,6 +33,60 @@ from perno_web.router import App, AppMakeService, RouterService
 # ===-----------------------------------------------------------------------===#
 
 
+struct TlsReloadStats(
+    Copyable,
+    Defaultable,
+    Equatable,
+    Movable,
+    Send,
+    Sync,
+    TrivialRegisterPassable,
+    Writable,
+):
+    """Wait-free snapshot of `TlsReloadHandle` / `TlsAcceptor` reload and ticket-key state.
+    """
+
+    var reload_count: UInt64
+    var ticket_rotation_count: UInt64
+    var ticket_ring_total_keys: Int
+
+    @inline(.always)
+    def __init__(out self):
+        self.reload_count = UInt64(0)
+        self.ticket_rotation_count = UInt64(0)
+        self.ticket_ring_total_keys = 0
+
+    @inline(.always)
+    def __init__(
+        out self,
+        reload_count: UInt64,
+        ticket_rotation_count: UInt64,
+        ticket_ring_total_keys: Int,
+    ):
+        self.reload_count = reload_count
+        self.ticket_rotation_count = ticket_rotation_count
+        self.ticket_ring_total_keys = ticket_ring_total_keys
+
+    @inline(.always)
+    def __eq__(self, other: Self) -> Bool:
+        return (
+            self.reload_count == other.reload_count
+            and self.ticket_rotation_count == other.ticket_rotation_count
+            and self.ticket_ring_total_keys == other.ticket_ring_total_keys
+        )
+
+    def write_to(self, mut writer: Some[Writer]):
+        writer.write(
+            "TlsReloadStats(reload_count=",
+            self.reload_count,
+            ", ticket_rotation_count=",
+            self.ticket_rotation_count,
+            ", ticket_ring_total_keys=",
+            self.ticket_ring_total_keys,
+            ")",
+        )
+
+
 struct TlsReloadHandle(Copyable, Deinitable, Movable, Send, Sync):
     """Thread-safe (`Send + Sync + Copyable`) handle for live TLS hot-reload across running shards.
 
@@ -81,6 +135,31 @@ struct TlsReloadHandle(Copyable, Deinitable, Movable, Send, Sync):
     @inline(.always)
     def ticket_ring_total_keys(self) -> Int:
         return self._acceptor.ticket_ring_total_keys()
+
+    @inline(.always)
+    def reload_count(self) -> UInt64:
+        """Returns the number of committed live `reload()` swaps (wait-free)."""
+        return self._acceptor.reload_count()
+
+    @inline(.always)
+    def ticket_rotation_count(self) -> UInt64:
+        """Returns the number of committed ticket-key rotations (wait-free)."""
+        return self._acceptor.ticket_rotation_count()
+
+    @inline(.always)
+    def has_reloaded(self) -> Bool:
+        """Returns `True` if at least one live certificate/config reload has committed.
+        """
+        return self._acceptor.reload_count() > UInt64(0)
+
+    @inline(.always)
+    def stats(self) -> TlsReloadStats:
+        """Returns a wait-free `TlsReloadStats` introspection snapshot."""
+        return TlsReloadStats(
+            reload_count=self._acceptor.reload_count(),
+            ticket_rotation_count=self._acceptor.ticket_rotation_count(),
+            ticket_ring_total_keys=self._acceptor.ticket_ring_total_keys(),
+        )
 
 
 # ===-----------------------------------------------------------------------===#
@@ -142,8 +221,10 @@ def serve_on_runtime[
     mut make_svc: M,
     addr: SockAddr,
     config: ServerConfig = ServerConfig(),
-    on_bound: Optional[MutPointer[SockAddr, MutUntrackedOrigin]] = None,
-    ready_flag: Optional[MutPointer[Atomic[UInt8], MutUntrackedOrigin]] = None,
+    on_bound: Optional[MutPointer[SockAddr, MutUnsafeUntrackedOrigin]] = None,
+    ready_flag: Optional[
+        MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin]
+    ] = None,
     usable_stack_bytes: Int = HTTP_DEFAULT_FIBER_STACK_BYTES,
 ) raises:
     """Runs a `MakeService & Sync` across all P-core shards of `rt` with `WebUpgradeHandler`.
@@ -167,8 +248,10 @@ def serve_on_runtime[
     var app: App,
     addr: SockAddr,
     config: ServerConfig = ServerConfig(),
-    on_bound: Optional[MutPointer[SockAddr, MutUntrackedOrigin]] = None,
-    ready_flag: Optional[MutPointer[Atomic[UInt8], MutUntrackedOrigin]] = None,
+    on_bound: Optional[MutPointer[SockAddr, MutUnsafeUntrackedOrigin]] = None,
+    ready_flag: Optional[
+        MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin]
+    ] = None,
     usable_stack_bytes: Int = HTTP_DEFAULT_FIBER_STACK_BYTES,
 ) raises:
     """Runs `App` across all P-core shards of `rt`."""
@@ -196,8 +279,10 @@ def serve_on_runtime[
     var layer: L,
     addr: SockAddr,
     config: ServerConfig = ServerConfig(),
-    on_bound: Optional[MutPointer[SockAddr, MutUntrackedOrigin]] = None,
-    ready_flag: Optional[MutPointer[Atomic[UInt8], MutUntrackedOrigin]] = None,
+    on_bound: Optional[MutPointer[SockAddr, MutUnsafeUntrackedOrigin]] = None,
+    ready_flag: Optional[
+        MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin]
+    ] = None,
     usable_stack_bytes: Int = HTTP_DEFAULT_FIBER_STACK_BYTES,
 ) raises:
     """Runs `App` wrapped with a zero-vtable `Layer` stack (`layer_a | layer_b`) across all P-core shards of `rt`.
@@ -224,8 +309,10 @@ def serve_tls_on_runtime[
     addr: SockAddr,
     tls_acceptor: TlsAcceptor,
     var config: ServerConfig = ServerConfig(),
-    on_bound: Optional[MutPointer[SockAddr, MutUntrackedOrigin]] = None,
-    ready_flag: Optional[MutPointer[Atomic[UInt8], MutUntrackedOrigin]] = None,
+    on_bound: Optional[MutPointer[SockAddr, MutUnsafeUntrackedOrigin]] = None,
+    ready_flag: Optional[
+        MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin]
+    ] = None,
     usable_stack_bytes: Int = HTTP_DEFAULT_FIBER_STACK_BYTES,
 ) raises:
     """Runs HTTPS `App` across all P-core shards of `rt` while keeping `tls_acceptor` live-reloadable.
@@ -253,8 +340,10 @@ def serve_tls_on_runtime[
     addr: SockAddr,
     tls_acceptor: TlsAcceptor,
     var config: ServerConfig = ServerConfig(),
-    on_bound: Optional[MutPointer[SockAddr, MutUntrackedOrigin]] = None,
-    ready_flag: Optional[MutPointer[Atomic[UInt8], MutUntrackedOrigin]] = None,
+    on_bound: Optional[MutPointer[SockAddr, MutUnsafeUntrackedOrigin]] = None,
+    ready_flag: Optional[
+        MutPointer[Atomic[UInt8], MutUnsafeUntrackedOrigin]
+    ] = None,
     usable_stack_bytes: Int = HTTP_DEFAULT_FIBER_STACK_BYTES,
 ) raises:
     """Runs HTTPS `App` + `Layer` stack across all P-core shards of `rt` while keeping `tls_acceptor` live-reloadable.

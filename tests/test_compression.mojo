@@ -5,8 +5,8 @@ from std.testing import TestSuite, assert_equal, assert_false, assert_true
 
 from perno import FiberIo, StopToken, sim_run
 from perno.bytes import Bytes, BytesMut
-from perno.io.traits import EagerIo
-from perno.proactor import SimProactor
+from perno.spi import EagerIo
+from perno.spi import SimProactor
 from perno.service import Service
 from perno_http import (
     Body,

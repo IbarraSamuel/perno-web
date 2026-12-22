@@ -22,10 +22,10 @@ struct _BytesMutSink(ByteBufferSink, Movable):
     allocations (`alloc_spy == 0`).
     """
 
-    var _buf: MutPointer[BytesMut, MutUntrackedOrigin]
+    var _buf: MutPointer[BytesMut, MutUnsafeUntrackedOrigin]
 
     @inline(.always)
-    def __init__(out self, buf: MutPointer[BytesMut, MutUntrackedOrigin]):
+    def __init__(out self, buf: MutPointer[BytesMut, MutUnsafeUntrackedOrigin]):
         self._buf = buf
 
     @inline(.always)
@@ -33,12 +33,14 @@ struct _BytesMutSink(ByteBufferSink, Movable):
         _ = self._buf[].writable_spare_span(min_spare)
 
     @inline(.always)
-    def unsafe_spare_ptr(mut self) -> MutPointer[Byte, MutUntrackedOrigin]:
+    def unsafe_spare_ptr(
+        mut self,
+    ) -> MutPointer[Byte, MutUnsafeUntrackedOrigin]:
         return (
             self._buf[]
             .writable_spare_span(0)
             .unsafe_ptr()
-            .unsafe_origin_cast[MutUntrackedOrigin]()
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
 
     @inline(.always)
@@ -57,7 +59,7 @@ def write_mojn_to_bytes_mut[
     """Serializes `val` as compact RFC 8259 JSON directly into `buf` via generic `[S: ByteBufferSink]` dispatch.
     """
     var sink = _BytesMutSink(
-        Pointer(to=buf).unsafe_origin_cast[MutUntrackedOrigin]()
+        Pointer(to=buf).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     write_json_to_sink[T, _BytesMutSink](val, sink, initial_hint)
 
@@ -69,7 +71,7 @@ def write_mojn_pretty_to_bytes_mut[
     """Pretty-prints `val` as RFC 8259 JSON directly into `buf` via generic `[S: ByteBufferSink]` dispatch.
     """
     var sink = _BytesMutSink(
-        Pointer(to=buf).unsafe_origin_cast[MutUntrackedOrigin]()
+        Pointer(to=buf).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     write_json_pretty_to_sink[T, _BytesMutSink](val, sink, indent, initial_hint)
 
@@ -86,7 +88,7 @@ def write_mojn_schema_to_bytes_mut[
     """Emits an OpenAPI 3.1 / JSON Schema 2020-12 schema for `T` directly into `buf` via `ByteBufferSink`.
     """
     var sink = _BytesMutSink(
-        Pointer(to=buf).unsafe_origin_cast[MutUntrackedOrigin]()
+        Pointer(to=buf).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     write_json_schema[T, _BytesMutSink](
         sink,

@@ -5,9 +5,9 @@ from std.sys import size_of
 from std.testing import TestSuite, assert_equal, assert_false, assert_true
 
 from perno.bytes import Bytes
-from perno.core.stop import StopToken
-from perno.core.traits import Send, Sync
-from perno.io.traits import EagerIo
+from perno import StopToken
+from perno.spi import Send, Sync
+from perno.spi import EagerIo
 from perno.service import Service
 from perno_http import (
     Body,
@@ -35,6 +35,7 @@ from perno_web.extract import (
 from perno_web.json import Json
 from perno_web.middleware import BodyLimitLayer, SecurityHeadersLayer
 from perno_web.response import Html, with_status
+from perno_web.sse import Sse, SseEvent, SseSender
 from perno_web.router import (
     App,
     MethodFilter,
@@ -348,12 +349,12 @@ def test_four_extractor_handler() raises:
 
 
 struct _DropProbe(Copyable, Deinitable, Movable):
-    var counter: MutPointer[Int, MutUntrackedOrigin]
+    var counter: MutPointer[Int, MutUnsafeUntrackedOrigin]
     var tag: String
 
     def __init__(
         out self,
-        counter: MutPointer[Int, MutUntrackedOrigin],
+        counter: MutPointer[Int, MutUnsafeUntrackedOrigin],
         tag: String,
     ):
         self.counter = counter
@@ -372,7 +373,7 @@ struct _DropProbe(Copyable, Deinitable, Movable):
 
 
 def _build_stateful_sub(
-    drop_ptr: MutPointer[Int, MutUntrackedOrigin],
+    drop_ptr: MutPointer[Int, MutUnsafeUntrackedOrigin],
     route_pat: StaticString,
     tag: StaticString,
 ) raises -> Router:
@@ -389,7 +390,9 @@ def _build_stateful_sub(
 
 def test_nest_and_merge_owned_handler_boxes_no_double_free() raises:
     var drops = 0
-    var drop_ptr = Pointer(to=drops).unsafe_origin_cast[MutUntrackedOrigin]()
+    var drop_ptr = Pointer(to=drops).unsafe_origin_cast[
+        MutUnsafeUntrackedOrigin
+    ]()
 
     var sub1 = _build_stateful_sub(
         drop_ptr, "/info", "nested-stateful-payload-0123456789"
@@ -441,7 +444,7 @@ def test_shard_stream_tracker_refcount_lifetime() raises:
     ), "ShardStreamTracker must remain !Send"
 
     var holder: Optional[ShardStreamTracker] = None
-    var hptr = Pointer(to=holder).unsafe_origin_cast[MutUntrackedOrigin]()
+    var hptr = Pointer(to=holder).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
 
     def _capture_tracker(
         mut ctx: WebContext[WebIo],
@@ -969,6 +972,28 @@ def test_app_method_parity_and_test_client() raises:
     var r_any = cli.request(Method.PATCH, "/catch")
     r_any.assert_status(StatusCode.OK)
     assert_equal(r_any.text(), "any")
+
+
+def test_p2_test_client_async_sim_proactor_streaming() raises:
+    """Tests P2-14: `TestClient.get_sim` drives async fiber/streaming handlers (`Sse.spawn_ctx`) directly under `SimProactor`.
+    """
+
+    def _sse_handler(mut ctx: WebContext[WebIo]) raises -> Response:
+        def _prod(mut wio: WebIo, mut sender: SseSender) raises:
+            sender.send(wio, SseEvent().event("tick").data("one"))
+            sender.send(wio, SseEvent().event("tick").data("two"))
+
+        return Sse.spawn_ctx(ctx, _prod).into_response()
+
+    var app = App()
+    app.get_ctx("/events", _sse_handler)
+    var cli = TestClient.from_app(app^)
+
+    var resp = cli.get_sim("/events", seed=99)
+    resp.assert_status(StatusCode.OK)
+    var body_txt = resp.text()
+    assert_true("event: tick\ndata: one\n\n" in body_txt)
+    assert_true("event: tick\ndata: two\n\n" in body_txt)
 
 
 def main() raises:

@@ -68,13 +68,13 @@ struct JsonWriter(Deinitable, Movable):
     """Streaming RFC 8259 JSON writer writing directly into a `BytesMut` buffer.
     """
 
-    var _buf: MutPointer[BytesMut, MutUntrackedOrigin]
+    var _buf: MutPointer[BytesMut, MutUnsafeUntrackedOrigin]
     var _depth: Int
     var _comma_mask: UInt64
     var _comma_overflow: List[Bool]
 
     @inline(.always)
-    def __init__(out self, buf: MutPointer[BytesMut, MutUntrackedOrigin]):
+    def __init__(out self, buf: MutPointer[BytesMut, MutUnsafeUntrackedOrigin]):
         self._buf = buf
         self._depth = 0
         self._comma_mask = 0
@@ -326,21 +326,32 @@ def _is_json_ws(b: UInt8) -> Bool:
 
 
 @inline(.always)
-def _append_utf8_codepoint(mut dst: List[UInt8], cp: UInt32):
+def _append_utf8_codepoint_str(mut dst: String, cp: UInt32):
+    var buf = Array[UInt8, 4](fill=UInt8(0))
+    var n: Int
     if cp <= 0x7F:
-        dst.append(UInt8(cp))
+        buf[0] = UInt8(cp)
+        n = 1
     elif cp <= 0x7FF:
-        dst.append(UInt8(0xC0 | (cp >> 6)))
-        dst.append(UInt8(0x80 | (cp & 0x3F)))
+        buf[0] = UInt8(0xC0 | (cp >> 6))
+        buf[1] = UInt8(0x80 | (cp & 0x3F))
+        n = 2
     elif cp <= 0xFFFF:
-        dst.append(UInt8(0xE0 | (cp >> 12)))
-        dst.append(UInt8(0x80 | ((cp >> 6) & 0x3F)))
-        dst.append(UInt8(0x80 | (cp & 0x3F)))
+        buf[0] = UInt8(0xE0 | (cp >> 12))
+        buf[1] = UInt8(0x80 | ((cp >> 6) & 0x3F))
+        buf[2] = UInt8(0x80 | (cp & 0x3F))
+        n = 3
     else:
-        dst.append(UInt8(0xF0 | (cp >> 18)))
-        dst.append(UInt8(0x80 | ((cp >> 12) & 0x3F)))
-        dst.append(UInt8(0x80 | ((cp >> 6) & 0x3F)))
-        dst.append(UInt8(0x80 | (cp & 0x3F)))
+        buf[0] = UInt8(0xF0 | (cp >> 18))
+        buf[1] = UInt8(0x80 | ((cp >> 12) & 0x3F))
+        buf[2] = UInt8(0x80 | ((cp >> 6) & 0x3F))
+        buf[3] = UInt8(0x80 | (cp & 0x3F))
+        n = 4
+    dst.write(
+        StringSpan(
+            unsafe_from_utf8=Span(buf).unsafe_subspan(offset=0, length=n)
+        )
+    )
 
 
 struct JsonReader[origin: ImmOrigin](Movable):
@@ -548,32 +559,40 @@ struct JsonReader[origin: ImmOrigin](Movable):
         self, start: Int, end_quote: Int
     ) raises Rejection -> String:
         var cur = start
-        var out = List[UInt8](capacity=end_quote - start)
+        var out = String(capacity_bytes=end_quote - start)
         while cur < end_quote:
-            var b = self._data[cur]
-            if b != UInt8(ord("\\")):
-                out.append(b)
+            var chunk_start = cur
+            while cur < end_quote and self._data[cur] != UInt8(ord("\\")):
                 cur += 1
-                continue
+            if cur > chunk_start:
+                out.write(
+                    StringSpan(
+                        unsafe_from_utf8=self._data.unsafe_subspan(
+                            offset=chunk_start, length=cur - chunk_start
+                        )
+                    )
+                )
+            if cur >= end_quote:
+                break
             cur += 1
             var esc = self._data[cur]
             cur += 1
             if esc == UInt8(ord('"')):
-                out.append(UInt8(ord('"')))
+                out.write('"')
             elif esc == UInt8(ord("\\")):
-                out.append(UInt8(ord("\\")))
+                out.write("\\")
             elif esc == UInt8(ord("/")):
-                out.append(UInt8(ord("/")))
+                out.write("/")
             elif esc == UInt8(ord("b")):
-                out.append(0x08)
+                _append_utf8_codepoint_str(out, 0x08)
             elif esc == UInt8(ord("f")):
-                out.append(0x0C)
+                _append_utf8_codepoint_str(out, 0x0C)
             elif esc == UInt8(ord("n")):
-                out.append(0x0A)
+                out.write("\n")
             elif esc == UInt8(ord("r")):
-                out.append(0x0D)
+                out.write("\r")
             elif esc == UInt8(ord("t")):
-                out.append(0x09)
+                out.write("\t")
             elif esc == UInt8(ord("u")):
                 var cp = self._parse_u16_hex4_at(cur, end_quote)
                 if cp >= 0xD800 and cp <= 0xDBFF:
@@ -592,18 +611,18 @@ struct JsonReader[origin: ImmOrigin](Movable):
                             cur, "invalid low surrogate in json string"
                         )
                     var full = 0x10000 + ((cp - 0xD800) << 10) + (low - 0xDC00)
-                    _append_utf8_codepoint(out, full)
+                    _append_utf8_codepoint_str(out, full)
                 elif cp >= 0xDC00 and cp <= 0xDFFF:
                     raise self._err_at(
                         cur, "unexpected low surrogate in json string"
                     )
                 else:
-                    _append_utf8_codepoint(out, cp)
+                    _append_utf8_codepoint_str(out, cp)
             else:
                 raise self._err_at(
                     cur - 1, "invalid escape sequence in json string"
                 )
-        return String(unsafe_from_utf8=Span(out))
+        return out^
 
     def _validate_escaped_string(
         self, start: Int, end_quote: Int
@@ -1711,7 +1730,7 @@ struct Json[T: Deinitable & Movable](
     @inline(.always)
     def write_into_buf(self, mut buf: BytesMut):
         var w = JsonWriter(
-            Pointer(to=buf).unsafe_origin_cast[MutUntrackedOrigin]()
+            Pointer(to=buf).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
         )
         write_json_value(self.value, w)
 
@@ -1719,7 +1738,7 @@ struct Json[T: Deinitable & Movable](
         deinit self, mut pool: ResponseScratchPool
     ) -> Response:
         var slab = pool.acquire_slab(4096)
-        var w = JsonWriter(slab.unsafe_origin_cast[MutUntrackedOrigin]())
+        var w = JsonWriter(slab.unsafe_origin_cast[MutUnsafeUntrackedOrigin]())
         write_json_value(self.value, w)
         var n = len(slab[])
         var body_bytes = slab[].split_to(n).freeze()

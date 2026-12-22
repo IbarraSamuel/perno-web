@@ -33,6 +33,7 @@ from perno.spi import (
     secure_zero,
 )
 from perno_http import HeaderId, HttpError, Request, Response
+from perno_web._fmt import append_hex_bytes
 from perno_web._crypto import (
     SecretKey32,
     base64url_decode,
@@ -897,7 +898,7 @@ struct _InMemorySessionStoreInner(Defaultable, Deinitable, not Movable):
     var active_buckets: Int
     var hash_k0: UInt64
     var hash_k1: UInt64
-    var shards: MutPointer[_MemSessionShard, MutUntrackedOrigin]
+    var shards: MutPointer[_MemSessionShard, MutUnsafeUntrackedOrigin]
 
     def __init__(out self):
         self.refcount = Atomic[Int](1)
@@ -943,7 +944,7 @@ struct InMemorySessionStore(SessionStore):
     """Thread-safe (`Send + Sync`), TSan-clean sharded in-memory `SessionStore` with O(1) hash+LRU and seeded hashing.
     """
 
-    var _ptr: MutPointer[_InMemorySessionStoreInner, MutUntrackedOrigin]
+    var _ptr: MutPointer[_InMemorySessionStoreInner, MutUnsafeUntrackedOrigin]
 
     def __init__(
         out self,
@@ -1255,6 +1256,18 @@ struct SessionConfig(Copyable, Deinitable, Movable, Send, Sync):
         self.max_session_bytes = copy.max_session_bytes
         self.key_ring = copy.key_ring.copy()
 
+    def validate(self) raises WebError:
+        """Validates RFC 6265 cookie prefix and attribute invariants eagerly."""
+        _ = Cookie.create(
+            self.cookie_name,
+            "v",
+            http_only=self.http_only,
+            secure=self.secure,
+            same_site=Optional(self.same_site),
+            path=Optional(self.path),
+            domain=self.domain.copy(),
+        )
+
 
 def _generate_session_id[I: Io](mut io: I) raises WebError -> String:
     """Generates a 128-bit cryptographic random hex session ID via `io.io_fill_random`.
@@ -1264,13 +1277,8 @@ def _generate_session_id[I: Io](mut io: I) raises WebError -> String:
         io.io_fill_random(Span(raw))
     except err:
         raise WebError.from_io_error(err, "failed to generate session id")
-    comptime HEX = "0123456789abcdef"
-    var hb = HEX.as_bytes()
     var out = List[UInt8](capacity=32)
-    for i in range(16):
-        var b = Int(raw[i])
-        out.append(hb[(b >> 4) & 0xF])
-        out.append(hb[b & 0xF])
+    append_hex_bytes(Span(raw), out)
     secure_zero(Span(raw))
     return String(unsafe_from_utf8=Span(out))
 
@@ -1392,11 +1400,8 @@ struct SessionService[Store: SessionStore, S: Service](
         # Commit session mutations / regeneration / destruction.
         ref st = session._inner[]
         if st.destroyed:
-            if case .some(ref old_id) = loaded_id:
-                try:
-                    self._store.delete(io, old_id, tok)
-                except:
-                    pass
+            # Validate & format the removal cookie BEFORE mutating the store.
+            var rm_hdr: String
             try:
                 var rm = Cookie.removal(
                     self._config.cookie_name,
@@ -1406,38 +1411,31 @@ struct SessionService[Store: SessionStore, S: Service](
                     http_only=self._config.http_only,
                     same_site=Optional(self._config.same_site),
                 )
-                var hdr_val = rm.format_set_cookie()
-                resp.headers.append(
-                    HeaderId.SET_COOKIE,
-                    Bytes.copy_from(hdr_val.as_bytes()),
-                )
-            except:
-                pass
-        elif st.modified:
-            var need_new_id = st.regenerate or not Bool(loaded_id)
-            var commit_id: String
-            if need_new_id:
-                if case .some(ref old_id) = loaded_id:
-                    try:
-                        self._store.delete(io, old_id, tok)
-                    except:
-                        pass
+                rm_hdr = rm.format_set_cookie()
+            except err:
+                raise err.to_http_error()
+            if case .some(ref old_id) = loaded_id:
                 try:
-                    commit_id = _generate_session_id(io)
-                except err:
-                    raise err.to_http_error()
-                st.id = Optional(commit_id)
-            else:
-                commit_id = loaded_id.value()
-
+                    self._store.delete(io, old_id, tok)
+                except:
+                    pass
+            resp.headers.append(
+                HeaderId.SET_COOKIE,
+                Bytes.copy_from(rm_hdr.as_bytes()),
+            )
+        elif st.modified:
+            # Validate SessionConfig cookie constraints BEFORE touching the store.
             try:
-                self._store.save(io, commit_id, st.data, self._config.ttl, tok)
+                self._config.validate()
             except err:
                 raise err.to_http_error()
 
+            var need_new_id = st.regenerate or not Bool(loaded_id)
+            var commit_id: String
+            var new_cookie_hdr = Optional[String](None)
             if need_new_id:
-                var hdr_val: String
                 try:
+                    commit_id = _generate_session_id(io)
                     var wire_val = self._format_cookie_value(commit_id)
                     var c = Cookie.create(
                         self._config.cookie_name,
@@ -1454,9 +1452,26 @@ struct SessionService[Store: SessionStore, S: Service](
                             )
                         ),
                     )
-                    hdr_val = c.format_set_cookie()
+                    new_cookie_hdr = Optional(c.format_set_cookie())
                 except err:
                     raise err.to_http_error()
+            else:
+                commit_id = loaded_id.value()
+
+            if need_new_id:
+                if case .some(ref old_id) = loaded_id:
+                    try:
+                        self._store.delete(io, old_id, tok)
+                    except:
+                        pass
+                st.id = Optional(commit_id)
+
+            try:
+                self._store.save(io, commit_id, st.data, self._config.ttl, tok)
+            except err:
+                raise err.to_http_error()
+
+            if case .some(ref hdr_val) = new_cookie_hdr:
                 resp.headers.append(
                     HeaderId.SET_COOKIE,
                     Bytes.copy_from(hdr_val.as_bytes()),

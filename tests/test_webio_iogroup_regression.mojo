@@ -19,8 +19,8 @@ from perno import (
     sim_run,
 )
 from perno.bytes import BytesMut
-from perno.io.traits import Io, IoGroup
-from perno.proactor import SimProactor
+from perno.spi import Io, IoGroup
+from perno.spi import SimProactor
 from perno.service import Service
 from perno_http import DateCache, Response, ServerConfig
 from perno_web import (
@@ -69,7 +69,7 @@ def test_webio_iogroup_spawn_raw_and_custom_stack() raises:
 
 @fieldwise_init
 struct _WsWriteHalfArg(Deinitable, Movable):
-    var whp: MutPointer[WsWriteHalf, MutUntrackedOrigin]
+    var whp: MutPointer[WsWriteHalf, MutUnsafeUntrackedOrigin]
     var tok: StopToken
 
 
@@ -87,7 +87,7 @@ def _ws_iogroup_split_handler(var ws: WebSocketUpgrade) -> Response:
         var wh_box = List[WsWriteHalf]()
         wh_box.append(wh^)
         var wh_ptr = Pointer(to=wh_box[0]).unsafe_origin_cast[
-            MutUntrackedOrigin
+            MutUnsafeUntrackedOrigin
         ]()
         var stop_src = StopSource()
         var tok = stop_src.token()
@@ -116,15 +116,15 @@ def _ws_iogroup_split_handler(var ws: WebSocketUpgrade) -> Response:
 
 struct _RegSrvArg[S: Service & Copyable & Deinitable](Deinitable, Movable):
     var listener: TcpListener
-    var svc: MutPointer[Self.S, MutUntrackedOrigin]
-    var dc: MutPointer[DateCache, MutUntrackedOrigin]
+    var svc: MutPointer[Self.S, MutUnsafeUntrackedOrigin]
+    var dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin]
     var tok: StopToken
 
     def __init__(
         out self,
         var listener: TcpListener,
-        svc: MutPointer[Self.S, MutUntrackedOrigin],
-        dc: MutPointer[DateCache, MutUntrackedOrigin],
+        svc: MutPointer[Self.S, MutUnsafeUntrackedOrigin],
+        dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin],
         tok: StopToken,
     ):
         self.listener = listener^
@@ -169,8 +169,8 @@ def test_websocket_into_split_iogroup_full_duplex() raises:
             io,
             _RegSrvArg(
                 l^,
-                Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=svc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 tok,
             ),
             _reg_srv_entry[RouterService],

@@ -24,10 +24,10 @@ from std.memory import (
 )
 from perno import LocalRc, SockAddr, StopToken
 from perno.bytes import Bytes, BytesMut
-from perno.io import CidrRange
 from perno.resilience import GcraRateLimiter, RateLimitDecision, TokenBucket
 from perno.service import Layer, Service
 from perno.spi import (
+    CidrRange,
     Io,
     Send,
     Sync,
@@ -556,46 +556,36 @@ struct TrustedProxyLayer(Copyable, Deinitable, Layer, Movable, Send, Sync):
 # ===-----------------------------------------------------------------------===#
 
 
-@fieldwise_init
-struct RateLimitAlgorithm(
-    Copyable,
-    Defaultable,
-    Equatable,
-    Movable,
-    Send,
-    Sync,
-    TrivialRegisterPassable,
-):
-    var code: UInt8
+enum RateLimitAlgorithm(Defaultable, Send, Sync, Writable):
+    """Rate-limiting algorithm selection (`GCRA` or `TOKEN_BUCKET`)."""
 
-    comptime GCRA = Self(0)
-    comptime TOKEN_BUCKET = Self(1)
+    case gcra
+    case token_bucket
+
+    comptime GCRA = Self.gcra
+    comptime TOKEN_BUCKET = Self.token_bucket
 
     @inline(.always)
     def __init__(out self):
-        self.code = 0
+        self = Self.gcra
 
 
-@fieldwise_init
-struct RateLimitKeyKind(
-    Copyable,
-    Defaultable,
-    Equatable,
-    Movable,
-    Send,
-    Sync,
-    TrivialRegisterPassable,
-):
-    var code: UInt8
+enum RateLimitKeyKind(Defaultable, Send, Sync, Writable):
+    """Key extraction mode for `RateLimitLayer`."""
 
-    comptime CLIENT_IP = Self(0)
-    comptime GLOBAL = Self(1)
-    comptime HEADER = Self(2)
-    comptime PATH_AND_IP = Self(3)
+    case client_ip
+    case global_
+    case header
+    case path_and_ip
+
+    comptime CLIENT_IP = Self.client_ip
+    comptime GLOBAL = Self.global_
+    comptime HEADER = Self.header
+    comptime PATH_AND_IP = Self.path_and_ip
 
     @inline(.always)
     def __init__(out self):
-        self.code = 0
+        self = Self.client_ip
 
 
 struct RateLimitConfig(Copyable, Deinitable, Movable, Send, Sync):
@@ -766,7 +756,7 @@ struct _RateLimitTable(Deinitable, not Movable):
     """Pre-allocated fixed-capacity open-addressed LRU rate-limit table (`alloc_spy == 0`).
     """
 
-    var slots: MutPointer[_RateLimitSlot, MutUntrackedOrigin]
+    var slots: MutPointer[_RateLimitSlot, MutUnsafeUntrackedOrigin]
     var cap: Int
     var mask: UInt64
     var seq: UInt64
@@ -888,7 +878,7 @@ struct _SharedRateLimitStoreInner(Deinitable, not Movable):
     var num_tables: Int
     var stripe_k0: UInt64
     var stripe_k1: UInt64
-    var tables: MutPointer[_RateLimitTable, MutUntrackedOrigin]
+    var tables: MutPointer[_RateLimitTable, MutUnsafeUntrackedOrigin]
 
     def __init__(
         out self,
@@ -938,7 +928,7 @@ struct _SharedRateLimitStore(Copyable, Deinitable, Movable, Send, Sync):
     """Thread-safe (`Send + Sync`) striped rate-limit store with per-stripe spinlocks and seeded hashing.
     """
 
-    var _ptr: MutPointer[_SharedRateLimitStoreInner, MutUntrackedOrigin]
+    var _ptr: MutPointer[_SharedRateLimitStoreInner, MutUnsafeUntrackedOrigin]
 
     def __init__(
         out self,
@@ -1016,7 +1006,7 @@ struct _LocalRateLimitStore(Copyable, Deinitable, Movable):
     """Shard-local (`!Send`) lock-free rate-limit table handle with non-atomic refcounting.
     """
 
-    var _ptr: MutPointer[_LocalRateLimitStoreInner, MutUntrackedOrigin]
+    var _ptr: MutPointer[_LocalRateLimitStoreInner, MutUnsafeUntrackedOrigin]
 
     def __init__(
         out self,
@@ -1550,7 +1540,7 @@ struct CsrfConfig(Copyable, Deinitable, Movable, Send, Sync):
         out self,
         master_secret: Span[UInt8, _],
         *,
-        var cookie_name: String = String("__Host-csrf"),
+        var cookie_name: String = String(),
         var header_name: String = String("x-csrf-token"),
         var form_field_name: String = String("_csrf"),
         var path: String = String("/"),
@@ -1560,14 +1550,19 @@ struct CsrfConfig(Copyable, Deinitable, Movable, Send, Sync):
         allow_form_body: Bool = False,
         form_max_bytes: Int = CSRF_DEFAULT_FORM_MAX_BYTES,
         emit_response_header: Bool = True,
-    ):
+    ) raises WebError:
         var empty_salt = Span[UInt8, ImmStaticOrigin]()
         self._csrf_key = SecretKey32(
             hkdf_derive_key32(
                 master_secret, empty_salt, _CSRF_HKDF_INFO.as_bytes()
             )
         )
-        self.cookie_name = cookie_name^
+        if cookie_name.byte_length() == 0:
+            self.cookie_name = String("__Host-csrf") if secure else String(
+                "csrf"
+            )
+        else:
+            self.cookie_name = cookie_name^
         self.header_name = header_name^
         self.form_field_name = form_field_name^
         self.path = path^
@@ -1580,6 +1575,18 @@ struct CsrfConfig(Copyable, Deinitable, Movable, Send, Sync):
             > 0 else CSRF_DEFAULT_FORM_MAX_BYTES
         )
         self.emit_response_header = emit_response_header
+        self.validate()
+
+    def validate(self) raises WebError:
+        """Validates RFC 6265 cookie prefix and attribute invariants eagerly."""
+        _ = Cookie.create(
+            self.cookie_name,
+            "v",
+            http_only=True,
+            secure=self.secure,
+            same_site=Optional(self.same_site),
+            path=Optional(self.path),
+        )
 
     def __init__(out self, *, copy: Self):
         self._csrf_key = copy._csrf_key.copy()
@@ -1778,6 +1785,7 @@ struct CsrfService[S: Service](
                 self._config.cookie_name.as_bytes(),
                 Span(active_secret),
             )
+            var hdr_val: String
             try:
                 var c = Cookie.create(
                     self._config.cookie_name,
@@ -1787,12 +1795,13 @@ struct CsrfService[S: Service](
                     same_site=Optional(self._config.same_site),
                     path=Optional(self._config.path),
                 )
-                var hdr_val = c.format_set_cookie()
-                resp.headers.append(
-                    HeaderId.SET_COOKIE, Bytes.copy_from(hdr_val.as_bytes())
-                )
-            except:
-                pass
+                hdr_val = c.format_set_cookie()
+            except err:
+                secure_zero(Span(active_secret))
+                raise err.to_http_error()
+            resp.headers.append(
+                HeaderId.SET_COOKIE, Bytes.copy_from(hdr_val.as_bytes())
+            )
 
         if self._config.emit_response_header:
             resp.headers.append_validated(

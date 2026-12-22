@@ -5,10 +5,10 @@ from std.testing import TestSuite, assert_equal, assert_false, assert_true
 
 from perno import FiberIo, StopToken, sim_run
 from perno.bytes import Bytes, BytesMut
-from perno.io.traits import EagerIo
-from perno.proactor import SimProactor
+from perno.spi import EagerIo
+from perno.spi import SimProactor
 from perno.service import Service
-from perno.spi import create_dir, read_dir, remove_file
+from perno.spi import File, OpenOptions, create_dir, read_dir, remove_file
 from perno_http import (
     Body,
     BodyStream,
@@ -557,6 +557,174 @@ def test_multipart_disk_spool_sim_proactor_strict_fds() raises:
         return True
 
     var res = sim_run(_entry, seed=501, strict_fds=True)
+    assert_true(res.value)
+    assert_true(res.zero_leaks)
+
+
+@fieldwise_init
+struct _NonDefaultForm(Deinitable, Movable):
+    """Non-Defaultable DTO verifying P2-19d `MaybeUninit[T]` Form[T] extraction.
+    """
+
+    var title: String
+    var count: Int
+    var tag: Optional[String]
+    var labels: List[String]
+
+
+def test_p2_non_defaultable_form_and_partial_cleanup() raises:
+    """Tests P2-19d: `Form[T]` works on non-`Defaultable` structs and cleans up partial fields on error.
+    """
+    var ok = Form[_NonDefaultForm].from_bytes(
+        "title=hello+world&count=7&labels=a&labels=b".as_bytes()
+    )
+    assert_equal(ok.value.title, "hello world")
+    assert_equal(ok.value.count, 7)
+    assert_false(Bool(ok.value.tag))
+    assert_equal(len(ok.value.labels), 2)
+    assert_equal(ok.value.labels[1], "b")
+
+    # Duplicate key overwrite + optional present
+    var ok2 = Form[_NonDefaultForm].from_bytes(
+        "title=first&title=second&count=3&tag=v1".as_bytes()
+    )
+    assert_equal(ok2.value.title, "second")
+    assert_equal(ok2.value.tag.value(), "v1")
+    assert_equal(len(ok2.value.labels), 0)
+
+    # Error after partial initialization (title initialized, count invalid) -> leak-free!
+    var bad = False
+    try:
+        _ = Form[_NonDefaultForm].from_bytes(
+            "title=partial&count=notanint".as_bytes()
+        )
+    except rej:
+        bad = rej.code == WebErrorCode.INVALID_FORM
+    assert_true(bad)
+
+
+def test_p2_spool_file_error_orphan_cleanup_and_persist_to_overwrite() raises:
+    """Tests P2-12 & P2-20d: `SpoolFile` cleans up orphaned temp files on handler error/drop and enforces consistent `persist_to` overwrite semantics.
+    """
+
+    def _entry(mut io: FiberIo[SimProactor]) raises -> Bool:
+        create_dir(io, "/spool_orphan")
+        create_dir(io, "/persist_dst")
+
+        var wire = BytesMut()
+        wire.extend(
+            '--ORPH\r\nContent-Disposition: form-data; name="doc";'
+            ' filename="big.bin"\r\n\r\n'.as_bytes()
+        )
+        for _ in range(96):
+            wire.push(UInt8(ord("Q")))
+        wire.extend("\r\n--ORPH--\r\n".as_bytes())
+        var raw_wire = wire^.freeze()
+
+        var cfg = MultipartConfig(
+            disk_spool_threshold=16,
+            spool_dir=Optional(String("/spool_orphan")),
+            max_disk_bytes=4096,
+            max_open_spool_files=4,
+        )
+
+        # 1. Handler extracts spooled UploadedFile and raises WITHOUT calling async_cleanup(io)
+        def _failing_upload_handler(
+            mut io_in: FiberIo[SimProactor],
+            body_bytes: Bytes,
+            c: MultipartConfig,
+        ) raises:
+            var req = Request(
+                Method.POST,
+                Uri.parse(Bytes.from_static("/upload")),
+                body=Body.full(body_bytes.copy()),
+            )
+            req.headers.append(
+                HeaderId.CONTENT_TYPE, "multipart/form-data; boundary=ORPH"
+            )
+            var parts, body = RequestParts.from_request(req^)
+            var mp = Multipart.from_request_with_config(io_in, parts, body^, c)
+            var files = mp.collect_files()
+            assert_equal(len(files), 1)
+            assert_true(files[0].is_spooled())
+            # Deliberately raise without calling files[0].async_cleanup(io_in)!
+            raise Rejection.bad_request("handler aborted after spool")
+
+        var handler_errored = False
+        try:
+            _failing_upload_handler(io, raw_wire, cfg)
+        except:
+            handler_errored = True
+        assert_true(handler_errored)
+        # Orphan temp file MUST be unlinked and FDs closed!
+        assert_equal(len(read_dir(io, "/spool_orphan")), 0)
+
+        # 2. Consistent persist_to(..., overwrite=False/True) on BOTH same-FS rename AND dirfd-only copy fallback
+        var existing_path = String("/persist_dst/target.bin")
+        var f_ex = File.open_async(
+            io, existing_path, OpenOptions.write_create().with_mode(0o600)
+        )
+        _ = f_ex.write_all_at(io, Int64(0), "OLD".as_bytes())
+        f_ex^.close(io)
+
+        # 2a. Same-FS rename path: overwrite=False MUST fail (consistent with cross-FS!)
+        var req_a = Request(
+            Method.POST,
+            Uri.parse(Bytes.from_static("/upload")),
+            body=Body.full(raw_wire.copy()),
+        )
+        req_a.headers.append(
+            HeaderId.CONTENT_TYPE, "multipart/form-data; boundary=ORPH"
+        )
+        var pa, ba = RequestParts.from_request(req_a^)
+        var mp_a = Multipart.from_request_with_config(io, pa, ba^, cfg)
+        var fa = mp_a.collect_files()
+        var blocked_same_fs = False
+        try:
+            fa[0].persist_to(io, existing_path)
+        except:
+            blocked_same_fs = True
+        assert_true(blocked_same_fs)
+        # overwrite=True succeeds and replaces destination
+        fa[0].persist_to(io, existing_path, overwrite=True)
+        assert_equal(len(read_dir(io, "/spool_orphan")), 0)
+
+        # 2b. Dirfd-only fallback (no spool_dir -> forces cross-FS copy path):
+        #     overwrite=False MUST fail, overwrite=True MUST succeed!
+        var dir_f = File.open_dir(io, "/spool_orphan", no_follow=True)
+        var cfg_dirfd = MultipartConfig(
+            disk_spool_threshold=16,
+            spool_dir=None,
+            spool_dirfd=dir_f.fd,
+            max_disk_bytes=4096,
+            max_open_spool_files=4,
+        )
+        var req_b = Request(
+            Method.POST,
+            Uri.parse(Bytes.from_static("/upload")),
+            body=Body.full(raw_wire.copy()),
+        )
+        req_b.headers.append(
+            HeaderId.CONTENT_TYPE, "multipart/form-data; boundary=ORPH"
+        )
+        var pb, bb = RequestParts.from_request(req_b^)
+        var mp_b = Multipart.from_request_with_config(io, pb, bb^, cfg_dirfd)
+        var fb = mp_b.collect_files()
+        var blocked_copy = False
+        try:
+            fb[0].persist_to(io, existing_path)
+        except:
+            blocked_copy = True
+        assert_true(blocked_copy)
+        fb[0].persist_to(io, existing_path, overwrite=True)
+        dir_f^.close(io)
+        assert_equal(len(read_dir(io, "/spool_orphan")), 0)
+
+        # Clean up target file
+        remove_file(io, existing_path)
+        return True
+
+    var res = sim_run(_entry, seed=502, strict_fds=True)
     assert_true(res.value)
     assert_true(res.zero_leaks)
 

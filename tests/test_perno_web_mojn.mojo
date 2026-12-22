@@ -43,9 +43,9 @@ from perno import (
     sim_run,
 )
 from perno.bytes import Bytes, BytesMut
-from perno.core.traits import Send
-from perno.io.traits import EagerIo, Io, IoGroup
-from perno.proactor import SimProactor
+from perno.spi import Send
+from perno.spi import EagerIo, Io, IoGroup
+from perno.spi import SimProactor
 from perno.sched import RuntimeApp
 from perno.service import Service
 from perno.spi import Proactor, Runtime, with_default_runtime
@@ -87,11 +87,13 @@ from perno_web.auth import (
 from perno_web.openapi import OpenApiBuilder, OpenApiInfo
 from perno_web.spi import (
     ResponseScratchPool,
+    SchemaRegistry,
     TestClient,
     WebIo,
     WebLimitsConfig,
     serve_listener,
 )
+from perno_web_mojn.schema import register_mojn_schema
 from perno_web_mojn import (
     CaseStyle,
     JsonBytes,
@@ -779,15 +781,15 @@ def test_limits_content_type_and_rejection_status_mapping() raises:
 
 struct _SrvArg[S: Service & Copyable & Deinitable](Deinitable, Movable):
     var listener: TcpListener
-    var svc: MutPointer[Self.S, MutUntrackedOrigin]
-    var dc: MutPointer[DateCache, MutUntrackedOrigin]
+    var svc: MutPointer[Self.S, MutUnsafeUntrackedOrigin]
+    var dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin]
     var tok: StopToken
 
     def __init__(
         out self,
         var listener: TcpListener,
-        svc: MutPointer[Self.S, MutUntrackedOrigin],
-        dc: MutPointer[DateCache, MutUntrackedOrigin],
+        svc: MutPointer[Self.S, MutUnsafeUntrackedOrigin],
+        dc: MutPointer[DateCache, MutUnsafeUntrackedOrigin],
         tok: StopToken,
     ):
         self.listener = listener^
@@ -838,8 +840,8 @@ def test_sim_proactor_dst_deterministic_hash_seed() raises:
             io,
             _SrvArg(
                 listener^,
-                Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
-                Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+                Pointer(to=svc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
+                Pointer(to=dc).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
                 tok,
             ),
             _srv_entry[SimProactor, type_of(svc)],
@@ -934,9 +936,11 @@ def test_sim_proactor_dst_deterministic_hash_seed() raises:
 
 struct _LoopbackAllocApp(RuntimeApp):
     comptime Result = Bool
-    var spy_ptr: MutPointer[AllocSpy, MutUntrackedOrigin]
+    var spy_ptr: MutPointer[AllocSpy, MutUnsafeUntrackedOrigin]
 
-    def __init__(out self, spy_ptr: MutPointer[AllocSpy, MutUntrackedOrigin]):
+    def __init__(
+        out self, spy_ptr: MutPointer[AllocSpy, MutUnsafeUntrackedOrigin]
+    ):
         self.spy_ptr = spy_ptr
 
     def run[P: Proactor](mut self, mut rt: Runtime[P]) raises -> Bool:
@@ -961,8 +965,12 @@ struct _LoopbackAllocApp(RuntimeApp):
                 io,
                 _SrvArg(
                     listener^,
-                    Pointer(to=svc).unsafe_origin_cast[MutUntrackedOrigin](),
-                    Pointer(to=dc).unsafe_origin_cast[MutUntrackedOrigin](),
+                    Pointer(to=svc).unsafe_origin_cast[
+                        MutUnsafeUntrackedOrigin
+                    ](),
+                    Pointer(to=dc).unsafe_origin_cast[
+                        MutUnsafeUntrackedOrigin
+                    ](),
                     tok,
                 ),
                 _srv_entry[P, type_of(svc)],
@@ -1127,7 +1135,7 @@ def test_alloc_spy_zero_alloc_steady_state() raises:
 
     # Live loopback HTTP/1.1 keep-alive routed Mojn[T] zero-alloc verification
     var app = _LoopbackAllocApp(
-        Pointer(to=spy).unsafe_origin_cast[MutUntrackedOrigin]()
+        Pointer(to=spy).unsafe_origin_cast[MutUnsafeUntrackedOrigin]()
     )
     assert_true(with_default_runtime(app, RuntimeConfig(num_p_shards=1)))
 
@@ -1147,8 +1155,8 @@ struct _TsanWorkerArg(not Movable):
 
 
 def _tsan_worker_entry(
-    arg_opaque: MutOpaquePointer[MutUntrackedOrigin],
-) -> MutOpaquePointer[MutUntrackedOrigin]:
+    arg_opaque: MutOpaquePointer[MutUnsafeUntrackedOrigin],
+) -> MutOpaquePointer[MutUnsafeUntrackedOrigin]:
     var arg = arg_opaque.unsafe_bitcast[_TsanWorkerArg]()
     var io = EagerIo()
     var pool = ResponseScratchPool()
@@ -1186,7 +1194,7 @@ def _tsan_worker_entry(
     except:
         pass
     _ = pool^
-    return MutOpaquePointer[MutUntrackedOrigin].unsafe_dangling()
+    return MutOpaquePointer[MutUnsafeUntrackedOrigin].unsafe_dangling()
 
 
 def test_multithreaded_tsan_concurrent_requests() raises:
@@ -1198,25 +1206,25 @@ def test_multithreaded_tsan_concurrent_requests() raises:
         _tsan_worker_entry,
         Pointer(to=a0)
         .unsafe_bitcast[NoneType]()
-        .unsafe_origin_cast[MutUntrackedOrigin](),
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
     )
     var t1 = Thread.spawn(
         _tsan_worker_entry,
         Pointer(to=a1)
         .unsafe_bitcast[NoneType]()
-        .unsafe_origin_cast[MutUntrackedOrigin](),
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
     )
     var t2 = Thread.spawn(
         _tsan_worker_entry,
         Pointer(to=a2)
         .unsafe_bitcast[NoneType]()
-        .unsafe_origin_cast[MutUntrackedOrigin](),
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
     )
     var t3 = Thread.spawn(
         _tsan_worker_entry,
         Pointer(to=a3)
         .unsafe_bitcast[NoneType]()
-        .unsafe_origin_cast[MutUntrackedOrigin](),
+        .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
     )
     _ = t0.join()
     _ = t1.join()
@@ -2035,7 +2043,7 @@ def test_mojn_jwt_claims_oneof_aud_and_json_attr() raises:
     assert_true(decoded_ed.aud.isa[List[String]]())
 
 
-def _noop_mojn_state_drop(p: MutOpaquePointer[MutUntrackedOrigin]):
+def _noop_mojn_state_drop(p: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
     _ = p
 
 
@@ -2190,7 +2198,7 @@ def test_mojn_jwt_claims_layered_routes_and_fail_closed() raises:
         _TypeStateSlot(
             Pointer(to=ring2)
             .unsafe_bitcast[NoneType]()
-            .unsafe_origin_cast[MutUntrackedOrigin](),
+            .unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
             thash,
             tname,
             _noop_mojn_state_drop,
@@ -2206,7 +2214,7 @@ def test_mojn_jwt_claims_layered_routes_and_fail_closed() raises:
     parts_no_io._app_states = Optional(
         Pointer(to=slots)
         .unsafe_mut_cast[False]()
-        .unsafe_origin_cast[ImmUntrackedOrigin]()
+        .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
     )
     var fail_closed = False
     var fail_status = StatusCode.OK
@@ -2222,6 +2230,21 @@ def test_mojn_jwt_claims_layered_routes_and_fail_closed() raises:
     assert_equal(fail_code, WebErrorCode.INTERNAL)
     _ = slots^
     _ = ring2^
+
+
+def test_p2_mojn_schema_collision_disambiguation() raises:
+    """Tests P2-17: `register_mojn_schema` disambiguates colliding short struct names via `SchemaRegistry.resolve_component_key`.
+    """
+    var reg = SchemaRegistry()
+    # Pre-register a distinct module's type sharing the same short name `_OidcMojnClaims`
+    var foreign_key = reg.resolve_component_key("other_mod._OidcMojnClaims")
+    _ = reg.register_component_schema(
+        StringSpan(foreign_key), '{"type":"object"}'.as_bytes()
+    )
+    var ref_str = register_mojn_schema[_OidcMojnClaims](reg)
+    assert_equal(foreign_key, "_OidcMojnClaims")
+    assert_true(ref_str != '{"$ref":"#/components/schemas/_OidcMojnClaims"}')
+    assert_equal(reg.schema_count(), 2)
 
 
 def main() raises:

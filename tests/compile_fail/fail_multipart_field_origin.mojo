@@ -1,6 +1,6 @@
 """Compile-fail fixture: moving `Multipart` while a `MultipartField` borrows it must fail."""
 
-from perno.io.traits import EagerIo
+from perno.spi import EagerIo
 from perno_http.headers import HeaderId
 from perno_http.request import Request
 from perno_web.extract import RequestParts

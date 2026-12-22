@@ -254,7 +254,7 @@ struct WebContext[I: Io = WebIo](Deinitable, Movable):
     """Ergonomic request context combining `I: Io`, `RequestParts`, `Body`, and pooled response helpers.
     """
 
-    var _io: MutPointer[Self.I, MutUntrackedOrigin]
+    var _io: MutPointer[Self.I, MutUnsafeUntrackedOrigin]
     var parts: RequestParts
     var _body: Body
     var _body_consumed: Bool
@@ -264,7 +264,7 @@ struct WebContext[I: Io = WebIo](Deinitable, Movable):
     @inline(.always)
     def __init__(
         out self,
-        io: MutPointer[Self.I, MutUntrackedOrigin],
+        io: MutPointer[Self.I, MutUnsafeUntrackedOrigin],
         var parts: RequestParts,
         var body: Body,
         stop_token: StopToken,
@@ -298,13 +298,13 @@ struct WebContext[I: Io = WebIo](Deinitable, Movable):
     @inline(.always)
     def scratch_pool(
         self,
-    ) -> Optional[MutPointer[ResponseScratchPool, MutUntrackedOrigin]]:
+    ) -> Optional[MutPointer[ResponseScratchPool, MutUnsafeUntrackedOrigin]]:
         return self.parts._scratch
 
     @inline(.always)
     def stream_tracker(
         self,
-    ) -> Optional[MutPointer[ShardStreamTracker, MutUntrackedOrigin]]:
+    ) -> Optional[MutPointer[ShardStreamTracker, MutUnsafeUntrackedOrigin]]:
         return self.parts._stream_tracker
 
     @inline(.always)
@@ -956,18 +956,20 @@ struct RadixTree(Copyable, Defaultable, Deinitable, Movable, Send):
 
 
 comptime _HandlerInvokeFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
     mut WebIo,
     var RequestParts,
     var Body,
     StopToken,
 ) thin -> Response
 
-comptime _HandlerDropFn = def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None
+comptime _HandlerDropFn = def(
+    MutOpaquePointer[MutUnsafeUntrackedOrigin]
+) thin -> None
 
 
 struct _HandlerEntry(Copyable, Deinitable, Movable, Send):
-    var ctx: MutOpaquePointer[MutUntrackedOrigin]
+    var ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]
     var invoke_fn: _HandlerInvokeFn
     var drop_fn: _HandlerDropFn
     var refcount_box: ArcPointer[Int]
@@ -975,7 +977,7 @@ struct _HandlerEntry(Copyable, Deinitable, Movable, Send):
 
     def __init__(
         out self,
-        ctx: MutOpaquePointer[MutUntrackedOrigin],
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
         invoke_fn: _HandlerInvokeFn,
         drop_fn: _HandlerDropFn,
         layer_spec_idx: Int = -1,
@@ -1005,12 +1007,12 @@ struct _BoxedHandler[F: Movable & Deinitable](Deinitable, Movable):
 
 # Track handler boxes in _RouterInner so they are freed exactly once on router drop.
 struct _OwnedHandlerBox(Deinitable, Movable, Send):
-    var ctx: MutOpaquePointer[MutUntrackedOrigin]
+    var ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]
     var drop_fn: _HandlerDropFn
 
     def __init__(
         out self,
-        ctx: MutOpaquePointer[MutUntrackedOrigin],
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
         drop_fn: _HandlerDropFn,
     ):
         self.ctx = ctx
@@ -1020,7 +1022,7 @@ struct _OwnedHandlerBox(Deinitable, Movable, Send):
         self.drop_fn(self.ctx)
 
 
-def _drop_boxed_fn[F: Movable](raw: MutOpaquePointer[MutUntrackedOrigin]):
+def _drop_boxed_fn[F: Movable](raw: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
     var p = raw.unsafe_bitcast[F]()
     var val = p.unsafe_take_pointee()
     comptime if conforms_to(F, Deinitable):
@@ -1035,7 +1037,9 @@ def _drop_boxed_fn[F: Movable](raw: MutOpaquePointer[MutUntrackedOrigin]):
 
 def _box_fn[
     F: Movable
-](var f: F) -> Tuple[MutOpaquePointer[MutUntrackedOrigin], _HandlerDropFn]:
+](var f: F) -> Tuple[
+    MutOpaquePointer[MutUnsafeUntrackedOrigin], _HandlerDropFn
+]:
     var a = alloc(Layout[F].single())
     var p = a^.unsafe_leak()
     p.unsafe_write(f^)
@@ -1462,7 +1466,7 @@ def _invoke_req[
     R: Movable & Deinitable,
     F: def(var Request) raises E -> R,
 ](
-    ctx: MutOpaquePointer[MutUntrackedOrigin],
+    ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     mut io: WebIo,
     var parts: RequestParts,
     var body: Body,
@@ -1488,7 +1492,7 @@ def _invoke_ctx[
     R: Movable & Deinitable,
     F: def(mut WebContext[WebIo]) raises E -> R,
 ](
-    ctx: MutOpaquePointer[MutUntrackedOrigin],
+    ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     mut io: WebIo,
     var parts: RequestParts,
     var body: Body,
@@ -1496,7 +1500,7 @@ def _invoke_ctx[
 ) -> Response:
     var f_ptr = ctx.unsafe_bitcast[F]()
     var wctx = WebContext[WebIo](
-        Pointer(to=io).unsafe_origin_cast[MutUntrackedOrigin](),
+        Pointer(to=io).unsafe_origin_cast[MutUnsafeUntrackedOrigin](),
         parts^,
         body^,
         tok,
@@ -1514,7 +1518,7 @@ def _invoke_0[
     R: Movable & Deinitable,
     F: def() raises E -> R,
 ](
-    ctx: MutOpaquePointer[MutUntrackedOrigin],
+    ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     mut io: WebIo,
     var parts: RequestParts,
     var body: Body,
@@ -1538,7 +1542,7 @@ def _invoke_1[
     R: Movable & Deinitable,
     F: def(var E1) raises E -> R,
 ](
-    ctx: MutOpaquePointer[MutUntrackedOrigin],
+    ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     mut io: WebIo,
     var parts: RequestParts,
     var body: Body,
@@ -1566,7 +1570,7 @@ def _invoke_2[
     R: Movable & Deinitable,
     F: def(var E1, var E2) raises E -> R,
 ](
-    ctx: MutOpaquePointer[MutUntrackedOrigin],
+    ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     mut io: WebIo,
     var parts: RequestParts,
     var body: Body,
@@ -1602,7 +1606,7 @@ def _invoke_3[
     R: Movable & Deinitable,
     F: def(var E1, var E2, var E3) raises E -> R,
 ](
-    ctx: MutOpaquePointer[MutUntrackedOrigin],
+    ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     mut io: WebIo,
     var parts: RequestParts,
     var body: Body,
@@ -1647,7 +1651,7 @@ def _invoke_4[
     R: Movable & Deinitable,
     F: def(var E1, var E2, var E3, var E4) raises E -> R,
 ](
-    ctx: MutOpaquePointer[MutUntrackedOrigin],
+    ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     mut io: WebIo,
     var parts: RequestParts,
     var body: Body,
@@ -1740,7 +1744,7 @@ struct _RouteLeafService(
     comptime Error = HttpError
 
     var _entry: _HandlerEntry
-    var _rt_ptr: MutPointer[_ShardRuntime, MutUntrackedOrigin]
+    var _rt_ptr: MutPointer[_ShardRuntime, MutUnsafeUntrackedOrigin]
     var _shard_id: Int
     var _slot_idx: Int
 
@@ -1748,7 +1752,7 @@ struct _RouteLeafService(
     def __init__(
         out self,
         entry: _HandlerEntry,
-        rt_ptr: MutPointer[_ShardRuntime, MutUntrackedOrigin],
+        rt_ptr: MutPointer[_ShardRuntime, MutUnsafeUntrackedOrigin],
         shard_id: Int,
         slot_idx: Int,
     ):
@@ -1796,22 +1800,22 @@ struct _RouteLeafService(
             explicit = True
 
         var app_states_ptr: Optional[
-            ImmPointer[List[_TypeStateSlot], ImmUntrackedOrigin]
+            ImmPointer[List[_TypeStateSlot], ImmUnsafeUntrackedOrigin]
         ] = None
         if len(shared.app_states) > 0:
             app_states_ptr = Optional(
                 Pointer(to=shared.app_states)
                 .unsafe_mut_cast[False]()
-                .unsafe_origin_cast[ImmUntrackedOrigin]()
+                .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
             )
         var shard_states_ptr: Optional[
-            ImmPointer[List[_ShardStateSlot], ImmUntrackedOrigin]
+            ImmPointer[List[_ShardStateSlot], ImmUnsafeUntrackedOrigin]
         ] = None
         if len(rt.shard_states) > 0:
             shard_states_ptr = Optional(
                 Pointer(to=rt.shard_states)
                 .unsafe_mut_cast[False]()
-                .unsafe_origin_cast[ImmUntrackedOrigin]()
+                .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
             )
 
         var parts, body = RequestParts.from_request(
@@ -1826,7 +1830,9 @@ struct _RouteLeafService(
         parts._app_states = app_states_ptr
         parts._shard_states = shard_states_ptr
         parts._scratch = Optional(
-            Pointer(to=rt.scratch).unsafe_origin_cast[MutUntrackedOrigin]()
+            Pointer(to=rt.scratch).unsafe_origin_cast[
+                MutUnsafeUntrackedOrigin
+            ]()
         )
         parts._stream_tracker = rt.stream_tracker
         parts._io = Optional(wio.copy())
@@ -1854,7 +1860,7 @@ struct _RouteLeafService(
 
 
 comptime _LayeredCallFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
     mut WebIo,
     var Request,
     StopToken,
@@ -1863,18 +1869,18 @@ comptime _LayeredCallFn = def(
 ) thin raises HttpError -> Response
 
 comptime _LayeredShutdownFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
     mut WebIo,
 ) thin -> None
 
 comptime _LayeredInitFn = def(
-    MutOpaquePointer[MutUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
     _HandlerEntry,
-    MutPointer[_ShardRuntime, MutUntrackedOrigin],
+    MutPointer[_ShardRuntime, MutUnsafeUntrackedOrigin],
     Int,
     Int,
 ) thin -> Tuple[
-    MutOpaquePointer[MutUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
     _LayeredCallFn,
     _LayeredShutdownFn,
     _HandlerDropFn,
@@ -1883,13 +1889,13 @@ comptime _LayeredInitFn = def(
 
 
 struct _LayerSpec(Copyable, Deinitable, Movable, Send):
-    var layer_ctx: MutOpaquePointer[MutUntrackedOrigin]
+    var layer_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]
     var inner_entry: _HandlerEntry
     var init_fn: _LayeredInitFn
 
     def __init__(
         out self,
-        layer_ctx: MutOpaquePointer[MutUntrackedOrigin],
+        layer_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
         inner_entry: _HandlerEntry,
         init_fn: _LayeredInitFn,
     ):
@@ -1904,7 +1910,7 @@ struct _LayerSpec(Copyable, Deinitable, Movable, Send):
 
 
 struct _ShardLayeredSlot(Deinitable, Movable):
-    var svc_ptr: MutOpaquePointer[MutUntrackedOrigin]
+    var svc_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin]
     var call_fn: _LayeredCallFn
     var shutdown_fn: _LayeredShutdownFn
     var drop_fn: _HandlerDropFn
@@ -1915,7 +1921,7 @@ struct _ShardLayeredSlot(Deinitable, Movable):
 
     def __init__(
         out self,
-        svc_ptr: MutOpaquePointer[MutUntrackedOrigin],
+        svc_ptr: MutOpaquePointer[MutUnsafeUntrackedOrigin],
         call_fn: _LayeredCallFn,
         shutdown_fn: _LayeredShutdownFn,
         drop_fn: _HandlerDropFn,
@@ -1947,7 +1953,7 @@ struct _ShardLayeredSlot(Deinitable, Movable):
 def _call_layered_svc[
     S: Service & Deinitable
 ](
-    raw_svc: MutOpaquePointer[MutUntrackedOrigin],
+    raw_svc: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     mut wio: WebIo,
     var req: Request,
     tok: StopToken,
@@ -1978,20 +1984,20 @@ def _call_layered_svc[
 
 def _shutdown_layered_svc[
     S: Service & Deinitable
-](raw_svc: MutOpaquePointer[MutUntrackedOrigin], mut wio: WebIo):
+](raw_svc: MutOpaquePointer[MutUnsafeUntrackedOrigin], mut wio: WebIo):
     raw_svc.unsafe_bitcast[S]()[].on_shard_shutdown(wio)
 
 
 def _init_layered_shard_svc[
     L: Layer & Copyable & Deinitable & Send
 ](
-    layer_ctx: MutOpaquePointer[MutUntrackedOrigin],
+    layer_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     inner_entry: _HandlerEntry,
-    rt_ptr: MutPointer[_ShardRuntime, MutUntrackedOrigin],
+    rt_ptr: MutPointer[_ShardRuntime, MutUnsafeUntrackedOrigin],
     shard_idx: Int,
     slot_idx: Int,
 ) -> Tuple[
-    MutOpaquePointer[MutUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
     _LayeredCallFn,
     _LayeredShutdownFn,
     _HandlerDropFn,
@@ -2021,7 +2027,7 @@ def _init_layered_shard_svc[
 
 
 def _noop_layered_invoke(
-    ctx: MutOpaquePointer[MutUntrackedOrigin],
+    ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
     mut io: WebIo,
     var parts: RequestParts,
     var body: Body,
@@ -2035,13 +2041,13 @@ def _noop_layered_invoke(
     return Rejection.internal("uninitialized route layer").into_response()
 
 
-def _noop_drop(ctx: MutOpaquePointer[MutUntrackedOrigin]):
+def _noop_drop(ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
     _ = ctx
 
 
 def _dispatch_entry(
     entry: _HandlerEntry,
-    rt_ptr: MutPointer[_ShardRuntime, MutUntrackedOrigin],
+    rt_ptr: MutPointer[_ShardRuntime, MutUnsafeUntrackedOrigin],
     mut wio: WebIo,
     var parts: RequestParts,
     var body: Body,
@@ -2139,7 +2145,7 @@ struct _ShardRuntime(Defaultable, Deinitable, Movable):
     var shared: Optional[ArcPointer[_RouterInner]]
     var scratch: ResponseScratchPool
     var stream_tracker: Optional[
-        MutPointer[ShardStreamTracker, MutUntrackedOrigin]
+        MutPointer[ShardStreamTracker, MutUnsafeUntrackedOrigin]
     ]
     var shard_states: List[_ShardStateSlot]
     var layered_svcs: List[_ShardLayeredSlot]
@@ -2171,7 +2177,7 @@ struct _ShardRuntime(Defaultable, Deinitable, Movable):
 
     def init_layered_svcs(
         mut self,
-        rt_ptr: MutPointer[_ShardRuntime, MutUntrackedOrigin],
+        rt_ptr: MutPointer[_ShardRuntime, MutUnsafeUntrackedOrigin],
         shard_id: Int,
     ):
         """Instantiates per-route `Router.layer` services once `_ShardRuntime` is heap-pinned.
@@ -2310,22 +2316,22 @@ struct RouterService(BodyLimitAware, Copyable, Deinitable, Movable, Service):
             ).into_response()
 
         var app_states_ptr: Optional[
-            ImmPointer[List[_TypeStateSlot], ImmUntrackedOrigin]
+            ImmPointer[List[_TypeStateSlot], ImmUnsafeUntrackedOrigin]
         ] = None
         if len(shared.app_states) > 0:
             app_states_ptr = Optional(
                 Pointer(to=shared.app_states)
                 .unsafe_mut_cast[False]()
-                .unsafe_origin_cast[ImmUntrackedOrigin]()
+                .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
             )
         var shard_states_ptr: Optional[
-            ImmPointer[List[_ShardStateSlot], ImmUntrackedOrigin]
+            ImmPointer[List[_ShardStateSlot], ImmUnsafeUntrackedOrigin]
         ] = None
         if len(rt_ptr[].shard_states) > 0:
             shard_states_ptr = Optional(
                 Pointer(to=rt_ptr[].shard_states)
                 .unsafe_mut_cast[False]()
-                .unsafe_origin_cast[ImmUntrackedOrigin]()
+                .unsafe_origin_cast[ImmUnsafeUntrackedOrigin]()
             )
 
         if m.kind == RouteMatch.KIND_NOT_FOUND:
@@ -2345,7 +2351,7 @@ struct RouterService(BodyLimitAware, Copyable, Deinitable, Movable, Service):
                 parts._shard_states = shard_states_ptr
                 parts._scratch = Optional(
                     Pointer(to=rt_ptr[].scratch).unsafe_origin_cast[
-                        MutUntrackedOrigin
+                        MutUnsafeUntrackedOrigin
                     ]()
                 )
                 parts._stream_tracker = rt_ptr[].stream_tracker
@@ -2374,7 +2380,7 @@ struct RouterService(BodyLimitAware, Copyable, Deinitable, Movable, Service):
         parts._shard_states = shard_states_ptr
         parts._scratch = Optional(
             Pointer(to=rt_ptr[].scratch).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
         )
         parts._stream_tracker = rt_ptr[].stream_tracker
@@ -2422,7 +2428,7 @@ struct Router(Defaultable, Deinitable, Movable):
         mut self,
         method_mask: UInt16,
         pattern: StaticString,
-        ctx: MutOpaquePointer[MutUntrackedOrigin],
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
         invoke_fn: _HandlerInvokeFn,
         drop_fn: _HandlerDropFn,
         meta: RouteMeta,
@@ -2453,7 +2459,7 @@ struct Router(Defaultable, Deinitable, Movable):
         mut self,
         method_mask: UInt16,
         pattern: StringSpan,
-        ctx: MutOpaquePointer[MutUntrackedOrigin],
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
         invoke_fn: _HandlerInvokeFn,
         drop_fn: _HandlerDropFn,
         meta: RouteMeta,
@@ -3530,30 +3536,32 @@ struct Router(Defaultable, Deinitable, Movable):
 
 
 comptime _ShardStateInitFn = def(
-    MutOpaquePointer[MutUntrackedOrigin], Int
+    MutOpaquePointer[MutUnsafeUntrackedOrigin], Int
 ) thin raises -> Tuple[
-    MutOpaquePointer[MutUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
     UInt64,
     StaticString,
-    def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None,
+    def(MutOpaquePointer[MutUnsafeUntrackedOrigin]) thin -> None,
 ]
 
 
 def _drop_boxed_any[
     T: Movable & Deinitable
-](raw: MutOpaquePointer[MutUntrackedOrigin]):
+](raw: MutOpaquePointer[MutUnsafeUntrackedOrigin]):
     var p = raw.unsafe_bitcast[T]()
     _ = p.unsafe_take_pointee()
     dealloc(Allocation[T](unsafe_owned_ptr=p, layout=Layout[T].single()))
 
 
-comptime _OpaqueDropFn = def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None
+comptime _OpaqueDropFn = def(
+    MutOpaquePointer[MutUnsafeUntrackedOrigin]
+) thin -> None
 
 
 struct _ShardFactoryEntry(Copyable, Deinitable, Movable, Send, Sync):
     var type_hash: UInt64
     var type_name: StaticString
-    var ctx: MutOpaquePointer[MutUntrackedOrigin]
+    var ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin]
     var init_fn: _ShardStateInitFn
     var box_holder: ArcPointer[_OwnedHandlerBox]
 
@@ -3561,7 +3569,7 @@ struct _ShardFactoryEntry(Copyable, Deinitable, Movable, Send, Sync):
         out self,
         type_hash: UInt64,
         type_name: StaticString,
-        ctx: MutOpaquePointer[MutUntrackedOrigin],
+        ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin],
         init_fn: _ShardStateInitFn,
         var box_holder: ArcPointer[_OwnedHandlerBox],
     ):
@@ -3619,12 +3627,12 @@ struct AppMakeService(Copyable, Deinitable, MakeService, Movable, Send, Sync):
 def _init_shard_state_thin_nr[
     S: Movable & Deinitable,
 ](
-    factory_ctx: MutOpaquePointer[MutUntrackedOrigin], shard_idx: Int
+    factory_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin], shard_idx: Int
 ) raises -> Tuple[
-    MutOpaquePointer[MutUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
     UInt64,
     StaticString,
-    def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None,
+    def(MutOpaquePointer[MutUnsafeUntrackedOrigin]) thin -> None,
 ]:
     var f_ptr = factory_ctx.unsafe_bitcast[def(Int) thin -> S]()
     var st = f_ptr[](shard_idx)
@@ -3639,12 +3647,12 @@ def _init_shard_state_thin_nr[
 def _init_shard_state_thin_raises[
     S: Movable & Deinitable,
 ](
-    factory_ctx: MutOpaquePointer[MutUntrackedOrigin], shard_idx: Int
+    factory_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin], shard_idx: Int
 ) raises -> Tuple[
-    MutOpaquePointer[MutUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
     UInt64,
     StaticString,
-    def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None,
+    def(MutOpaquePointer[MutUnsafeUntrackedOrigin]) thin -> None,
 ]:
     var f_ptr = factory_ctx.unsafe_bitcast[def(Int) thin raises -> S]()
     var st = f_ptr[](shard_idx)
@@ -3660,12 +3668,12 @@ def _init_shard_state_thunk[
     S: Movable & Deinitable,
     F: (def(Int) raises -> S) & Send & Sync,
 ](
-    factory_ctx: MutOpaquePointer[MutUntrackedOrigin], shard_idx: Int
+    factory_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin], shard_idx: Int
 ) raises -> Tuple[
-    MutOpaquePointer[MutUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
     UInt64,
     StaticString,
-    def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None,
+    def(MutOpaquePointer[MutUnsafeUntrackedOrigin]) thin -> None,
 ]:
     var f_ptr = factory_ctx.unsafe_bitcast[F]()
     var st = f_ptr[](shard_idx)
@@ -3697,12 +3705,12 @@ def _init_shard_state_seeded[
     S: Movable & Deinitable,
     C: Copyable & Deinitable & Send & Sync,
 ](
-    factory_ctx: MutOpaquePointer[MutUntrackedOrigin], shard_idx: Int
+    factory_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin], shard_idx: Int
 ) raises -> Tuple[
-    MutOpaquePointer[MutUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
     UInt64,
     StaticString,
-    def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None,
+    def(MutOpaquePointer[MutUnsafeUntrackedOrigin]) thin -> None,
 ]:
     var box_ptr = factory_ctx.unsafe_bitcast[_SeededShardFactory[S, C]]()
     var st = box_ptr[].factory(box_ptr[].seed.copy(), shard_idx)
@@ -3734,12 +3742,12 @@ def _init_shard_state_seeded_noraise[
     S: Movable & Deinitable,
     C: Copyable & Deinitable & Send & Sync,
 ](
-    factory_ctx: MutOpaquePointer[MutUntrackedOrigin], shard_idx: Int
+    factory_ctx: MutOpaquePointer[MutUnsafeUntrackedOrigin], shard_idx: Int
 ) raises -> Tuple[
-    MutOpaquePointer[MutUntrackedOrigin],
+    MutOpaquePointer[MutUnsafeUntrackedOrigin],
     UInt64,
     StaticString,
-    def(MutOpaquePointer[MutUntrackedOrigin]) thin -> None,
+    def(MutOpaquePointer[MutUnsafeUntrackedOrigin]) thin -> None,
 ]:
     var box_ptr = factory_ctx.unsafe_bitcast[_SeededShardFactoryNoRaise[S, C]]()
     var st = box_ptr[].factory(box_ptr[].seed.copy(), shard_idx)

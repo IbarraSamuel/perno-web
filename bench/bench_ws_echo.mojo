@@ -120,9 +120,9 @@ struct _TpWorkerArg(Deinitable, Movable):
     var payload: Bytes
     var warmup_end_ns: UInt64
     var meas_end_ns: UInt64
-    var ok_ptr: MutPointer[Int, MutUntrackedOrigin]
-    var err_ptr: MutPointer[Int, MutUntrackedOrigin]
-    var bytes_ptr: MutPointer[Int, MutUntrackedOrigin]
+    var ok_ptr: MutPointer[Int, MutUnsafeUntrackedOrigin]
+    var err_ptr: MutPointer[Int, MutUnsafeUntrackedOrigin]
+    var bytes_ptr: MutPointer[Int, MutUnsafeUntrackedOrigin]
 
     def __init__(
         out self,
@@ -132,9 +132,9 @@ struct _TpWorkerArg(Deinitable, Movable):
         var payload: Bytes,
         warmup_end_ns: UInt64,
         meas_end_ns: UInt64,
-        ok_ptr: MutPointer[Int, MutUntrackedOrigin],
-        err_ptr: MutPointer[Int, MutUntrackedOrigin],
-        bytes_ptr: MutPointer[Int, MutUntrackedOrigin],
+        ok_ptr: MutPointer[Int, MutUnsafeUntrackedOrigin],
+        err_ptr: MutPointer[Int, MutUnsafeUntrackedOrigin],
+        bytes_ptr: MutPointer[Int, MutUnsafeUntrackedOrigin],
     ):
         self.host = host
         self.port = port
@@ -233,13 +233,13 @@ def _run_throughput(
         var grp = IoGroup.for_io(io)
         for i in range(n_conns):
             var op = Pointer(to=ok_counts[i]).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             var ep = Pointer(to=err_counts[i]).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             var bp = Pointer(to=byte_counts[i]).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             grp.spawn(
                 io,
@@ -294,14 +294,14 @@ struct _OlWorkerArg(Deinitable, Movable):
     var port: Int
     var path: String
     var payload: Bytes
-    var hist_ptr: MutPointer[HdrLatencyHistogram, MutUntrackedOrigin]
+    var hist_ptr: MutPointer[HdrLatencyHistogram, MutUnsafeUntrackedOrigin]
     var start_ns: UInt64
     var interval_ns: UInt64
     var n_workers: Int
     var worker_idx: Int
     var total_msgs: Int
-    var ok_ptr: MutPointer[Int, MutUntrackedOrigin]
-    var err_ptr: MutPointer[Int, MutUntrackedOrigin]
+    var ok_ptr: MutPointer[Int, MutUnsafeUntrackedOrigin]
+    var err_ptr: MutPointer[Int, MutUnsafeUntrackedOrigin]
 
     def __init__(
         out self,
@@ -309,14 +309,14 @@ struct _OlWorkerArg(Deinitable, Movable):
         port: Int,
         path: String,
         var payload: Bytes,
-        hist_ptr: MutPointer[HdrLatencyHistogram, MutUntrackedOrigin],
+        hist_ptr: MutPointer[HdrLatencyHistogram, MutUnsafeUntrackedOrigin],
         start_ns: UInt64,
         interval_ns: UInt64,
         n_workers: Int,
         worker_idx: Int,
         total_msgs: Int,
-        ok_ptr: MutPointer[Int, MutUntrackedOrigin],
-        err_ptr: MutPointer[Int, MutUntrackedOrigin],
+        ok_ptr: MutPointer[Int, MutUnsafeUntrackedOrigin],
+        err_ptr: MutPointer[Int, MutUnsafeUntrackedOrigin],
     ):
         self.host = host
         self.port = port
@@ -425,13 +425,13 @@ def _run_open_loop(
         var start_ns = UInt64(perf_counter_ns()) + UInt64(50_000_000)
         for i in range(n_conns):
             var hp = Pointer(to=hists[i]).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             var op = Pointer(to=ok_counts[i]).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             var ep = Pointer(to=err_counts[i]).unsafe_origin_cast[
-                MutUntrackedOrigin
+                MutUnsafeUntrackedOrigin
             ]()
             grp.spawn(
                 io,

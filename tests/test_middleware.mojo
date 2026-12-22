@@ -5,8 +5,8 @@ from std.testing import TestSuite, assert_equal, assert_false, assert_true
 
 from perno import Duration, FiberIo, SockAddr, StopToken, sim_run
 from perno.bytes import Bytes
-from perno.io.traits import EagerIo, Io
-from perno.proactor import SimProactor
+from perno.spi import EagerIo, Io
+from perno.spi import SimProactor
 from perno.resilience.io import sleep_stoppable
 from perno.service import Service
 from perno_http import (
@@ -34,6 +34,7 @@ from perno_web.middleware import (
     TraceLayer,
 )
 from perno_web.router import App, Router, WebContext, WebIo
+from perno_web.scratch import ResponseScratchPool
 
 
 def _echo_bytes(var b: RawBytes) -> Bytes:
@@ -273,6 +274,38 @@ def test_layered_make_service() raises:
         resp.headers.get("x-content-type-options").value(),
         Bytes.from_static("nosniff"),
     )
+
+
+def test_scratch_pool_shrink_cap_and_request_id_compact_sizing() raises:
+    """Tests P2-5: `ResponseScratchPool` `max_retained_slab_bytes` shrink cap & compact `RequestIdService` pool.
+    """
+    # 1. High-water oversized slab drops back to baseline slab_size once exceeded
+    var pool = ResponseScratchPool(
+        slab_size=4096,
+        ring_size=2,
+        max_retained_slab_bytes=16384,
+        epoch_salt=Optional(UInt64(1)),
+    )
+    assert_equal(pool.total_retained_bytes(), 8192)
+    var s0 = pool.acquire_slab(65536)
+    assert_true(s0[].capacity() >= 65536)
+    # Next slot is still baseline
+    _ = pool.acquire_slab(128)
+    # Rotating back to slot 0 with small need shrinks it back to slab_size (4096)
+    var s0_shrunk = pool.acquire_slab(128)
+    assert_equal(s0_shrunk[].capacity(), 4096)
+    assert_equal(pool.total_retained_bytes(), 8192)
+
+    # 2. RequestIdService uses a compact 32 x 64 B pool (2 KiB/shard, not 128 KiB/shard)
+    var app = App()
+    app.get("/ok", _ok)
+    var rid_svc = RequestIdLayer().layer(app^.into_service())
+    assert_equal(rid_svc._pool.as_mut_ptr()[].slab_size, 64)
+    assert_true(rid_svc._pool.as_mut_ptr()[].total_retained_bytes() <= 2048)
+    var io = EagerIo()
+    var r = rid_svc.call(io, Request.get("/ok"), StopToken())
+    assert_equal(r.status, StatusCode.OK)
+    assert_equal(len(r.header(HeaderId.X_REQUEST_ID).value()), 32)
 
 
 def main() raises:

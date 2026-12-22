@@ -4,8 +4,8 @@ from std.collections import List
 from std.testing import TestSuite, assert_equal, assert_false, assert_true
 
 from perno.bytes import Bytes
-from perno.core.stop import StopToken
-from perno.io.traits import EagerIo
+from perno import StopToken
+from perno.spi import EagerIo
 from perno.service import Service
 from perno_http import HeaderId, HeaderMap, Request, Response, StatusCode
 from perno_web.cookies import Cookie, CookieJar, Cookies, SameSite
