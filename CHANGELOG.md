@@ -6,6 +6,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [v1.3.1] - 2026-12-22
+
+Patch release for Mojo `1.3.0` (`package.version = "0.2.0"` across `perno-web` and optional `perno_web_mojn`).
+
+### Changed
+
+- **Packaging & Upstream Pins (`pixi-build-mojo >=0.3.0,<1`, `v1.3.1` stack)**:
+  - Updated `pixi.toml` and `perno_web_mojn/pixi.toml` to require `pixi-build-mojo >=0.3.0,<1` with explicit `format = "precompiled"` under `[package.build.config.pkg]`.
+  - Updated pinned upstream dependencies (and CI packaging checkouts) to `v1.3.1` across `perno`, `perno-tls`, `perno-http`, `perno-compress`, and `perno-ws`, updated optional `mojn` pin to `5b73f0454ed43892f7fa6a8ae564ae36db52cfa3`, and refreshed `pixi.lock`.
+
 ### Security & Bug Fixes
 
 - **JWT Clock & Layered Route Safety (`P0-2`)**: Wired `parts._io` in `_RouteLeafService._dispatch` (`router.mojo`) and made `VerifiedJwt.from_request_parts` fail closed when wall clock is unavailable (`auth.mojo`).
