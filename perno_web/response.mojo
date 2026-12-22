@@ -5,7 +5,7 @@ from std.collections import Span
 
 from perno import StopToken
 from perno.bytes import Bytes, BytesMut
-from perno.spi import Io, Send
+from perno.spi import Io, Send, Sync
 from perno_http import (
     Body,
     HeaderId,
@@ -112,6 +112,38 @@ trait BodyLimitAware(Movable):
         body_limit: Int,
     ) raises HttpError -> Response:
         ...
+
+
+@fieldwise_init
+struct _DeferHeadBodyStrip(
+    Copyable, Defaultable, Movable, Send, Sync, TrivialRegisterPassable
+):
+    """Internal `Request.extensions` marker set by `CompressionLayer` on `HEAD` requests.
+
+    Tells `RouterService` to defer `HEAD -> GET` body stripping so outer
+    `CompressionLayer` can compute accurate `Content-Encoding`, `Content-Length`,
+    `Vary`, and weakened `ETag` headers before stripping the body.
+    """
+
+    var _tag: UInt8
+
+    @inline(.always)
+    def __init__(out self):
+        self._tag = 1
+
+
+@fieldwise_init
+struct _PendingHeadBodyStrip(
+    Copyable, Defaultable, Movable, Send, Sync, TrivialRegisterPassable
+):
+    """Internal `Response.extensions` marker signaling deferred `HEAD -> GET` body stripping.
+    """
+
+    var _tag: UInt8
+
+    @inline(.always)
+    def __init__(out self):
+        self._tag = 1
 
 
 # ===-----------------------------------------------------------------------===#

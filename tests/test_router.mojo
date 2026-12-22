@@ -996,5 +996,88 @@ def test_p2_test_client_async_sim_proactor_streaming() raises:
     assert_true("event: tick\ndata: two\n\n" in body_txt)
 
 
+def test_p3_req_method_parity_router_and_app() raises:
+    """Tests P3-4: `post_req`, `put_req`, `delete_req`, and `patch_req` parity on `Router` and `App`.
+    """
+
+    def _echo_req_method_and_hdr(var req: Request) -> Response:
+        var tag = String("none")
+        if case .some(sp) = req.headers.get_span("x-tag"):
+            tag = String(unsafe_from_utf8=sp)
+        var out = String(String(req.method), "|", tag)
+        req.take_body().abort()
+        return Response(
+            status=StatusCode.OK,
+            headers=HeaderMap(),
+            body=Body.full(Bytes.copy_from(out.as_bytes())),
+        )
+
+    # 1. Router parity
+    var r = Router()
+    r.get_req("/req", _echo_req_method_and_hdr)
+    r.post_req("/req", _echo_req_method_and_hdr)
+    r.put_req("/req", _echo_req_method_and_hdr)
+    r.delete_req("/req", _echo_req_method_and_hdr)
+    r.patch_req("/req", _echo_req_method_and_hdr)
+
+    var svc = r^.into_service()
+    var io = EagerIo()
+    var tok = StopToken()
+
+    for m_pair in [
+        (Method.GET, "GET|g"),
+        (Method.POST, "POST|p"),
+        (Method.PUT, "PUT|u"),
+        (Method.DELETE, "DELETE|d"),
+        (Method.PATCH, "PATCH|a"),
+    ]:
+        var m = m_pair[0]
+        var expected = m_pair[1]
+        var tag_ch = expected[byte = expected.byte_length() - 1 :]
+        var req = Request(method=m, uri=Uri.from_static("/req"))
+        req.headers.append("x-tag", tag_ch)
+        var resp = svc.call(io, req^, tok)
+        assert_equal(resp.status, StatusCode.OK)
+        assert_equal(
+            String(unsafe_from_utf8=resp.take_body().collect(io).as_span()),
+            expected,
+        )
+
+    # Unregistered OPTIONS -> 405 with Allow listing GET, HEAD, POST, PUT, DELETE, PATCH
+    var opt_resp = svc.call(
+        io, Request(method=Method.OPTIONS, uri=Uri.from_static("/req")), tok
+    )
+    assert_equal(opt_resp.status, StatusCode.METHOD_NOT_ALLOWED)
+    opt_resp.take_body().abort()
+
+    # 2. App parity
+    var app = App()
+    app.get_req("/app-req", _echo_req_method_and_hdr)
+    app.post_req("/app-req", _echo_req_method_and_hdr)
+    app.put_req("/app-req", _echo_req_method_and_hdr)
+    app.delete_req("/app-req", _echo_req_method_and_hdr)
+    app.patch_req("/app-req", _echo_req_method_and_hdr)
+
+    var asvc = app^.into_service()
+    for m_pair in [
+        (Method.GET, "GET|1"),
+        (Method.POST, "POST|2"),
+        (Method.PUT, "PUT|3"),
+        (Method.DELETE, "DELETE|4"),
+        (Method.PATCH, "PATCH|5"),
+    ]:
+        var m = m_pair[0]
+        var expected = m_pair[1]
+        var tag_ch = expected[byte = expected.byte_length() - 1 :]
+        var req = Request(method=m, uri=Uri.from_static("/app-req"))
+        req.headers.append("x-tag", tag_ch)
+        var resp = asvc.call(io, req^, tok)
+        assert_equal(resp.status, StatusCode.OK)
+        assert_equal(
+            String(unsafe_from_utf8=resp.take_body().collect(io).as_span()),
+            expected,
+        )
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

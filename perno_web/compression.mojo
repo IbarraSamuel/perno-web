@@ -10,7 +10,7 @@ from std.builtin.rebind import downcast, rebind_var
 from std.collections import List, Span
 from std.memory import Pointer
 
-from perno import StopToken
+from perno import LocalRc, StopToken
 from perno.bytes import Bytes, BytesMut
 from perno.service import Layer, Service
 from perno.spi import Io, Send, Sync
@@ -21,6 +21,7 @@ from perno_http import (
     HeaderId,
     HeaderMap,
     HttpError,
+    Method,
     Request,
     Response,
     StatusCode,
@@ -72,7 +73,11 @@ from perno_web._task_box import spawn_tracked_task
 from perno_web.error import Rejection, WebErrorCode
 from perno_web.extract import ShardStreamTracker, WebIo, parse_decimal_int
 from perno_web.metrics import MetricsRegistry
-from perno_web.response import BodyLimitAware
+from perno_web.response import (
+    BodyLimitAware,
+    _DeferHeadBodyStrip,
+    _PendingHeadBodyStrip,
+)
 
 
 # ===-----------------------------------------------------------------------===#
@@ -296,8 +301,107 @@ def _weaken_etag(mut headers: HeaderMap):
 
 
 # ===-----------------------------------------------------------------------===#
-# Shard-Local Streaming Producer Tracker & Pooled Encoders
+# Shard-Local Streaming Producer Buffer Pool (`BytesMut(16384)` Reuse)
 # ===-----------------------------------------------------------------------===#
+
+
+struct _CompStreamBufPool(Deinitable, Movable):
+    """Shard-local pool of reusable 16 KiB `BytesMut` slabs for streaming compression.
+
+    Avoids per-stream and per-chunk 16 KiB heap allocations in
+    `_compress_stream_producer` and `_compress_stream_eager` by reclaiming
+    slabs in place via `BytesMut.reclaim_if_unique()` once downstream consumers
+    drop frozen chunks. Slabs that grow past `max_retained_bytes` are dropped on
+    release rather than pinned indefinitely.
+    """
+
+    comptime DEFAULT_SLAB_SIZE: Int = 16384
+    comptime DEFAULT_MAX_SLABS: Int = 8
+    comptime DEFAULT_MAX_RETAINED_BYTES: Int = 65536
+    comptime MIN_SPARE_BYTES: Int = 4096
+
+    var slabs: List[BytesMut]
+    var slab_size: Int
+    var max_slabs: Int
+    var max_retained_bytes: Int
+    var reuse_count: UInt64
+    var alloc_count: UInt64
+
+    def __init__(
+        out self,
+        *,
+        slab_size: Int = Self.DEFAULT_SLAB_SIZE,
+        max_slabs: Int = Self.DEFAULT_MAX_SLABS,
+        max_retained_bytes: Int = Self.DEFAULT_MAX_RETAINED_BYTES,
+    ):
+        var sz = slab_size if slab_size >= 1024 else 1024
+        var cap = max_slabs if max_slabs >= 1 else 1
+        self.slabs = List[BytesMut](capacity=cap)
+        self.slab_size = sz
+        self.max_slabs = cap
+        self.max_retained_bytes = (
+            max_retained_bytes if max_retained_bytes >= sz else sz
+        )
+        self.reuse_count = UInt64(0)
+        self.alloc_count = UInt64(0)
+
+    @inline(.always)
+    def pooled_len(self) -> Int:
+        return len(self.slabs)
+
+    def acquire(mut self, min_spare: Int = Self.MIN_SPARE_BYTES) -> BytesMut:
+        """Checks out a slab with at least `min_spare` writable bytes, reusing a pooled slab when available.
+        """
+        var need = min_spare if min_spare > 0 else 1
+        for i in range(len(self.slabs)):
+            self.slabs[i].clear()
+            _ = self.slabs[i].reclaim_if_unique()
+            if self.slabs[i].spare_capacity() >= need:
+                var last = len(self.slabs) - 1
+                if i != last:
+                    self.slabs.swap_elements(i, last)
+                var buf = self.slabs.pop()
+                self.reuse_count += UInt64(1)
+                return buf^
+        var cap = self.slab_size if self.slab_size >= need else need
+        self.alloc_count += UInt64(1)
+        return BytesMut(capacity=cap)
+
+    def release(mut self, var buf: BytesMut):
+        """Returns a slab to the shard-local pool unless oversized or the pool is full.
+        """
+        buf.clear()
+        var reclaimed = buf.reclaim_if_unique()
+        if buf.capacity() > self.max_retained_bytes:
+            return
+        if len(self.slabs) < self.max_slabs:
+            self.slabs.append(buf^)
+            return
+        if reclaimed:
+            for i in range(len(self.slabs)):
+                self.slabs[i].clear()
+                _ = self.slabs[i].reclaim_if_unique()
+                if self.slabs[i].spare_capacity() < Self.MIN_SPARE_BYTES:
+                    self.slabs[i] = buf^
+                    return
+
+    @inline(.always)
+    def ensure_spare(
+        mut self, var buf: BytesMut, min_spare: Int = Self.MIN_SPARE_BYTES
+    ) -> BytesMut:
+        """Ensures an empty `buf` has at least `min_spare` bytes of spare capacity via reclaim or pool rotation.
+        """
+        var need = min_spare if min_spare > 0 else 1
+        if buf.spare_capacity() >= need:
+            return buf^
+        if len(buf) == 0:
+            _ = buf.reclaim_if_unique()
+            if buf.spare_capacity() >= need:
+                return buf^
+            var fresh = self.acquire(need)
+            self.release(buf^)
+            return fresh^
+        return buf^
 
 
 struct _CompStreamPayload(Deinitable, Movable):
@@ -308,6 +412,7 @@ struct _CompStreamPayload(Deinitable, Movable):
     var extra_stop: StopToken
     var chosen: ContentEncoding
     var config: CompressionConfig
+    var buf_pool: LocalRc[_CompStreamBufPool]
 
     def __init__(
         out self,
@@ -316,17 +421,24 @@ struct _CompStreamPayload(Deinitable, Movable):
         extra_stop: StopToken,
         chosen: ContentEncoding,
         config: CompressionConfig,
+        var buf_pool: LocalRc[_CompStreamBufPool],
     ):
         self.sender = sender^
         self.in_stream = in_stream^
         self.extra_stop = extra_stop.copy()
         self.chosen = chosen
         self.config = config
+        self.buf_pool = buf_pool^
 
     def into_parts(
         deinit self,
     ) -> Tuple[
-        BodySender, BodyStream, StopToken, ContentEncoding, CompressionConfig
+        BodySender,
+        BodyStream,
+        StopToken,
+        ContentEncoding,
+        CompressionConfig,
+        LocalRc[_CompStreamBufPool],
     ]:
         return (
             self.sender^,
@@ -334,11 +446,14 @@ struct _CompStreamPayload(Deinitable, Movable):
             self.extra_stop^,
             self.chosen,
             self.config,
+            self.buf_pool^,
         )
 
 
 def _compress_stream_producer(mut wio: WebIo, var payload: _CompStreamPayload):
-    var sender, in_stream, extra_stop, chosen, config = payload^.into_parts()
+    var sender, in_stream, extra_stop, chosen, config, buf_pool = (
+        payload^.into_parts()
+    )
 
     var peer_stop = sender.peer_stop_token()
     var enc: StreamEncoder
@@ -349,7 +464,8 @@ def _compress_stream_producer(mut wio: WebIo, var payload: _CompStreamPayload):
         sender.fail(err.to_http_error())
         return
 
-    var out_buf = BytesMut(capacity=16384)
+    var pool_ptr = buf_pool.as_mut_ptr()
+    var out_buf = pool_ptr[].acquire()
     var aborted = False
     var failed_err: Optional[HttpError] = None
 
@@ -384,6 +500,7 @@ def _compress_stream_producer(mut wio: WebIo, var payload: _CompStreamPayload):
         if len(sp) == 0:
             continue
 
+        out_buf = pool_ptr[].ensure_spare(out_buf^)
         try:
             enc.write(sp, out_buf)
         except err:
@@ -399,25 +516,32 @@ def _compress_stream_producer(mut wio: WebIo, var payload: _CompStreamPayload):
                 break
 
     if aborted:
+        pool_ptr[].release(out_buf^)
         in_stream.abort()
         sender.close()
     elif failed_err:
+        pool_ptr[].release(out_buf^)
         in_stream.abort()
         sender.fail(failed_err.unsafe_take())
     else:
         var pending_trailers = in_stream.take_trailers()
+        out_buf = pool_ptr[].ensure_spare(out_buf^)
         try:
             enc.finish(out_buf)
         except err:
+            pool_ptr[].release(out_buf^)
             sender.fail(err.to_http_error())
             return
         var send_ok = True
         if len(out_buf) > 0:
-            var tail = out_buf^.freeze()
+            var tail = out_buf.split_to(len(out_buf)).freeze()
+            pool_ptr[].release(out_buf^)
             try:
                 sender.send_data(wio, tail^, stop_token=extra_stop)
             except:
                 send_ok = False
+        else:
+            pool_ptr[].release(out_buf^)
         if send_ok and pending_trailers:
             try:
                 sender.send_trailers(
@@ -436,6 +560,7 @@ def _compress_stream_eager[
     chosen: ContentEncoding,
     config: CompressionConfig,
     tok: StopToken,
+    mut buf_pool: _CompStreamBufPool,
 ) -> Body:
     var enc: StreamEncoder
     try:
@@ -446,7 +571,7 @@ def _compress_stream_eager[
         tx.fail(err.to_http_error())
         return err_body^
 
-    var out_buf = BytesMut(capacity=16384)
+    var out_buf = buf_pool.acquire()
     var out_chunks = List[Bytes]()
     var failed_err: Optional[HttpError] = None
 
@@ -463,6 +588,7 @@ def _compress_stream_eager[
         var sp = chunk.as_span()
         if len(sp) == 0:
             continue
+        out_buf = buf_pool.ensure_spare(out_buf^)
         try:
             enc.write(sp, out_buf)
         except err:
@@ -472,21 +598,25 @@ def _compress_stream_eager[
             out_chunks.append(out_buf.split_to(len(out_buf)).freeze())
 
     if failed_err:
+        buf_pool.release(out_buf^)
         in_stream.abort()
         var tx, err_body = BodyChannel.create(capacity=1)
         tx.fail(failed_err.unsafe_take())
         return err_body^
 
     var trailers = in_stream.take_trailers()
+    out_buf = buf_pool.ensure_spare(out_buf^)
     try:
         enc.finish(out_buf)
     except err:
+        buf_pool.release(out_buf^)
         var tx, err_body = BodyChannel.create(capacity=1)
         tx.fail(err.to_http_error())
         return err_body^
 
     if len(out_buf) > 0:
-        out_chunks.append(out_buf^.freeze())
+        out_chunks.append(out_buf.split_to(len(out_buf)).freeze())
+    buf_pool.release(out_buf^)
     return Body.stream(BodyStream.from_chunks(out_chunks^, trailers^))
 
 
@@ -534,6 +664,7 @@ struct CompressionService[S: Service](
     var _inner: Self.S
     var _config: CompressionConfig
     var _tracker: ShardStreamTracker
+    var _buf_pool: LocalRc[_CompStreamBufPool]
     var _metrics: Optional[MetricsRegistry]
 
     def __init__(
@@ -545,6 +676,7 @@ struct CompressionService[S: Service](
         self._inner = inner^
         self._config = config
         self._tracker = ShardStreamTracker()
+        self._buf_pool = LocalRc(_CompStreamBufPool())
         self._metrics = metrics^
 
     def __init__(out self, *, copy: Self) where conforms_to(Self.S, Copyable):
@@ -555,6 +687,7 @@ struct CompressionService[S: Service](
         )
         self._config = copy._config
         self._tracker = copy._tracker.copy()
+        self._buf_pool = copy._buf_pool.copy()
         self._metrics = copy._metrics.copy()
 
     def _compress_stream_body[
@@ -565,6 +698,7 @@ struct CompressionService[S: Service](
         mut resp: Response,
         chosen: ContentEncoding,
         tok: StopToken,
+        strip_head: Bool = False,
     ):
         if case .some(cl_sp) = resp.headers.get_span(HeaderId.CONTENT_LENGTH):
             if case .some(cl) = parse_decimal_int(cl_sp):
@@ -581,14 +715,28 @@ struct CompressionService[S: Service](
         var in_stream = in_stream_opt.unsafe_take()
 
         var enc_val = chosen.as_static_bytes()
+        if strip_head:
+            # Deferred HEAD -> GET on a streaming body: emit matching compression
+            # headers without spawning a throwaway producer fiber.
+            in_stream.abort()
+            _ = resp.headers.remove(HeaderId.CONTENT_LENGTH)
+            resp.headers.append_validated(
+                HeaderId.CONTENT_ENCODING, Bytes(), enc_val^
+            )
+            _weaken_etag(resp.headers)
+            if case .some(ref met) = self._metrics:
+                met.record_compressed(io.io_shard_id())
+            return
+
         if not io.supports_concurrency():
             _ = resp.headers.remove(HeaderId.CONTENT_LENGTH)
             resp.headers.append_validated(
                 HeaderId.CONTENT_ENCODING, Bytes(), enc_val^
             )
             _weaken_etag(resp.headers)
+            var pool_ptr = self._buf_pool.as_mut_ptr()
             resp.body = _compress_stream_eager(
-                io, in_stream^, chosen, self._config, tok
+                io, in_stream^, chosen, self._config, tok, pool_ptr[]
             )
             if case .some(ref met) = self._metrics:
                 met.record_compressed(io.io_shard_id())
@@ -606,7 +754,12 @@ struct CompressionService[S: Service](
             spawn_tracked_task[_CompStreamPayload, _compress_stream_producer](
                 io,
                 _CompStreamPayload(
-                    tx^, in_stream^, shutdown_tok, chosen, self._config
+                    tx^,
+                    in_stream^,
+                    shutdown_tok,
+                    chosen,
+                    self._config,
+                    self._buf_pool.copy(),
                 ),
                 Optional(self._tracker.copy()),
             )
@@ -632,6 +785,7 @@ struct CompressionService[S: Service](
         chosen: ContentEncoding,
         req_opt_out: Bool,
         tok: StopToken,
+        strip_head: Bool = False,
     ):
         if (
             not self._config.enable_zstd
@@ -651,7 +805,9 @@ struct CompressionService[S: Service](
         if not is_compressible_content_type(resp.headers):
             return
         if resp.body.is_stream():
-            self._compress_stream_body(io, resp, chosen, tok)
+            self._compress_stream_body(
+                io, resp, chosen, tok, strip_head=strip_head
+            )
             return
         if resp.body.is_empty():
             if case .some(cl_sp) = resp.headers.get_span(
@@ -696,6 +852,39 @@ struct CompressionService[S: Service](
         if case .some(ref met) = self._metrics:
             met.record_compressed(io.io_shard_id())
 
+    @inline(.always)
+    def _finish_response[
+        I: Io
+    ](
+        mut self,
+        mut io: I,
+        mut resp: Response,
+        chosen: ContentEncoding,
+        req_opt_out: Bool,
+        tok: StopToken,
+        owns_head_defer: Bool,
+    ):
+        var strip_head = False
+        if owns_head_defer and not resp.extensions.is_empty():
+            strip_head = Bool(resp.extensions.remove[_PendingHeadBodyStrip]())
+        var was_stream = resp.body.is_stream()
+        self._maybe_compress(
+            io, resp, chosen, req_opt_out, tok, strip_head=strip_head
+        )
+        if strip_head:
+            if (
+                not was_stream
+                and not resp.status.must_omit_body()
+                and not resp.headers.contains(HeaderId.CONTENT_LENGTH)
+            ):
+                if case .some(klen) = resp.body.known_len():
+                    resp.headers.append_validated(
+                        HeaderId.CONTENT_LENGTH,
+                        Bytes(),
+                        _write_uint_bytes(klen),
+                    )
+            resp.take_body().abort()
+
     def call[
         I: Io
     ](
@@ -703,8 +892,17 @@ struct CompressionService[S: Service](
     ) raises HttpError -> Response:
         var req_opt_out = req.extensions.contains[NoCompression]()
         var chosen = negotiate_content_encoding(req.headers, self._config)
+        var owns_head_defer = False
+        if req.method == Method.HEAD and (
+            req.extensions.is_empty()
+            or not req.extensions.contains[_DeferHeadBodyStrip]()
+        ):
+            _ = req.extensions.insert(_DeferHeadBodyStrip())
+            owns_head_defer = True
         var resp = _call_inner_comp(self._inner, io, req^, tok)
-        self._maybe_compress(io, resp, chosen, req_opt_out, tok)
+        self._finish_response(
+            io, resp, chosen, req_opt_out, tok, owns_head_defer
+        )
         return resp^
 
     def call_with_body_limit[
@@ -718,6 +916,13 @@ struct CompressionService[S: Service](
     ) raises HttpError -> Response:
         var req_opt_out = req.extensions.contains[NoCompression]()
         var chosen = negotiate_content_encoding(req.headers, self._config)
+        var owns_head_defer = False
+        if req.method == Method.HEAD and (
+            req.extensions.is_empty()
+            or not req.extensions.contains[_DeferHeadBodyStrip]()
+        ):
+            _ = req.extensions.insert(_DeferHeadBodyStrip())
+            owns_head_defer = True
         var resp: Response
         comptime if conforms_to(Self.S, BodyLimitAware):
             resp = (
@@ -727,7 +932,9 @@ struct CompressionService[S: Service](
             )
         else:
             resp = _call_inner_comp(self._inner, io, req^, tok)
-        self._maybe_compress(io, resp, chosen, req_opt_out, tok)
+        self._finish_response(
+            io, resp, chosen, req_opt_out, tok, owns_head_defer
+        )
         return resp^
 
     def on_shard_shutdown[I: Io](mut self, mut io: I):

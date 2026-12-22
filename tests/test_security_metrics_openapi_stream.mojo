@@ -1157,5 +1157,137 @@ def test_p2_rate_limit_enums() raises:
     assert_true(k1 != k2)
 
 
+def test_p3_trusted_proxy_forwarded_vs_xff_precedence() raises:
+    """Pins P3-4 `TrustedProxyConfig` RFC 7239 `Forwarded` vs `X-Forwarded-For` precedence rules.
+    """
+    var peer_proxy = SockAddr.parse_ip("10.0.0.1", 443)
+
+    # 1. Default (trust_forwarded=True, trust_x_forwarded=True):
+    # Valid `Forwarded` with `for=` takes precedence over `X-Forwarded-For` & `X-Forwarded-Proto`.
+    var default_cfg = TrustedProxyConfig()
+    default_cfg.trust_cidr("10.0.0.0/8")
+    assert_true(default_cfg.trust_forwarded)
+    assert_true(default_cfg.trust_x_forwarded)
+
+    var both_hdrs = HeaderMap()
+    both_hdrs.append("forwarded", 'for=203.0.113.10;proto="http"')
+    both_hdrs.append(HeaderId.X_FORWARDED_FOR, "198.51.100.20, 10.0.0.2")
+    both_hdrs.append(HeaderId.X_FORWARDED_PROTO, "https")
+
+    var ip1, proto1 = resolve_client_ip(
+        peer_proxy, True, both_hdrs, default_cfg
+    )
+    assert_true("203.0.113.10" in String(ip1))
+    assert_false(proto1)
+
+    # 2. Fallback without mixing header families:
+    # `Forwarded` containing no valid `for=` IP (`for=unknown;proto=https`) MUST
+    # fall back to `X-Forwarded-For` and MUST NOT leak `Forwarded`'s `proto=https`
+    # when `X-Forwarded-Proto` is absent.
+    var no_for_hdrs = HeaderMap()
+    no_for_hdrs.append("forwarded", "for=unknown;proto=https")
+    no_for_hdrs.append(HeaderId.X_FORWARDED_FOR, "198.51.100.30, 10.0.0.2")
+
+    var ip2, proto2 = resolve_client_ip(
+        peer_proxy, False, no_for_hdrs, default_cfg
+    )
+    assert_true("198.51.100.30" in String(ip2))
+    assert_false(proto2)
+
+    # Same fallback when `X-Forwarded-Proto: https` IS present -> uses XFP.
+    no_for_hdrs.append(HeaderId.X_FORWARDED_PROTO, "https")
+    var ip2b, proto2b = resolve_client_ip(
+        peer_proxy, False, no_for_hdrs, default_cfg
+    )
+    assert_true("198.51.100.30" in String(ip2b))
+    assert_true(proto2b)
+
+    # 3. XFF-only proxy mode (`trust_forwarded=False, trust_x_forwarded=True`):
+    # Client-spoofed `Forwarded` header MUST be completely ignored in favor of `X-Forwarded-For`.
+    var xff_only_cfg = TrustedProxyConfig(trust_forwarded=False)
+    xff_only_cfg.trust_cidr("10.0.0.0/8")
+
+    var spoof_fwd_hdrs = HeaderMap()
+    spoof_fwd_hdrs.append("forwarded", "for=203.0.113.99;proto=https")
+    spoof_fwd_hdrs.append(HeaderId.X_FORWARDED_FOR, "198.51.100.40, 10.0.0.3")
+    spoof_fwd_hdrs.append(HeaderId.X_FORWARDED_PROTO, "http")
+
+    var ip3, proto3 = resolve_client_ip(
+        peer_proxy, False, spoof_fwd_hdrs, xff_only_cfg
+    )
+    assert_true("198.51.100.40" in String(ip3))
+    assert_false(proto3)
+
+    # 4. Forwarded-only proxy mode (`trust_forwarded=True, trust_x_forwarded=False`):
+    # `X-Forwarded-For` & `X-Forwarded-Proto` MUST be ignored when `Forwarded` is absent.
+    var fwd_only_cfg = TrustedProxyConfig(trust_x_forwarded=False)
+    fwd_only_cfg.trust_cidr("10.0.0.0/8")
+
+    var only_xff_hdrs = HeaderMap()
+    only_xff_hdrs.append(HeaderId.X_FORWARDED_FOR, "198.51.100.50, 10.0.0.4")
+    only_xff_hdrs.append(HeaderId.X_FORWARDED_PROTO, "https")
+
+    var ip4, proto4 = resolve_client_ip(
+        peer_proxy, False, only_xff_hdrs, fwd_only_cfg
+    )
+    assert_true("10.0.0.1" in String(ip4))
+    assert_false(proto4)
+
+    # Quoted `proto="https"` works in Forwarded-only mode
+    var quoted_fwd_hdrs = HeaderMap()
+    quoted_fwd_hdrs.append(
+        "forwarded", 'for="198.51.100.55:443";proto="https", for=10.0.0.5'
+    )
+    var ip4b, proto4b = resolve_client_ip(
+        peer_proxy, False, quoted_fwd_hdrs, fwd_only_cfg
+    )
+    assert_true("198.51.100.55" in String(ip4b))
+    assert_true(proto4b)
+
+    # 5. Both header families disabled -> always returns peer + peer_is_tls
+    var none_cfg = TrustedProxyConfig(
+        trust_forwarded=False, trust_x_forwarded=False
+    )
+    none_cfg.trust_cidr("10.0.0.0/8")
+    var ip5, proto5 = resolve_client_ip(peer_proxy, False, both_hdrs, none_cfg)
+    assert_true("10.0.0.1" in String(ip5))
+    assert_false(proto5)
+
+    # 6. End-to-end TrustedProxyLayer middleware with `trust_forwarded=False`
+    def _entry(mut io: FiberIo[SimProactor]) raises -> Bool:
+        var r = Router()
+
+        def _h(var cip: ClientIp, var proto: OriginalProto) -> String:
+            return String(String(cip.addr), "|", proto.as_str())
+
+        r.get("/who", _h)
+        var tcfg = TrustedProxyConfig(trust_forwarded=False)
+        tcfg.trust_cidr("10.0.0.0/8")
+        var svc = TrustedProxyLayer(tcfg).layer(App(r^).into_service())
+        var req = Request(Method.GET, Uri.parse(Bytes.from_static("/who")))
+        req.connection_info = Optional(
+            ArcConnectionInfo.create(
+                SockAddr.parse_ip("10.0.0.1", 50000),
+                SockAddr.parse_ip("127.0.0.1", 8080),
+            )
+        )
+        req.headers.append("forwarded", "for=203.0.113.99;proto=http")
+        req.headers.append(HeaderId.X_FORWARDED_FOR, "198.51.100.66, 10.0.0.9")
+        req.headers.append(HeaderId.X_FORWARDED_PROTO, "https")
+        var resp = svc.call(io, req^, StopToken())
+        assert_equal(resp.status, StatusCode.OK)
+        var txt = String(
+            unsafe_from_utf8=resp.take_body().collect(io).as_span()
+        )
+        assert_true("198.51.100.66" in txt)
+        assert_true("|https" in txt)
+        svc.on_shard_shutdown(io)
+        return True
+
+    var res = sim_run(_entry, seed=418, strict_fds=True)
+    assert_true(res.value)
+    assert_true(res.zero_leaks)
+
+
 def main() raises:
     TestSuite.discover_tests[__functions_in_module()]().run()

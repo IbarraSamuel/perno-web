@@ -171,12 +171,28 @@ struct OriginalProto(
 
 struct TrustedProxyConfig(Copyable, Deinitable, Movable, Send, Sync):
     """Default-deny trusted proxy CIDR allowlist configuration (`max_hops = 8`).
+
+    Header precedence (`trust_forwarded` vs `trust_x_forwarded`):
+      - When both `trust_forwarded` and `trust_x_forwarded` are `True` (default),
+        RFC 7239 `Forwarded` takes precedence over `X-Forwarded-For` /
+        `X-Forwarded-Proto` whenever `Forwarded` yields at least one valid `for=`
+        IP hop. If `Forwarded` is absent or contains no valid `for=` IP hops
+        (e.g. `for=unknown` / `for=_hidden` / `proto=`-only), resolution falls
+        back cleanly to `X-Forwarded-For` + `X-Forwarded-Proto` without mixing
+        `proto` across header families.
+      - Behind an `X-Forwarded-For`-only reverse proxy that does not strip
+        client-supplied `Forwarded` headers, set `trust_forwarded=False` so an
+        untrusted client cannot inject `Forwarded: for=...` to shadow the
+        proxy's `X-Forwarded-For` chain.
+      - Behind an RFC 7239 `Forwarded`-only proxy, set `trust_x_forwarded=False`.
     """
 
     var trusted_proxies: List[CidrRange]
     var max_hops: Int
     var unmap_v4_mapped: Bool
     var insert_extensions: Bool
+    var trust_forwarded: Bool
+    var trust_x_forwarded: Bool
 
     def __init__(
         out self,
@@ -184,6 +200,8 @@ struct TrustedProxyConfig(Copyable, Deinitable, Movable, Send, Sync):
         max_hops: Int = TRUSTED_PROXY_DEFAULT_MAX_HOPS,
         unmap_v4_mapped: Bool = True,
         insert_extensions: Bool = True,
+        trust_forwarded: Bool = True,
+        trust_x_forwarded: Bool = True,
     ):
         self.trusted_proxies = List[CidrRange]()
         self.max_hops = (
@@ -191,12 +209,16 @@ struct TrustedProxyConfig(Copyable, Deinitable, Movable, Send, Sync):
         )
         self.unmap_v4_mapped = unmap_v4_mapped
         self.insert_extensions = insert_extensions
+        self.trust_forwarded = trust_forwarded
+        self.trust_x_forwarded = trust_x_forwarded
 
     def __init__(out self, *, copy: Self):
         self.trusted_proxies = copy.trusted_proxies.copy()
         self.max_hops = copy.max_hops
         self.unmap_v4_mapped = copy.unmap_v4_mapped
         self.insert_extensions = copy.insert_extensions
+        self.trust_forwarded = copy.trust_forwarded
+        self.trust_x_forwarded = copy.trust_x_forwarded
 
     def trust_range(mut self, r: CidrRange):
         self.trusted_proxies.append(r)
@@ -288,6 +310,11 @@ def _extract_forwarded_hops(
     mut out_proto_https: Optional[Bool],
 ) -> Bool:
     """Parses all RFC 7239 `Forwarded` header lines in wire order with zero heap allocations.
+
+    Returns `True` only when at least one valid `for=` IP hop was extracted
+    (ignoring `unknown` and obfuscated `_...` identifiers). When returning
+    `False`, `out_count == 0`; callers falling back to `X-Forwarded-*` should
+    reset `out_proto_https` to avoid mixing header families.
     """
     out_count = 0
     var found_any = False
@@ -351,9 +378,16 @@ def _extract_forwarded_hops(
                                 out_ips, out_count, ip.copy()
                             )
                     elif ascii_eq_ignore_case(k, "proto"):
-                        if ascii_eq_ignore_case(v, "https"):
+                        var pv = v
+                        if (
+                            len(pv) >= 2
+                            and pv[0] == UInt8(ord('"'))
+                            and pv[len(pv) - 1] == UInt8(ord('"'))
+                        ):
+                            pv = pv.unsafe_subspan(offset=1, length=len(pv) - 2)
+                        if ascii_eq_ignore_case(pv, "https"):
                             out_proto_https = Optional(True)
-                        elif ascii_eq_ignore_case(v, "http"):
+                        elif ascii_eq_ignore_case(pv, "http"):
                             out_proto_https = Optional(False)
                 ppos = pend + 1
             pos = elem_end + 1
@@ -418,6 +452,20 @@ def resolve_client_ip(
     config: TrustedProxyConfig,
 ) -> Tuple[SockAddr, Bool]:
     """Resolves `(client_ip, is_https)` using right-to-left CIDR peeling (default-deny).
+
+    Header-family precedence:
+      1. If `config.trusted_proxies` is empty or `peer_addr` is not in a trusted
+         CIDR, all forwarding headers are ignored and `(peer_addr, peer_is_tls)`
+         is returned.
+      2. If `config.trust_forwarded` is `True`, all RFC 7239 `Forwarded` lines
+         are scanned first. If at least one valid `for=` IP hop is found,
+         `Forwarded` (`for=` and `proto=`) is used exclusively and
+         `X-Forwarded-For` / `X-Forwarded-Proto` are ignored.
+      3. Otherwise, if `config.trust_x_forwarded` is `True`, `proto` is reset so
+         a `for`-less `Forwarded` header cannot mix with `X-Forwarded-*`, and
+         `X-Forwarded-For` + `X-Forwarded-Proto` are parsed instead.
+      4. Hops are peeled right-to-left up to `config.max_hops`, stopping at the
+         first untrusted IP.
     """
     var clean_peer = (
         peer_addr.unmap_ipv4() if config.unmap_v4_mapped else peer_addr.copy()
@@ -428,12 +476,20 @@ def resolve_client_ip(
     var hops = Array[SockAddr, 16](fill=SockAddr.ipv4(0, 0))
     var hop_count = 0
     var proto_opt: Optional[Bool] = None
-    var used_forwarded = _extract_forwarded_hops(
-        headers, config.unmap_v4_mapped, hops, hop_count, proto_opt
-    )
+    var used_forwarded = False
+    if config.trust_forwarded:
+        used_forwarded = _extract_forwarded_hops(
+            headers, config.unmap_v4_mapped, hops, hop_count, proto_opt
+        )
     if not used_forwarded:
-        _ = _extract_xff_hops(headers, config.unmap_v4_mapped, hops, hop_count)
-        proto_opt = _extract_xfp_rightmost(headers)
+        if config.trust_x_forwarded:
+            # Never mix a for-less `Forwarded` proto with `X-Forwarded-*`.
+            _ = _extract_xff_hops(
+                headers, config.unmap_v4_mapped, hops, hop_count
+            )
+            proto_opt = _extract_xfp_rightmost(headers)
+        elif not config.trust_forwarded:
+            proto_opt = None
 
     var eff_https = proto_opt.or_else(peer_is_tls)
     if hop_count == 0:

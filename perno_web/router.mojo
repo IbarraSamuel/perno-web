@@ -78,6 +78,8 @@ from perno_web.response import (
     BodyLimitAware,
     PooledIntoResponse,
     WebLimitsConfig,
+    _DeferHeadBodyStrip,
+    _PendingHeadBodyStrip,
     to_http_response,
     to_http_response_pooled,
 )
@@ -2366,6 +2368,11 @@ struct RouterService(BodyLimitAware, Copyable, Deinitable, Movable, Service):
         var is_h2_ws_connect = req.method == Method.CONNECT and Bool(
             req.headers.get_span(HeaderId.SEC_WEBSOCKET_VERSION)
         )
+        var defer_head_strip = (
+            m.effective_head
+            and (not req.extensions.is_empty())
+            and req.extensions.contains[_DeferHeadBodyStrip]()
+        )
         ref entry = shared.handlers[m.handler_idx]
         var parts, body = RequestParts.from_request(
             req^,
@@ -2402,16 +2409,20 @@ struct RouterService(BodyLimitAware, Copyable, Deinitable, Movable, Service):
                 ):
                     met.record_sse_open(self._shard_id)
         if m.effective_head:
-            if not resp.status.must_omit_body() and not resp.headers.contains(
-                HeaderId.CONTENT_LENGTH
-            ):
-                if case .some(klen) = resp.body.known_len():
-                    resp.headers.append_validated(
-                        HeaderId.CONTENT_LENGTH,
-                        Bytes(),
-                        _format_cl_bytes(klen, rt_ptr[].scratch),
-                    )
-            resp.take_body().abort()
+            if defer_head_strip:
+                _ = resp.extensions.insert(_PendingHeadBodyStrip())
+            else:
+                if (
+                    not resp.status.must_omit_body()
+                    and not resp.headers.contains(HeaderId.CONTENT_LENGTH)
+                ):
+                    if case .some(klen) = resp.body.known_len():
+                        resp.headers.append_validated(
+                            HeaderId.CONTENT_LENGTH,
+                            Bytes(),
+                            _format_cl_bytes(klen, rt_ptr[].scratch),
+                        )
+                resp.take_body().abort()
         return resp^
 
 
@@ -2930,6 +2941,19 @@ struct Router(Defaultable, Deinitable, Movable):
     ) raises WebError:
         self.route_ctx[R, F](MethodFilter.POST, pattern, handler^, meta)
 
+    def post_req[
+        E: Movable & Deinitable,
+        //,
+        R: Movable & Deinitable,
+        F: def(var Request) raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.route_request[R, F](MethodFilter.POST, pattern, handler^, meta)
+
     def put[
         E: Movable & Deinitable,
         //,
@@ -3019,6 +3043,19 @@ struct Router(Defaultable, Deinitable, Movable):
         meta: RouteMeta = RouteMeta(),
     ) raises WebError:
         self.route_ctx[R, F](MethodFilter.PUT, pattern, handler^, meta)
+
+    def put_req[
+        E: Movable & Deinitable,
+        //,
+        R: Movable & Deinitable,
+        F: def(var Request) raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.route_request[R, F](MethodFilter.PUT, pattern, handler^, meta)
 
     def delete[
         E: Movable & Deinitable,
@@ -3112,6 +3149,19 @@ struct Router(Defaultable, Deinitable, Movable):
     ) raises WebError:
         self.route_ctx[R, F](MethodFilter.DELETE, pattern, handler^, meta)
 
+    def delete_req[
+        E: Movable & Deinitable,
+        //,
+        R: Movable & Deinitable,
+        F: def(var Request) raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.route_request[R, F](MethodFilter.DELETE, pattern, handler^, meta)
+
     def patch[
         E: Movable & Deinitable,
         //,
@@ -3203,6 +3253,19 @@ struct Router(Defaultable, Deinitable, Movable):
         meta: RouteMeta = RouteMeta(),
     ) raises WebError:
         self.route_ctx[R, F](MethodFilter.PATCH, pattern, handler^, meta)
+
+    def patch_req[
+        E: Movable & Deinitable,
+        //,
+        R: Movable & Deinitable,
+        F: def(var Request) raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.route_request[R, F](MethodFilter.PATCH, pattern, handler^, meta)
 
     def options[
         E: Movable & Deinitable,
@@ -4204,6 +4267,19 @@ struct App(Defaultable, Deinitable, Movable):
     ) raises WebError:
         self.router.post_ctx[R, F](pattern, handler^, meta)
 
+    def post_req[
+        E: Movable & Deinitable,
+        //,
+        R: Movable & Deinitable,
+        F: def(var Request) raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.router.post_req[R, F](pattern, handler^, meta)
+
     def put[
         E: Movable & Deinitable,
         //,
@@ -4291,6 +4367,19 @@ struct App(Defaultable, Deinitable, Movable):
         meta: RouteMeta = RouteMeta(),
     ) raises WebError:
         self.router.put_ctx[R, F](pattern, handler^, meta)
+
+    def put_req[
+        E: Movable & Deinitable,
+        //,
+        R: Movable & Deinitable,
+        F: def(var Request) raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.router.put_req[R, F](pattern, handler^, meta)
 
     def delete[
         E: Movable & Deinitable,
@@ -4380,6 +4469,19 @@ struct App(Defaultable, Deinitable, Movable):
     ) raises WebError:
         self.router.delete_ctx[R, F](pattern, handler^, meta)
 
+    def delete_req[
+        E: Movable & Deinitable,
+        //,
+        R: Movable & Deinitable,
+        F: def(var Request) raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.router.delete_req[R, F](pattern, handler^, meta)
+
     def patch[
         E: Movable & Deinitable,
         //,
@@ -4467,6 +4569,19 @@ struct App(Defaultable, Deinitable, Movable):
         meta: RouteMeta = RouteMeta(),
     ) raises WebError:
         self.router.patch_ctx[R, F](pattern, handler^, meta)
+
+    def patch_req[
+        E: Movable & Deinitable,
+        //,
+        R: Movable & Deinitable,
+        F: def(var Request) raises E -> R,
+    ](
+        mut self,
+        pattern: StaticString,
+        var handler: F,
+        meta: RouteMeta = RouteMeta(),
+    ) raises WebError:
+        self.router.patch_req[R, F](pattern, handler^, meta)
 
     def options[
         E: Movable & Deinitable,

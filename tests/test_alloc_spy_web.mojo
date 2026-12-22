@@ -43,6 +43,8 @@ from perno_http import (
     Uri,
 )
 from std.builtin.rebind import downcast, rebind_var
+from perno_compress import CompressionConfig, ContentEncoding, StreamEncoder
+from perno_web.compression import _CompStreamBufPool
 from perno_web.extract import Path, State, StateRef
 from perno_web.json import Json
 from perno_web.metrics import MetricsLayer, MetricsRegistry
@@ -786,6 +788,92 @@ def test_alloc_spy_40b_non_openssl_not_exempted() raises:
             " non_wpacket_count()"
         ),
     )
+
+
+def test_p3_compress_stream_buf_pool_zero_alloc() raises:
+    """Regression for P3-4: steady-state pooled 16 KiB streaming compression hits 0 heap allocs.
+    """
+    var spy = AllocSpy()
+    var pool = _CompStreamBufPool()
+    var cfg = CompressionConfig()
+    var enc = StreamEncoder(ContentEncoding.GZIP, cfg)
+    var chunk_src = BytesMut(capacity=2048)
+    for _ in range(64):
+        chunk_src.extend("steady-state-stream-compress-0alloc!".as_bytes())
+    var chunk = chunk_src^.freeze()
+    var sp = chunk.as_span()
+
+    # Warmup: populate pool slabs & encoder state
+    for _ in range(4):
+        enc.reset()
+        var out_buf = pool.acquire()
+        for _ in range(8):
+            out_buf = pool.ensure_spare(out_buf^)
+            enc.write(sp, out_buf)
+            if len(out_buf) > 0:
+                var emitted = out_buf.split_to(len(out_buf)).freeze()
+                keep(len(emitted))
+                _ = emitted^
+        out_buf = pool.ensure_spare(out_buf^)
+        enc.finish(out_buf)
+        if len(out_buf) > 0:
+            var tail = out_buf.split_to(len(out_buf)).freeze()
+            keep(len(tail))
+            _ = tail^
+        pool.release(out_buf^)
+
+    var allocs_before = pool.alloc_count
+    var reuses_before = pool.reuse_count
+    if spy.active:
+        spy.reset()
+
+    # Steady-state: 100 multi-chunk streams with 0 heap allocations
+    for _ in range(100):
+        enc.reset()
+        var out_buf = pool.acquire()
+        for _ in range(8):
+            out_buf = pool.ensure_spare(out_buf^)
+            enc.write(sp, out_buf)
+            if len(out_buf) > 0:
+                var emitted = out_buf.split_to(len(out_buf)).freeze()
+                keep(len(emitted))
+                _ = emitted^
+        out_buf = pool.ensure_spare(out_buf^)
+        enc.finish(out_buf)
+        if len(out_buf) > 0:
+            var tail = out_buf.split_to(len(out_buf)).freeze()
+            keep(len(tail))
+            _ = tail^
+        pool.release(out_buf^)
+
+    assert_equal(
+        pool.alloc_count,
+        allocs_before,
+        "steady-state streaming compression must not allocate new 16 KiB slabs",
+    )
+    assert_true(
+        pool.reuse_count >= reuses_before + UInt64(100),
+        "steady-state streaming compression must reuse pooled 16 KiB slabs",
+    )
+
+    if spy.active:
+        var cnt = spy.count()
+        var tcnt = spy.thread_count()
+        if cnt != UInt64(0) or tcnt != UInt64(0):
+            spy.dump_recent()
+        assert_equal(
+            cnt,
+            UInt64(0),
+            "Pooled streaming compression steady-state must hit 0 allocs",
+        )
+        assert_equal(
+            tcnt,
+            UInt64(0),
+            (
+                "Pooled streaming compression steady-state must hit 0 thread"
+                " allocs"
+            ),
+        )
 
 
 def main() raises:

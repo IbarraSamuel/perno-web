@@ -13,6 +13,7 @@ from perno_http import (
     BodyStream,
     HeaderId,
     HeaderMap,
+    Method,
     Request,
     Response,
     StatusCode,
@@ -36,6 +37,7 @@ from perno_web.compression import (
     NoCompression,
     ZlibDecoder,
     ZlibEncoder,
+    _CompStreamBufPool,
     adler32,
     crc32,
 )
@@ -45,6 +47,7 @@ from perno_web.extract import RawBytes
 from perno_web.middleware import (
     BodyLimitLayer,
     LayeredMakeService,
+    SecurityHeadersLayer,
 )
 from perno_web.router import App, Router
 
@@ -928,6 +931,280 @@ def test_v02_zstd_brotli_breach_optout_and_streaming() raises:
         return True
 
     var res = sim_run(_entry, seed=503, strict_fds=True)
+    assert_true(res.value)
+    assert_true(res.zero_leaks)
+
+
+def test_p3_head_fallback_after_compression_layer() raises:
+    """Regression for P3-4: `HEAD -> GET` preserves compressed `Content-Encoding`, `Content-Length`, `ETag`, and `Vary` matching `GET` while sending an empty body.
+    """
+    var r = Router()
+    r.get("/json", _large_json)
+    r.get("/small", _small_text)
+
+    # Outer CompressionLayer with intermediate middleware between it and Router
+    var svc = r^.into_service() | SecurityHeadersLayer() | CompressionLayer()
+    var io = EagerIo()
+    var tok = StopToken()
+
+    # 1. HEAD vs GET parity across gzip, deflate, zstd, br
+    var encs: List[StaticString] = ["gzip", "deflate", "zstd", "br"]
+    for enc_name in encs:
+        var get_req = (
+            Request.builder()
+            .method(Method.GET)
+            .uri("/json")
+            .header(HeaderId.ACCEPT_ENCODING, enc_name)
+            .build()
+        )
+        var get_resp = svc.call(io, get_req^, tok)
+        assert_equal(get_resp.status, StatusCode.OK)
+        var get_ce = get_resp.header(HeaderId.CONTENT_ENCODING).value().copy()
+        var get_cl = get_resp.header(HeaderId.CONTENT_LENGTH).value().copy()
+        var get_etag = get_resp.header(HeaderId.ETAG).value().copy()
+        var get_body = get_resp.take_body().collect(io)
+        assert_equal(get_cl, Bytes.copy_from(String(len(get_body)).as_bytes()))
+
+        var head_req = (
+            Request.builder()
+            .method(Method.HEAD)
+            .uri("/json")
+            .header(HeaderId.ACCEPT_ENCODING, enc_name)
+            .build()
+        )
+        var head_resp = svc.call(io, head_req^, tok)
+        assert_equal(head_resp.status, StatusCode.OK)
+        assert_true(
+            head_resp.body.is_empty(), "HEAD response body must be empty"
+        )
+        assert_equal(
+            head_resp.header(HeaderId.CONTENT_ENCODING).value(),
+            get_ce,
+        )
+        assert_equal(
+            head_resp.header(HeaderId.CONTENT_LENGTH).value(),
+            get_cl,
+        )
+        assert_equal(
+            head_resp.header(HeaderId.ETAG).value(),
+            get_etag,
+        )
+        assert_equal(get_etag, Bytes.from_static('W/"abc123"'))
+
+        var vary_vals = List[Bytes]()
+        head_resp.headers.get_all_into(HeaderId.VARY, vary_vals)
+        var has_ae = False
+        for i in range(len(vary_vals)):
+            if vary_vals[i] == Bytes.from_static("Accept-Encoding"):
+                has_ae = True
+        assert_true(has_ae)
+
+    # 2. HEAD without Accept-Encoding -> uncompressed Content-Length + Vary: Accept-Encoding + empty body
+    var get_plain = svc.call(io, Request.get("/json"), tok)
+    var plain_len = len(get_plain.take_body().collect(io))
+    var head_plain = svc.call(
+        io, Request.builder().method(Method.HEAD).uri("/json").build(), tok
+    )
+    assert_equal(head_plain.status, StatusCode.OK)
+    assert_true(head_plain.body.is_empty())
+    assert_false(head_plain.headers.contains(HeaderId.CONTENT_ENCODING))
+    assert_equal(
+        head_plain.header(HeaderId.CONTENT_LENGTH).value(),
+        Bytes.copy_from(String(plain_len).as_bytes()),
+    )
+
+    # 3. HEAD on below-threshold /small -> uncompressed Content-Length=2, no Content-Encoding, empty body
+    var head_small = svc.call(
+        io,
+        Request.builder()
+        .method(Method.HEAD)
+        .uri("/small")
+        .header(HeaderId.ACCEPT_ENCODING, "gzip")
+        .build(),
+        tok,
+    )
+    assert_equal(head_small.status, StatusCode.OK)
+    assert_true(head_small.body.is_empty())
+    assert_false(head_small.headers.contains(HeaderId.CONTENT_ENCODING))
+    assert_equal(
+        head_small.header(HeaderId.CONTENT_LENGTH).value(),
+        Bytes.from_static("2"),
+    )
+
+    # 4. Route-scoped Router.layer(CompressionLayer()) also preserves HEAD parity
+    var r_scoped = Router()
+    r_scoped.get("/json", _large_json)
+    r_scoped.layer(CompressionLayer())
+    var scoped_svc = r_scoped^.into_service()
+    var s_get = scoped_svc.call(
+        io,
+        Request.builder()
+        .method(Method.GET)
+        .uri("/json")
+        .header(HeaderId.ACCEPT_ENCODING, "gzip")
+        .build(),
+        tok,
+    )
+    var s_get_cl = s_get.header(HeaderId.CONTENT_LENGTH).value().copy()
+    _ = s_get.take_body().collect(io)
+    var s_head = scoped_svc.call(
+        io,
+        Request.builder()
+        .method(Method.HEAD)
+        .uri("/json")
+        .header(HeaderId.ACCEPT_ENCODING, "gzip")
+        .build(),
+        tok,
+    )
+    assert_true(s_head.body.is_empty())
+    assert_equal(
+        s_head.header(HeaderId.CONTENT_ENCODING).value(),
+        Bytes.from_static("gzip"),
+    )
+    assert_equal(s_head.header(HeaderId.CONTENT_LENGTH).value(), s_get_cl)
+
+    # 5. HEAD on streaming GET route under SimProactor -> Content-Encoding + empty body + zero leaks
+    def _stream_entry(mut sio: FiberIo[SimProactor]) raises -> Bool:
+        def _h_text_stream() -> Response:
+            var chunks = List[Bytes]()
+            var c1 = BytesMut(capacity=512)
+            for _ in range(16):
+                c1.extend("head-streaming-compression-check-".as_bytes())
+            chunks.append(c1^.freeze())
+            var hdrs = HeaderMap()
+            hdrs.append_validated(
+                HeaderId.CONTENT_TYPE,
+                Bytes(),
+                Bytes.from_static("text/plain; charset=utf-8"),
+            )
+            return Response(
+                status=StatusCode.OK,
+                headers=hdrs^,
+                body=Body.stream(BodyStream.from_chunks(chunks^)),
+            )
+
+        var rs = Router()
+        rs.get("/stream", _h_text_stream)
+        var ssvc = rs^.into_service() | CompressionLayer(min_compress_bytes=64)
+        var sreq = (
+            Request.builder()
+            .method(Method.HEAD)
+            .uri("/stream")
+            .header(HeaderId.ACCEPT_ENCODING, "zstd")
+            .build()
+        )
+        var sresp = ssvc.call(sio, sreq^, StopToken())
+        assert_equal(sresp.status, StatusCode.OK)
+        assert_true(sresp.body.is_empty())
+        assert_equal(
+            sresp.header(HeaderId.CONTENT_ENCODING).value(),
+            Bytes.from_static("zstd"),
+        )
+        assert_false(sresp.headers.contains(HeaderId.CONTENT_LENGTH))
+        ssvc.on_shard_shutdown(sio)
+        return True
+
+    var sim_res = sim_run(_stream_entry, seed=504, strict_fds=True)
+    assert_true(sim_res.value)
+    assert_true(sim_res.zero_leaks)
+
+
+def test_p3_compress_stream_buf_pool_reuse() raises:
+    """Tests P3-4: shard-local `_CompStreamBufPool` reuses 16 KiB slabs across chunks and streams without unbounded retention.
+    """
+    # 1. Direct unit test: acquire -> split_to/freeze -> release -> reclaim reuse
+    var pool = _CompStreamBufPool(
+        slab_size=16384, max_slabs=4, max_retained_bytes=32768
+    )
+    var b1 = pool.acquire()
+    assert_equal(pool.alloc_count, UInt64(1))
+    assert_equal(pool.reuse_count, UInt64(0))
+    assert_true(b1.capacity() >= 16384)
+    b1.extend("hello-pooled-compression-chunk".as_bytes())
+    var frozen = b1.split_to(len(b1)).freeze()
+    # Release while consumer still holds `frozen`, then consumer drops `frozen`
+    pool.release(b1^)
+    assert_equal(pool.pooled_len(), 1)
+    _ = frozen^
+
+    # Next acquire MUST reclaim the exact same slab (no new allocation)
+    var b2 = pool.acquire()
+    assert_equal(pool.alloc_count, UInt64(1))
+    assert_equal(pool.reuse_count, UInt64(1))
+    assert_true(b2.spare_capacity() >= 16384)
+
+    # Oversized slab (> max_retained_bytes) is dropped instead of retained
+    b2.reserve(40000)
+    assert_true(b2.capacity() > 32768)
+    pool.release(b2^)
+    assert_equal(pool.pooled_len(), 0)
+
+    # 2. Multi-stream CompressionService under SimProactor reuses pooled 16 KiB slabs
+    def _entry(mut io: FiberIo[SimProactor]) raises -> Bool:
+        def _h_multi_chunk_stream() -> Response:
+            var chunks = List[Bytes]()
+            for _ in range(12):
+                var bm = BytesMut(capacity=2048)
+                for _ in range(64):
+                    bm.extend(
+                        "streaming-pooled-16k-slab-reuse-payload!".as_bytes()
+                    )
+                chunks.append(bm^.freeze())
+            var hdrs = HeaderMap()
+            hdrs.append_validated(
+                HeaderId.CONTENT_TYPE,
+                Bytes(),
+                Bytes.from_static("text/plain; charset=utf-8"),
+            )
+            return Response(
+                status=StatusCode.OK,
+                headers=hdrs^,
+                body=Body.stream(BodyStream.from_chunks(chunks^)),
+            )
+
+        var r = Router()
+        r.get("/stream", _h_multi_chunk_stream)
+        var svc = r^.into_service() | CompressionLayer(min_compress_bytes=64)
+        var tok = StopToken()
+
+        for _ in range(10):
+            var req = (
+                Request.builder()
+                .uri("/stream")
+                .header(HeaderId.ACCEPT_ENCODING, "gzip")
+                .build()
+            )
+            var resp = svc.call(io, req^, tok)
+            assert_equal(resp.status, StatusCode.OK)
+            assert_equal(
+                resp.header(HeaderId.CONTENT_ENCODING).value(),
+                Bytes.from_static("gzip"),
+            )
+            var body = resp.take_body().collect(io)
+            var dec = GzipDecoder.decode(body.as_span())
+            assert_equal(len(dec), 12 * 64 * 40)
+            _ = dec^
+            _ = body^
+            _ = resp^
+
+        var p = svc._buf_pool.as_mut_ptr()
+        assert_true(
+            p[].alloc_count <= UInt64(2),
+            (
+                "streaming pool should stabilize at <= 2 16 KiB slabs across 10"
+                " sequential streams"
+            ),
+        )
+        assert_true(
+            p[].reuse_count >= UInt64(8),
+            "streaming pool must reuse slabs across steady-state streams",
+        )
+        assert_true(p[].pooled_len() >= 1)
+
+        svc.on_shard_shutdown(io)
+        return True
+
+    var res = sim_run(_entry, seed=505, strict_fds=True)
     assert_true(res.value)
     assert_true(res.zero_leaks)
 
