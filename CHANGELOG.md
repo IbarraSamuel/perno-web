@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [v1.3.2] - 2026-12-22
+
+Patch release for Mojo `1.3.0` (`package.version = "0.2.0"` across `perno-web` and optional `perno_web_mojn`).
+
+### Changed
+
+- **Upstream Pins (`v1.3.2` stack)**:
+  - Updated pinned upstream dependencies (and CI packaging checkouts) from `v1.3.1` to `v1.3.2` across `perno` (`be7a4b2`), `perno-tls` (`8777e02`), and `perno-http`/`perno-compress`/`perno-ws` (`0f106cc`), keeping optional `mojn` pinned at `5b73f0454ed43892f7fa6a8ae564ae36db52cfa3`, and refreshed `pixi.lock`.
+
 ## [v1.3.1] - 2026-12-22
 
 Patch release for Mojo `1.3.0` (`package.version = "0.2.0"` across `perno-web` and optional `perno_web_mojn`).
