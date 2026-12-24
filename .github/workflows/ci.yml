@@ -3,19 +3,30 @@ name: CI
 on:
   push:
     branches: [main, "feat/**", "fix/**", "ci/**"]
+    tags:
+      - "v*"
   pull_request:
   schedule:
     # Weekly Mojo 1.3.0 ABI/stdlib drift check (Monday 06:00 UTC)
     - cron: "0 6 * * 1"
   workflow_dispatch:
+    inputs:
+      publish_only:
+        description: "Skip test/sanitizer/consumer jobs and only build, test packages, and publish to prefix.dev/mojo-forge"
+        type: boolean
+        default: false
 
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || 'default' }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') && github.event_name != 'workflow_dispatch' }}
+
+permissions:
+  contents: read
 
 jobs:
   test:
     name: Test (${{ matrix.label }})
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.publish_only) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
@@ -202,6 +213,7 @@ jobs:
 
   linux-ld3-seccomp:
     name: Linux LD-3 Seccomp Fallback (epoll)
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.publish_only) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     container:
@@ -329,6 +341,7 @@ jobs:
 
   sanitizers:
     name: Sanitizers (${{ matrix.label }})
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.publish_only) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
@@ -423,6 +436,7 @@ jobs:
   package:
     name: Package (${{ matrix.label }})
     needs: [test]
+    if: ${{ always() && !cancelled() && (needs.test.result == 'success' || (github.event_name == 'workflow_dispatch' && inputs.publish_only && needs.test.result == 'skipped')) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 35
     strategy:
@@ -523,76 +537,28 @@ jobs:
           run-install: false
           cache: false
 
-      - name: Step 1 — Build pinned perno conda package into ./dist-conda
+      - name: Build & test perno-web and perno-web-mojn conda packages against mojo-forge
         run: |
-          rm -rf "$RUNNER_TEMP/_perno" dist-conda
-          git clone https://github.com/IbarraSamuel/perno.git "$RUNNER_TEMP/_perno"
-          git -C "$RUNNER_TEMP/_perno" checkout v1.3.2
-          bash "$RUNNER_TEMP/ci-run.sh" error "package/${{ matrix.os }}/perno" \
-            pixi exec rattler-build build \
-              --recipe "$RUNNER_TEMP/_perno/conda.recipe/recipe.yaml" \
-              -c https://conda.modular.com/max \
-              -c conda-forge \
-              --output-dir dist-conda
-
-      - name: Step 2 — Build pinned perno-tls conda package against ./dist-conda
-        run: |
-          rm -rf "$RUNNER_TEMP/_perno_tls"
-          git clone https://github.com/IbarraSamuel/perno-tls.git "$RUNNER_TEMP/_perno_tls"
-          git -C "$RUNNER_TEMP/_perno_tls" checkout v1.3.2
-          bash "$RUNNER_TEMP/ci-run.sh" error "package/${{ matrix.os }}/perno-tls" \
-            pixi exec rattler-build build \
-              --recipe "$RUNNER_TEMP/_perno_tls/conda.recipe/recipe.yaml" \
-              -c ./dist-conda \
-              -c https://conda.modular.com/max \
-              -c conda-forge \
-              --output-dir dist-conda
-
-      - name: Step 3 — Build pinned perno-http, perno-compress, and perno-ws conda packages against ./dist-conda
-        run: |
-          rm -rf "$RUNNER_TEMP/_perno_http"
-          git clone https://github.com/IbarraSamuel/perno-http.git "$RUNNER_TEMP/_perno_http"
-          git -C "$RUNNER_TEMP/_perno_http" checkout v1.3.2
-          bash "$RUNNER_TEMP/ci-run.sh" error "package/${{ matrix.os }}/perno-http" \
-            pixi exec rattler-build build \
-              --recipe "$RUNNER_TEMP/_perno_http/conda.recipe/recipe.yaml" \
-              -c ./dist-conda \
-              -c https://conda.modular.com/max \
-              -c conda-forge \
-              --output-dir dist-conda
-          bash "$RUNNER_TEMP/ci-run.sh" error "package/${{ matrix.os }}/perno-compress" \
-            pixi exec rattler-build build \
-              --recipe "$RUNNER_TEMP/_perno_http/perno_compress/conda.recipe/recipe.yaml" \
-              -c ./dist-conda \
-              -c https://conda.modular.com/max \
-              -c conda-forge \
-              --output-dir dist-conda
-          bash "$RUNNER_TEMP/ci-run.sh" error "package/${{ matrix.os }}/perno-ws" \
-            pixi exec rattler-build build \
-              --recipe "$RUNNER_TEMP/_perno_http/perno_ws/conda.recipe/recipe.yaml" \
-              -c ./dist-conda \
-              -c https://conda.modular.com/max \
-              -c conda-forge \
-              --output-dir dist-conda
-
-      - name: Step 4 — Build & test perno-web conda package against ./dist-conda
-        run: |
-          bash "$RUNNER_TEMP/ci-run.sh" error "package/${{ matrix.os }}/perno-web" \
+          rm -rf "$RUNNER_TEMP/dist-conda"
+          bash "$RUNNER_TEMP/ci-run.sh" error "package/${{ matrix.os }}/perno-web-suite" \
             pixi exec rattler-build build \
               --recipe conda.recipe/recipe.yaml \
-              -c ./dist-conda \
+              --recipe perno_web_mojn/conda.recipe/recipe.yaml \
+              -c https://prefix.dev/mojo-forge \
               -c https://conda.modular.com/max \
               -c conda-forge \
-              --output-dir dist-conda
+              --output-dir "$RUNNER_TEMP/dist-conda"
 
-      - name: Verify runtime dependencies (exact mojo-compiler, perno, perno-tls, perno-http, zero bench deps) in .conda
+      - name: Verify runtime dependencies across perno-web and perno-web-mojn .conda archives
         run: |
-          conda_pkg="$(find dist-conda -name 'perno-web-*.conda' | head -n 1)"
-          test -n "$conda_pkg"
-          echo "Inspecting package: $conda_pkg"
-          tmpdir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/inspect-conda.XXXXXX")"
-          trap 'rm -rf "$tmpdir"' EXIT
-          python3 - "$conda_pkg" "$tmpdir" <<'PY'
+          inspect_conda() {
+            local conda_pkg="$1"
+            local out_json="$2"
+            test -n "$conda_pkg"
+            echo "Inspecting package: $conda_pkg"
+            local tmpdir
+            tmpdir="$(mktemp -d "${RUNNER_TEMP:-/tmp}/inspect-conda.XXXXXX")"
+            python3 - "$conda_pkg" "$tmpdir" <<'PY'
           import sys, zipfile
           pkg_path, out_dir = sys.argv[1], sys.argv[2]
           with zipfile.ZipFile(pkg_path, "r") as zf:
@@ -600,38 +566,52 @@ jobs:
               assert info_members, f"missing info-*.tar.zst in {pkg_path}: {zf.namelist()}"
               zf.extract(info_members[0], out_dir)
           PY
-          info_zst="$(find "$tmpdir" -name 'info-*.tar.zst' | head -n 1)"
-          pixi exec zstd -d -q "$info_zst" -o "$tmpdir/info.tar"
-          tar -xf "$tmpdir/info.tar" -C "$tmpdir" info/index.json
-          cat "$tmpdir/info/index.json"
-          python3 - "$tmpdir/info/index.json" <<'PY'
+            local info_zst
+            info_zst="$(find "$tmpdir" -name 'info-*.tar.zst' | head -n 1)"
+            pixi exec zstd -d -q "$info_zst" -o "$tmpdir/info.tar"
+            tar -xf "$tmpdir/info.tar" -C "$tmpdir" info/index.json
+            cp "$tmpdir/info/index.json" "$out_json"
+            cat "$out_json"
+            rm -rf "$tmpdir"
+          }
+
+          web_pkg="$(find "$RUNNER_TEMP/dist-conda" -name 'perno-web-*.conda' ! -name 'perno-web-mojn-*.conda' | head -n 1)"
+          mojn_pkg="$(find "$RUNNER_TEMP/dist-conda" -name 'perno-web-mojn-*.conda' | head -n 1)"
+          inspect_conda "$web_pkg" "$RUNNER_TEMP/perno-web-index.json"
+          inspect_conda "$mojn_pkg" "$RUNNER_TEMP/perno-web-mojn-index.json"
+
+          python3 - "$RUNNER_TEMP/perno-web-index.json" "$RUNNER_TEMP/perno-web-mojn-index.json" <<'PY'
           import json, sys
-          data = json.load(open(sys.argv[1]))
-          deps = data.get("depends", [])
-          assert any(d == "mojo-compiler ==1.3.0" or (d.startswith("mojo-compiler ==1.3.0 ") and ".dev" not in d) for d in deps), f"missing exact mojo-compiler ==1.3.0 in {deps}"
-          assert any(d == "perno >=0.2.0,<0.3" for d in deps), f"missing perno >=0.2.0,<0.3 in {deps}"
-          assert any(d == "perno-tls >=0.2.0,<0.3" for d in deps), f"missing perno-tls >=0.2.0,<0.3 in {deps}"
-          assert any(d == "perno-http >=0.2.0,<0.3" for d in deps), f"missing perno-http >=0.2.0,<0.3 in {deps}"
-          assert any(d == "perno-compress >=0.2.0,<0.3" for d in deps), f"missing perno-compress >=0.2.0,<0.3 in {deps}"
-          assert any(d == "perno-ws >=0.2.0,<0.3" for d in deps), f"missing perno-ws >=0.2.0,<0.3 in {deps}"
+
+          web_deps = json.load(open(sys.argv[1])).get("depends", [])
+          assert any(d == "mojo-compiler ==1.3.0" or (d.startswith("mojo-compiler ==1.3.0 ") and ".dev" not in d) for d in web_deps), f"missing exact mojo-compiler ==1.3.0 in {web_deps}"
+          for req in ("perno >=1.3.0,<1.4", "perno-tls >=1.3.0,<1.4", "perno-http >=1.3.0,<1.4", "perno-compress >=1.3.0,<1.4", "perno-ws >=1.3.0,<1.4"):
+              assert any(d == req or d.startswith(req + " ") for d in web_deps), f"missing {req} in {web_deps}"
           forbidden_optional = ("go", "rust", "fastapi", "granian", "wrk", "libnghttp2", "mojn", "perno-web-mojn")
-          for dep in deps:
+          for dep in web_deps:
               pkg_name = dep.split()[0]
               assert pkg_name not in forbidden_optional, f"optional/bench dependency leaked into core perno-web conda package: {dep}"
-          print("Verified runtime dependencies:", deps)
+          print("Verified perno-web runtime dependencies:", web_deps)
+
+          mojn_deps = json.load(open(sys.argv[2])).get("depends", [])
+          assert any(d == "mojo-compiler ==1.3.0" or (d.startswith("mojo-compiler ==1.3.0 ") and ".dev" not in d) for d in mojn_deps), f"missing exact mojo-compiler ==1.3.0 in {mojn_deps}"
+          assert any(d == "perno-web ==1.3.3" or d.startswith("perno-web ==1.3.3 ") for d in mojn_deps), f"missing perno-web ==1.3.3 in {mojn_deps}"
+          assert any(d == "mojn >=1.3.0,<1.4" or d.startswith("mojn >=1.3.0,<1.4 ") for d in mojn_deps), f"missing mojn >=1.3.0,<1.4 in {mojn_deps}"
+          print("Verified perno-web-mojn runtime dependencies:", mojn_deps)
           PY
 
-      - name: Upload conda artifact
+      - name: Upload conda artifacts (perno-web, perno-web-mojn)
         uses: actions/upload-artifact@v7
         with:
           name: perno-web-conda-${{ matrix.os }}
-          path: dist-conda/**/perno-web-*.conda
+          path: ${{ runner.temp }}/dist-conda/**/*.conda
           if-no-files-found: error
           retention-days: 7
 
   pixi-build-github-consumer:
     name: Pixi-Build GitHub Consumer (${{ matrix.label }})
     needs: [test]
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.publish_only) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     strategy:
@@ -715,6 +695,7 @@ jobs:
 
   mojn-companion:
     name: Optional Mojn Companion (${{ matrix.label }})
+    if: ${{ !(github.event_name == 'workflow_dispatch' && inputs.publish_only) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
@@ -833,7 +814,7 @@ jobs:
 
   tested-mojo-version:
     name: Weekly Tested Mojo Version
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    if: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.publish_only) }}
     needs: [test]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -860,3 +841,61 @@ jobs:
           path: tested-mojo-version.txt
           if-no-files-found: error
           retention-days: 90
+
+  publish:
+    name: Publish to prefix.dev (mojo-forge)
+    needs: [package]
+    if: ${{ always() && !cancelled() && needs.package.result == 'success' && (startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main')) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Verify tag matches recipe versions
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+          tag = os.environ["GITHUB_REF_NAME"]
+          expected = tag.removeprefix("v")
+          for recipe in (
+              "conda.recipe/recipe.yaml",
+              "perno_web_mojn/conda.recipe/recipe.yaml",
+          ):
+              text = Path(recipe).read_text(encoding="utf-8")
+              m = re.search(r'^\s*version:\s*"([^"]+)"', text, re.MULTILINE)
+              assert m and m.group(1) == expected, f"Tag {tag!r} != {recipe} version {m.group(1) if m else None!r}"
+              print(f"Verified tag {tag} matches {recipe} ({expected})")
+          PY
+
+      - uses: prefix-dev/setup-pixi@v0.11.3
+        with:
+          pixi-version: latest
+          run-install: false
+          cache: false
+
+      - name: Download conda artifacts
+        uses: actions/download-artifact@v7
+        with:
+          pattern: perno-web-conda-*
+          path: dist-conda
+
+      - name: Upload packages to prefix.dev/mojo-forge
+        run: |
+          set -euo pipefail
+          mapfile -t packages < <(find dist-conda -type f -name '*.conda' | sort)
+          printf 'Found %d package(s):\n' "${#packages[@]}"
+          printf '  %s\n' "${packages[@]}"
+          if [ "${#packages[@]}" -ne 6 ]; then
+            echo "Expected 6 .conda packages (2 packages x 3 platforms), found ${#packages[@]}" >&2
+            exit 1
+          fi
+          pixi exec rattler-build upload prefix \
+            --channel mojo-forge \
+            --skip-existing \
+            --generate-attestation \
+            "${packages[@]}"
