@@ -22,7 +22,7 @@ Optional sibling inside this repo (NEVER leak into core `perno_web/`):
 [workspace]
 name = "my-web-app"
 version = "0.1.0"
-channels = ["https://conda.modular.com/max/", "https://prefix.dev/mojo-forge", "conda-forge"]
+channels = ["https://prefix.dev/max", "https://prefix.dev/mojo-forge", "https://prefix.dev/conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 
 [dependencies]

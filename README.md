@@ -26,7 +26,7 @@ Add `perno-web` to your `pixi.toml` from [Mojo Forge](https://prefix.dev/mojo-fo
 [workspace]
 name = "my-web-app"
 version = "0.1.0"
-channels = ["https://conda.modular.com/max/", "https://prefix.dev/mojo-forge", "conda-forge"]
+channels = ["https://prefix.dev/max", "https://prefix.dev/mojo-forge", "https://prefix.dev/conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 
 [dependencies]

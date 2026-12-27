@@ -32,7 +32,7 @@ Install prebuilt `.conda` packages for `perno-web` (and optional `perno-web-mojn
 [workspace]
 name = "my-web-service"
 version = "0.1.0"
-channels = ["https://conda.modular.com/max/", "https://prefix.dev/mojo-forge", "conda-forge"]
+channels = ["https://prefix.dev/max", "https://prefix.dev/mojo-forge", "https://prefix.dev/conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 
 [dependencies]
@@ -122,7 +122,7 @@ Build `perno-web` against prebuilt `perno`, `perno-tls`, `perno-http`, `perno-co
 
 ```bash
 pixi exec rattler-build build --recipe conda.recipe/recipe.yaml \
-  -c https://prefix.dev/mojo-forge -c https://conda.modular.com/max -c conda-forge --output-dir dist-conda
+  -c https://prefix.dev/mojo-forge -c https://prefix.dev/max -c https://prefix.dev/conda-forge --output-dir dist-conda
 ```
 
 ### Optional `perno-web-mojn` Companion Package
@@ -131,5 +131,5 @@ Build `perno-web-mojn` against prebuilt `perno-web` and `mojn` from `https://pre
 
 ```bash
 pixi exec rattler-build build --recipe perno_web_mojn/conda.recipe/recipe.yaml \
-  -c ./dist-conda -c https://prefix.dev/mojo-forge -c https://conda.modular.com/max -c conda-forge --output-dir dist-conda
+  -c ./dist-conda -c https://prefix.dev/mojo-forge -c https://prefix.dev/max -c https://prefix.dev/conda-forge --output-dir dist-conda
 ```
