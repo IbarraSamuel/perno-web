@@ -1,5 +1,5 @@
 context:
-  version: "1.3.3"
+  version: "1.3.4"
 
 package:
   name: perno-web
@@ -63,6 +63,15 @@ about:
   license: Apache-2.0
   license_file: LICENSE
   summary: Fast, zero-allocation web framework in pure Mojo — typed extractors, HTTP/2, WebSockets, SSE, OpenAPI 3.1 & auth.
+  description: |
+    **Perno-Web** is a fast, ergonomic web framework in pure Mojo for building typed REST APIs, real-time WebSocket and SSE apps, and static file servers. It brings the developer friendliness of modern typed frameworks (like Rust's Axum) together with zero-allocation Mojo performance on core request paths.
+
+    ### Key Strengths
+    - **Clean routing & typed extractors:** Fast radix routing paired with zero-copy extractors for path params, queries, headers, cookies, shared or per-shard state, JSON, forms, and multipart uploads.
+    - **Built-in JSON, zero extra dependencies:** Serialize and deserialize Mojo structs, lists, dicts, optionals, and enums right out of the box (or add `perno-web-mojn` for schema annotations and advanced JSON).
+    - **Composable middleware & real-time streaming:** Stack middleware cleanly with `|`, serve HTTP/1.1 & HTTP/2 WebSockets, Server-Sent Events (SSE), streaming NDJSON, and safe static files, and hot-reload TLS certificates live.
+    - **Production batteries included:** Opt-in facades for OpenAPI 3.1 docs, JWT and API-key auth, signed/encrypted cookies and sessions, rate limiting, CSRF protection, trusted proxies, and Prometheus `/metrics`.
+    - **Instant, socket-free testing:** Exercise full routes and middleware stacks in memory with `TestClient` or under Perno's deterministic simulator.
 
 extra:
   maintainers:
