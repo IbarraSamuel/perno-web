@@ -6,7 +6,7 @@
 
 ---
 
-## 1. Installation (`pixi-build-mojo`)
+## 1. Installation (Mojo Forge)
 
 Pin Mojo to the exact tested release **`==1.3.0`** (no version ranges):
 
@@ -14,16 +14,15 @@ Pin Mojo to the exact tested release **`==1.3.0`** (no version ranges):
 [workspace]
 name = "my-web-service"
 version = "0.1.0"
-channels = ["https://conda.modular.com/max/", "conda-forge"]
+channels = ["https://conda.modular.com/max/", "https://prefix.dev/mojo-forge", "conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
-preview = ["pixi-build"]
 
 [dependencies]
 mojo = "==1.3.0"
-perno-web = { git = "https://github.com/IbarraSamuel/perno-web", tag = "v1.3.0" }
+perno-web = ">=1.3.3,<1.4"
 ```
 
-`pixi install` compiles `perno_web.mojoc`, `perno_ws.mojoc`, `perno_compress.mojoc`, `perno_http.mojoc`, `perno_tls.mojoc`, and `perno.mojoc`, and resolves OpenSSL 3.x, `libzstd`, `libbrotli`, and `ca-certificates` automatically with **zero** `mojn` dependency. If you also want `mojn >=0.3.1,<0.4` schema annotations, tagged unions, wire-accurate OpenAPI JSON Schema emission, `MojnNdjson`, `MojnJwtClaims`, or `MojnDoc` + RFC 6901 `query_pointer`, see the optional [`perno_web_mojn`](../perno_web_mojn/README.md) companion package.
+`pixi install` downloads prebuilt `perno_web.mojoc`, `perno_ws.mojoc`, `perno_compress.mojoc`, `perno_http.mojoc`, `perno_tls.mojoc`, and `perno.mojoc` from [Mojo Forge](https://prefix.dev/mojo-forge), and resolves OpenSSL 3.x, `libzstd`, `libbrotli`, and `ca-certificates` automatically with **zero** `mojn` dependency. If you also want `mojn >=1.3.0,<1.4` schema annotations, tagged unions, wire-accurate OpenAPI JSON Schema emission, `MojnNdjson`, `MojnJwtClaims`, or `MojnDoc` + RFC 6901 `query_pointer`, see the optional [`perno_web_mojn`](../perno_web_mojn/README.md) companion package.
 
 ---
 

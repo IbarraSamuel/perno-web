@@ -24,6 +24,24 @@ The optional sibling companion package [`perno_web_mojn`](../perno_web_mojn/READ
 - All manifests (`pixi.toml`, `conda.recipe/recipe.yaml`, `perno_web_mojn/pixi.toml`, `perno_web_mojn/conda.recipe/recipe.yaml`, `.github/workflows/ci.yml`, `perno_web/_compat/__init__.mojo`) pin **`==1.3.0`** with zero version ranges (`pin_compatible('mojo-compiler', exact=true)` in both Conda recipes).
 - Compiler/stdlib compatibility shims (`EnumLike`, `downcast`, `rebind_var`, `forget_deinit`, `optimization_level`, `sanitize_address`, `PERNO_WEB_VERSION`, `TESTED_MOJO_MIN_VERSION`, `TESTED_MOJO_SNAPSHOT`) live exclusively in `perno_web._compat`.
 
+### Downstream Installation (Mojo Forge)
+
+Install prebuilt `.conda` packages for `perno-web` (and optional `perno-web-mojn`) from [Mojo Forge](https://prefix.dev/mojo-forge):
+
+```toml
+[workspace]
+name = "my-web-service"
+version = "0.1.0"
+channels = ["https://conda.modular.com/max/", "https://prefix.dev/mojo-forge", "conda-forge"]
+platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
+
+[dependencies]
+mojo = "==1.3.0"
+perno-web = ">=1.3.3,<1.4"
+# Optional mojn companion:
+# perno-web-mojn = ">=1.3.3,<1.4"
+```
+
 ### Zero Private Upstream Imports & Pure-Mojo Crypto
 
 - Every module in `perno_web/` and `perno_web_mojn/` imports strictly public Tier-1/Tier-2 upstream facades: `perno`, `perno.bytes`, `perno.io`, `perno.resilience`, `perno.introspect`, `perno.service`, `perno.spi`, `perno_tls`, `perno_http`, `perno_http.spi`, `perno_compress`, and `perno_ws` (plus `mojn` inside `perno_web_mojn/` only).
@@ -100,38 +118,18 @@ def main() raises:
 
 ### Core Stack (Zero `mojn` Dependency)
 
+Build `perno-web` against prebuilt `perno`, `perno-tls`, `perno-http`, `perno-compress`, and `perno-ws` from `https://prefix.dev/mojo-forge`:
+
 ```bash
-git clone https://github.com/IbarraSamuel/perno /tmp/_perno
-git -C /tmp/_perno checkout v1.3.0
-pixi exec rattler-build build --recipe /tmp/_perno/conda.recipe/recipe.yaml \
-  -c https://conda.modular.com/max -c conda-forge --output-dir dist-conda
-
-git clone https://github.com/IbarraSamuel/perno-tls /tmp/_perno_tls
-git -C /tmp/_perno_tls checkout v1.3.0
-pixi exec rattler-build build --recipe /tmp/_perno_tls/conda.recipe/recipe.yaml \
-  -c ./dist-conda -c https://conda.modular.com/max -c conda-forge --output-dir dist-conda
-
-git clone https://github.com/IbarraSamuel/perno-http /tmp/_perno_http
-git -C /tmp/_perno_http checkout v1.3.0
-pixi exec rattler-build build --recipe /tmp/_perno_http/conda.recipe/recipe.yaml \
-  -c ./dist-conda -c https://conda.modular.com/max -c conda-forge --output-dir dist-conda
-pixi exec rattler-build build --recipe /tmp/_perno_http/perno_compress/conda.recipe/recipe.yaml \
-  -c ./dist-conda -c https://conda.modular.com/max -c conda-forge --output-dir dist-conda
-pixi exec rattler-build build --recipe /tmp/_perno_http/perno_ws/conda.recipe/recipe.yaml \
-  -c ./dist-conda -c https://conda.modular.com/max -c conda-forge --output-dir dist-conda
-
 pixi exec rattler-build build --recipe conda.recipe/recipe.yaml \
-  -c ./dist-conda -c https://conda.modular.com/max -c conda-forge --output-dir dist-conda
+  -c https://prefix.dev/mojo-forge -c https://conda.modular.com/max -c conda-forge --output-dir dist-conda
 ```
 
 ### Optional `perno-web-mojn` Companion Package
 
-```bash
-git clone https://github.com/IbarraSamuel/mojn.git /tmp/_mojn
-git -C /tmp/_mojn checkout d14d7cd36edd3cdab972a5ca002e53f2d5be2c87
-pixi exec rattler-build build --recipe /tmp/_mojn/conda.recipe/recipe.yaml \
-  -c https://conda.modular.com/max -c conda-forge --output-dir dist-conda
+Build `perno-web-mojn` against prebuilt `perno-web` and `mojn` from `https://prefix.dev/mojo-forge`:
 
+```bash
 pixi exec rattler-build build --recipe perno_web_mojn/conda.recipe/recipe.yaml \
-  -c ./dist-conda -c https://conda.modular.com/max -c conda-forge --output-dir dist-conda
+  -c ./dist-conda -c https://prefix.dev/mojo-forge -c https://conda.modular.com/max -c conda-forge --output-dir dist-conda
 ```

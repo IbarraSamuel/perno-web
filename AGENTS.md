@@ -22,13 +22,12 @@ Optional sibling inside this repo (NEVER leak into core `perno_web/`):
 [workspace]
 name = "my-web-app"
 version = "0.1.0"
-channels = ["https://conda.modular.com/max/", "conda-forge"]
+channels = ["https://conda.modular.com/max/", "https://prefix.dev/mojo-forge", "conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
-preview = ["pixi-build"]
 
 [dependencies]
 mojo = "==1.3.0"
-perno-web = { git = "https://github.com/IbarraSamuel/perno-web", tag = "v1.3.3" }
+perno-web = ">=1.3.3,<1.4"
 ```
 
 - **Exact compiler pin:** `.mojoc` archives require `mojo ==1.3.0`.
