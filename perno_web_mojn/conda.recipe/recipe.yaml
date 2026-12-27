@@ -1,5 +1,5 @@
 context:
-  version: "1.3.3"
+  version: "1.3.4"
 
 package:
   name: perno-web-mojn
@@ -50,7 +50,17 @@ about:
   documentation: https://github.com/IbarraSamuel/perno-web/tree/main/perno_web_mojn
   license: Apache-2.0
   license_file: LICENSE
-  summary: Optional mojn v0.3.1 JSON/NDJSON/OpenAPI 3.1/JWT-claims companion package for Perno-Web.
+  summary: Optional mojn JSON/NDJSON/OpenAPI 3.1/JWT-claims companion package for Perno-Web.
+  description: |
+    **Perno-Web-Mojn** is the optional `mojn` JSON integration package for Perno-Web. While core `perno-web` includes a lightweight zero-dependency JSON engine, `perno-web-mojn` unlocks rich schema annotations, strict validation, dynamic JSON querying, and SIMD-accelerated serialization whenever your API needs more power.
+
+    ### Key Strengths
+    - **Declarative schema annotations:** Rename fields, accept key aliases, supply defaults, omit `None` fields, flatten nested structs, and reject unknown properties via `@__annotation(json_attr.*)`.
+    - **Tagged unions & automatic OpenAPI 3.1:** Serialize sum types cleanly and emit matching JSON Schema and OpenAPI 3.1 specifications directly from your Mojo types.
+    - **Safe dynamic JSON inspection:** Navigate untrusted JSON payloads with RFC 6901 JSON Pointers without crashing on missing keys or mismatched types.
+    - **Streaming & auth ergonomics:** Stream NDJSON payloads, decode JWT claims directly into `mojn`-annotated structs, and use built-in Base64, inline-string, and raw JSON codecs.
+
+    Ships separately from `perno-web` so lightweight apps stay minimal while data-rich APIs can opt in with one dependency.
 
 extra:
   maintainers:
