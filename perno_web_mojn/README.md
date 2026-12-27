@@ -13,19 +13,18 @@ Core `perno-web` ships its own lightweight JSON engine with no `mojn` dependency
 
 ## Installation
 
-Add `perno-web-mojn` to your `pixi.toml` (Pixi installs `perno-web` and `mojn` automatically):
+Add `perno-web-mojn` to your `pixi.toml` from [Mojo Forge](https://prefix.dev/mojo-forge) (Pixi installs `perno-web` and `mojn` automatically):
 
 ```toml
 [workspace]
 name = "my-mojn-web-app"
 version = "0.1.0"
-channels = ["https://conda.modular.com/max/", "conda-forge"]
+channels = ["https://prefix.dev/max", "https://prefix.dev/mojo-forge", "https://prefix.dev/conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
-preview = ["pixi-build"]
 
 [dependencies]
 mojo = "==1.3.0"
-perno-web-mojn = { git = "https://github.com/IbarraSamuel/perno-web", tag = "v1.3.3", subdirectory = "perno_web_mojn" }
+perno-web-mojn = ">=1.3.3,<1.4"
 ```
 
 ## Quickstart

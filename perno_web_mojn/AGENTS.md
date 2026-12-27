@@ -4,12 +4,16 @@ Concise guide for AI coding agents using or editing `perno_web_mojn/`. See [`../
 
 ## Purpose & Packaging
 
-Opt-in companion package bridging `perno-web` with `mojn` (`>=0.3.1,<0.4`) on exact Mojo `==1.3.0`. Strictly isolated in `[feature.mojn]` so core `perno-web` stays 100% `mojn`-free.
+Opt-in companion package bridging `perno-web` with `mojn` (`>=1.3.0,<1.4`) on exact Mojo `==1.3.0`. Strictly isolated in `[feature.mojn]` so core `perno-web` stays 100% `mojn`-free.
 
 ```toml
+[workspace]
+channels = ["https://prefix.dev/max", "https://prefix.dev/mojo-forge", "https://prefix.dev/conda-forge"]
+platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
+
 [dependencies]
 mojo = "==1.3.0"
-perno-web-mojn = { git = "https://github.com/IbarraSamuel/perno-web", tag = "v1.3.3", subdirectory = "perno_web_mojn" }
+perno-web-mojn = ">=1.3.3,<1.4"
 ```
 
 ## Public Imports (`perno_web_mojn`)
