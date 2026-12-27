@@ -6,22 +6,21 @@
 [![Platforms](https://img.shields.io/badge/Platforms-macOS%20arm64%20%7C%20Linux%20x86__64%20%7C%20Linux%20arm64-lightgrey)](docs/compatibility.md)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-**Fast, ergonomic, zero-allocation web framework in pure Mojo.**
+**A fast, ergonomic web framework in pure Mojo.**
 
-Build typed REST APIs, real-time WebSocket and SSE services, and static file servers over HTTP/1.1 and HTTP/2. Built on [Perno](https://github.com/IbarraSamuel/perno), [Perno-TLS](https://github.com/IbarraSamuel/perno-tls), and [Perno-HTTP](https://github.com/IbarraSamuel/perno-http), `perno-web` combines Axum-style typed extractors, composable `|` middleware, built-in zero-dependency JSON, OpenAPI 3.1, JWT auth, rate limiting, and Prometheus metrics — with zero steady-state heap allocations on core hot paths. Need raw HTTP/1.1 & HTTP/2 without a web framework? Use [`perno-http`](https://github.com/IbarraSamuel/perno-http).
+Build typed REST APIs, real-time WebSocket and SSE apps, and static file servers over HTTP/1.1 and HTTP/2. Built on [Perno](https://github.com/IbarraSamuel/perno), [Perno-TLS](https://github.com/IbarraSamuel/perno-tls), and [Perno-HTTP](https://github.com/IbarraSamuel/perno-http), Perno-Web pairs Axum-style typed extractors and simple `|` middleware stacking with built-in JSON and production add-ons — without steady-state heap allocations on core hot paths. Need raw HTTP/1.1 and HTTP/2 without a framework? Use [Perno-HTTP](https://github.com/IbarraSamuel/perno-http).
 
-## Features
+## Why Perno-Web
 
-- **Fast Radix Routing & Typed Extractors**: Zero-copy path/query/header/cookie/state/mTLS and JSON/form/multipart extractors with compile-time body separation and typed `IntoResponse` errors.
-- **Built-In Pure-Mojo JSON (Zero Extra Dependencies)**: Reflection-based `Json[T]` for non-`Defaultable` structs, `Optional`, `List`, `Dict`, `Array`, `Tuple`, and fieldless `enum` with pooled zero-alloc serialization.
-- **Composable Middleware & Multi-Shard State**: Static `|` middleware stacking (`RequestId`, `Cors`, `BodyLimit`, `Timeout`, `SecurityHeaders`, `Compression`, `Decompression`), shared `StateRef`, and lock-free per-shard `ShardState`.
-- **Real-Time & Static Assets**: WebSockets (HTTP/1.1 + RFC 8441 HTTP/2 + `permessage-deflate`), Server-Sent Events (`Sse`), streaming NDJSON, async multipart disk spooling, TOCTOU-free `ServeDir`/`ServeFile`, and live TLS reload (`TlsReloadHandle`).
-- **Opt-In Production Batteries**: Allowlisted facades for OpenAPI 3.1 (`perno_web.openapi`), trusted proxy/rate limiting/CSRF (`perno_web.security`), pure-Mojo `HS256`/`EdDSA` JWT & API-key auth (`perno_web.auth`), signed/encrypted cookies & sessions (`perno_web.session`), all-shard Prometheus `/metrics` (`perno_web.metrics`), and NDJSON (`perno_web.stream`).
-- **Zero-Socket Testing & Deterministic Simulation**: Test full middleware stacks in-process with `TestClient`, or run deterministic fault-injected simulations under `SimProactor`.
+- **Clean routing & typed extractors:** Fast radix routing with zero-copy extractors for paths, queries, headers, cookies, shared or per-shard state, JSON, forms, and file uploads.
+- **Built-in JSON out of the box:** Serialize and deserialize ordinary Mojo structs, lists, dicts, optionals, and enums with zero extra dependencies.
+- **Simple middleware & real-time features:** Stack middleware with `|`, serve WebSockets (HTTP/1.1 and HTTP/2), Server-Sent Events, streaming NDJSON, and safe static files, and reload TLS certificates live.
+- **Batteries included when you need them:** Opt-in modules for OpenAPI 3.1, JWT and API-key auth, signed/encrypted cookies and sessions, rate limiting, CSRF protection, trusted proxies, and Prometheus `/metrics`.
+- **Fast testing without sockets:** Test routes and full middleware stacks in memory with `TestClient`, or run deterministic simulations with Perno's simulator.
 
 ## Installation
 
-Add `perno-web` to your `pixi.toml` with the exact Mojo `==1.3.0` pin required for `.mojoc` IR compatibility:
+Add `perno-web` to your `pixi.toml`:
 
 ```toml
 [workspace]
@@ -33,7 +32,7 @@ preview = ["pixi-build"]
 
 [dependencies]
 mojo = "==1.3.0"
-perno-web = { git = "https://github.com/IbarraSamuel/perno-web", tag = "v1.3.0" }
+perno-web = { git = "https://github.com/IbarraSamuel/perno-web", tag = "v1.3.3" }
 ```
 
 ```bash
@@ -42,13 +41,13 @@ pixi run mojo run --Werror main.mojo
 pixi run mojo build --Werror -O3 main.mojo -o my-web-app
 ```
 
-Supports `osx-arm64`, `linux-64`, and `linux-aarch64` (see [docs/compatibility.md](docs/compatibility.md) for toolchain and packaging details).
+Supports macOS Apple Silicon and Linux (`x86_64` and `arm64`). Because precompiled Mojo archives require an exact compiler match, keep `mojo = "==1.3.0"` — see [Compatibility & Packaging](docs/compatibility.md) for details.
 
-> **Optional `perno_web_mojn` Companion:** Core `perno-web` is **100% `mojn`-free** and includes its own zero-dependency `Json[T]`. If you also want `mojn` schema annotations (`json_attr.*`), tagged `union`/`OneOf`, wire-accurate `mojn` OpenAPI 3.1 schemas, `MojnNdjson`, `MojnJwtClaims`, or safe non-trapping `MojnDoc` + RFC 6901 `query_pointer`, opt into the isolated sibling package **[`perno_web_mojn`](perno_web_mojn/README.md)**.
+> Need `mojn` schema annotations, tagged unions, dynamic JSON pointer queries, or `mojn`-backed OpenAPI schemas? Core `perno-web` has no `mojn` dependency — opt into [`perno_web_mojn`](perno_web_mojn/README.md) whenever you want it.
 
 ## Quickstart
 
-Start a multi-shard HTTP/1.1 + HTTP/2 server with typed path extraction, non-`Defaultable` JSON, and static `|` middleware stacking:
+Start a multi-shard HTTP/1.1 and HTTP/2 server with typed path extraction, built-in JSON responses, and stacked middleware:
 
 ```mojo
 from perno import SockAddr
@@ -85,7 +84,7 @@ def main() raises:
     serve(app^, layers^, SockAddr.loopback(8080))
 ```
 
-Test services in-process with zero sockets using `TestClient` (see [docs/getting-started.md](docs/getting-started.md) for custom `RuntimeConfig`, state, and v0.2 facades):
+Test your app and middleware in memory without opening any sockets (see [Getting Started](docs/getting-started.md) for state, custom configs, and production modules):
 
 <!-- doc-test: fragment -->
 ```mojo
@@ -95,21 +94,18 @@ var client = TestClient(app^.into_service() | RequestIdLayer())
 var resp = client.get("/items/42")  # 200 OK -> {"id":42,"ok":true}
 ```
 
-## Performance Highlights
+## Performance at a Glance
 
-Measured on Apple M1 (4 P-cores, macOS ARM64, `Mojo 1.3.0 --Werror -O3`, 0 errors; see **[docs/benchmarks.md](docs/benchmarks.md)** & [bench/BENCHMARK_REPORT.md](bench/BENCHMARK_REPORT.md)):
+Measured on Apple Silicon M1 (4 P-cores, macOS ARM64, Mojo `1.3.0`, `-O3`, zero errors):
 
-| Workload | `perno-web` (1c / 4c) | Open-Loop p50 / p99 (µs) | Rust `axum` / `actix` (4c) | Go `fiber` / `nethttp` (4c) | Python `fastapi` (4c) |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| Plaintext H1.1 (`GET /`) | **256.6k** / **203.2k** RPS | 229 / 393 | 201.8k / 209.6k | 191.8k / 181.6k | 27.2k |
-| 50-Route Radix + Path/Query | **216.3k** / **167.0k** RPS | 221 / 393 | 198.2k / 95.9k | 200.3k / 163.6k | 21.4k |
-| JSON Round-Trip (`Json[T]` / `Mojn[T]`) | **219.1k** / **223.8k** (1c) | 221 / 393 | 191.7k / 203.0k | 195.2k / 165.3k | 12.7k |
-| Middleware Stack (H2 TLS 1.3) | **150.5k** / **439.1k** RPS | 238 / 393 | 344.1k / 569.2k | N/A / 124.1k | 20.5k |
-| WebSocket Echo (32 B) | **276.8k** / **250.0k** msg/s | 229 / 393 | 217.9k / 250.8k | 228.7k / 229.6k | 158.5k |
+- **Plaintext HTTP/1.1 (1 core):** `256.6k RPS` (vs. `209.6k` Actix, `201.8k` Axum, `191.8k` Fiber, `27.2k` FastAPI at 4 cores).
+- **JSON round-trip (1 core):** `219.1k RPS` built-in / `223.8k RPS` with `perno_web_mojn` (`221 µs` p50).
+- **Middleware stack over HTTP/2 TLS 1.3 (4 cores):** `439.1k RPS` (vs. `344.1k` Axum, `124.1k` Go `net/http`, `20.5k` FastAPI).
+- **WebSocket echo (32 B, 1 core):** `276.8k msg/s` (vs. `250.8k` Actix, `228.7k` Fiber, `158.5k` FastAPI at 4 cores).
 
-*Note: On macOS Apple Silicon, 4-core loopback H1.1 shares the 4 P-cores with the load generator and uses Shard-0 FD handoff (no kernel `SO_REUSEPORT` round-robin), so 1-core H1.1 can exceed 4-core while H2 TLS 1.3 scales across cores. Full details in [docs/benchmarks.md](docs/benchmarks.md).*
+See [Benchmarks](docs/benchmarks.md) and the [full benchmark report](bench/BENCHMARK_REPORT.md) for 1-core vs. 4-core tables, Apple Silicon loopback notes, and reproduction commands.
 
-## Perno Ecosystem
+## The Perno Ecosystem
 
 ```mermaid
 flowchart BT
@@ -131,43 +127,30 @@ flowchart BT
     mojn["perno-web-mojn (opt-in)"] -.-> web
 ```
 
-| Package | Layer | Use When You Need | Optional Siblings |
-| :--- | :--- | :--- | :--- |
-| [**`perno`**](https://github.com/IbarraSamuel/perno) | Async Runtime | Thread-per-core `io_uring`/`kqueue`/`epoll`, stackful fibers, DST (`SimProactor`), sync primitives | [`perno-compute`](https://github.com/IbarraSamuel/perno/tree/main/perno_compute), [`perno-gpu`](https://github.com/IbarraSamuel/perno/tree/main/perno_gpu) |
-| [**`perno-tls`**](https://github.com/IbarraSamuel/perno-tls) | Transport Security | Zero-alloc OpenSSL 3.x TLS 1.2/1.3, mTLS, ALPN, SNI hot reload, `MaybeTlsStream` | — |
-| [**`perno-http`**](https://github.com/IbarraSamuel/perno-http) | Protocol Engine | Raw HTTP/1.1 & HTTP/2 multi-shard server, pooled client, Sans-I/O SIMD codecs | [`perno-compress`](https://github.com/IbarraSamuel/perno-http/tree/main/perno_compress), [`perno-ws`](https://github.com/IbarraSamuel/perno-http/tree/main/perno_ws) |
-| **[`perno-web`](https://github.com/IbarraSamuel/perno-web)** *(this repo)* | **Web Framework** | Radix routing, typed extractors, middleware, JSON, WS/SSE, OpenAPI 3.1, auth, metrics | [`perno-web-mojn`](perno_web_mojn/README.md) |
+| Package | Role | Best For |
+| :--- | :--- | :--- |
+| [**`perno`**](https://github.com/IbarraSamuel/perno) | Async runtime | Custom network servers, RPC engines, deterministic testing, and parallel compute |
+| [**`perno-tls`**](https://github.com/IbarraSamuel/perno-tls) | Transport security | Adding TLS 1.2/1.3, mTLS, ALPN, and hot certificate reloads to TCP streams |
+| [**`perno-http`**](https://github.com/IbarraSamuel/perno-http) | Protocol engine | High-speed HTTP/1.1 and HTTP/2 servers, pooled clients, and raw protocol codecs |
+| [**`perno-web`**](https://github.com/IbarraSamuel/perno-web) *(this repo)* | Web framework | REST APIs, routing, typed extractors, middleware, WebSockets, SSE, and auth |
 
-## API Stability
+## Documentation & Resources
 
-- **Tier 1 (`perno_web`)**: Curated 55-symbol application prelude; 100% v0.1 source-compatible.
-- **Tier 1 Feature Facades (`perno_web.{openapi, security, auth, session, metrics, stream}`)**: Opt-in v0.2 production batteries with zero `mojn` or `libcrypto` dependencies.
-- **Tier 2 (`perno_web.spi`) & Tier 3 (`perno_web.experimental`)**: Sans-I/O codecs, server/test harnesses, scratch pools, and evolving diagnostics. See [docs/compatibility.md](docs/compatibility.md) for the complete symbol catalog.
+Perno-Web keeps its core web API in `perno_web`, opt-in production modules in `perno_web.{openapi, security, auth, session, metrics, stream}`, low-level codecs and `TestClient` in `perno_web.spi`, and evolving diagnostics in `perno_web.experimental`. See [Compatibility & Packaging](docs/compatibility.md) for the full symbol catalog.
 
-## Documentation & Examples
-
-| Guide | Contents |
-| :--- | :--- |
-| **[Getting Started](docs/getting-started.md)** | Installation, `serve()` & signal shutdown, extractors, multi-state, `|` middleware, TLS reload & v0.2 facades |
-| **[Architecture & Zero-Alloc](docs/architecture.md)** | Radix routing, `ResponseScratchPool`, `perno.service` lifecycle, `BodyChannel` streaming & `ServeDir` |
-| **[Security & Resource Caps](docs/security.md)** | Body/decompression limits, TOCTOU-free static serving, WebSockets, pure-Mojo crypto, auth, CSRF & Tier-1 isolation |
-| **[Benchmarks](docs/benchmarks.md)** | W1–W5 comparative tables, methodology, Apple M1 contention notes & reproduction commands |
-| **[Compatibility & API Tiers](docs/compatibility.md)** | Platform matrix, exact `==1.3.0` pin policy, full symbol catalog & `rattler-build` recipes |
-| **[Optional `perno_web_mojn`](perno_web_mojn/README.md)** | Opt-in `mojn` v0.3.1 integration (`Mojn[T]`, `MojnDoc`, OpenAPI 3.1 schemas, `MojnNdjson`, `MojnJwtClaims`, custom codecs) |
-| **[Design Spec](DESIGN.md)** · **[Changelog](CHANGELOG.md)** | Module DAG & release history |
-
-Run any example locally with `pixi run mojo run --Werror -I . examples/<file>.mojo` (or `pixi run -e mojn test-mojn-examples` for `mojn_companion.mojo`):
-
-| Example | Demonstrates |
-| :--- | :--- |
-| [`serve_http_and_tls.mojo`](examples/serve_http_and_tls.mojo) | Standalone Tier-1 `serve()` & `serve_tls()` multi-shard HTTP/HTTPS server with JSON, `|` middleware & loopback demo certs |
-| [`hello_web.mojo`](examples/hello_web.mojo) | Radix routing, `Path`, `|` middleware, per-route `Router.layer`, `TestClient` & `serve_listener` |
-| [`rest_json_api.mojo`](examples/rest_json_api.mojo) | Non-`Defaultable` JSON DTOs, `StateRef`, `!Send` `ShardState`, `Query`, `Form`, `CookieJar` & typed errors |
-| [`production_api_v02.mojo`](examples/production_api_v02.mojo) | OpenAPI 3.1, `HS256` JWT, `TrustedProxyLayer`, `RateLimitLayer`, `CsrfLayer`, `SessionLayer`, `/metrics` & `Ndjson` |
-| [`ws_sse_realtime.mojo`](examples/ws_sse_realtime.mojo) | HTTP/1.1 & RFC 8441 HTTP/2 WebSockets (`permessage-deflate`, `WsHeartbeat`, `into_split`) & `BodyChannel` SSE |
-| [`static_and_compression.mojo`](examples/static_and_compression.mojo) | Async TOCTOU-free `ServeDir` (`ETag`, `If-Range`, `Range`) + streaming `zstd`, `br` & `gzip` compression/decompression |
-| [`tls_mtls_reload.mojo`](examples/tls_mtls_reload.mojo) | Live HTTPS mTLS (`serve_tls_listener`), `TlsReloadHandle` cert/ticket rotation & `ConnInfo` |
-| [`mojn_companion.mojo`](examples/mojn_companion.mojo) | Optional `-e mojn`: `Mojn[T]`, `json_attr`, tagged `union`/`OneOf`, `MojnDoc`, OpenAPI 3.1, `MojnNdjson` & `MojnJwtClaims` |
+- **Guides**
+  - [Getting Started](docs/getting-started.md) — Routing, extractors, state, middleware, WebSockets/SSE, live TLS reload, and production add-ons.
+  - [Examples](examples/README.md) — 8 runnable examples covering HTTP/HTTPS servers, JSON APIs, auth/OpenAPI/metrics, WebSockets/SSE, static files, mTLS, and `mojn`.
+- **Deep Dives**
+  - [Architecture & Memory](docs/architecture.md) — Radix routing, buffer pooling, middleware lifecycle, streaming, and static file serving.
+  - [Security & Resource Caps](docs/security.md) — Request/decompression limits, safe static serving, WebSockets, auth, CSRF, and rate limiting.
+  - [Benchmarks](docs/benchmarks.md) — Full benchmark tables, methodology, and reproduction commands.
+  - [Compatibility & Packaging](docs/compatibility.md) — Supported platforms, version pinning, full API list, and Conda packaging.
+- **Optional Add-On Package**
+  - [`perno_web_mojn`](perno_web_mojn/README.md) — Opt-in `mojn` integration for schema annotations, tagged unions, dynamic JSON documents, and streaming NDJSON.
+- **For AI Coding Agents & Contributors**
+  - [`AGENTS.md`](AGENTS.md) — Concise guide for AI coding agents consuming or contributing to `perno-web` (also referenced by [`CLAUDE.md`](CLAUDE.md)).
+  - [Design Spec (`DESIGN.md`)](DESIGN.md) · [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [Security Policy](SECURITY.md)
 
 ## Development
 
@@ -176,8 +159,8 @@ pixi install
 pixi run test-all
 ```
 
-See **[CONTRIBUTING.md](CONTRIBUTING.md)** for the full test, sanitizer (ASan/TSan), `alloc_spy`, `.mojoc`, and `-e mojn` verification matrix.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the full test, sanitizer, packaging, and optional `mojn` workflow.
 
 ## License
 
-Licensed under the [Apache License 2.0](LICENSE). To report security vulnerabilities, see [SECURITY.md](SECURITY.md).
+Licensed under the [Apache License, Version 2.0](LICENSE). To report security issues, see [SECURITY.md](SECURITY.md).

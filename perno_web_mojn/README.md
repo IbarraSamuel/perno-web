@@ -1,21 +1,19 @@
-# `perno_web_mojn` — Optional `mojn` v0.3.1 Companion for Perno-Web
+# `perno_web_mojn`
 
-`perno_web_mojn` (`perno-web-mojn`, **`0.2.0`**) is the opt-in sibling package bridging [**Perno-Web**](../README.md) with [**`mojn`**](https://github.com/IbarraSamuel/mojn) (`>=0.3.1,<0.4`) on exact Mojo **`==1.3.0`**.
+**Optional [`mojn`](https://github.com/IbarraSamuel/mojn) JSON integration for [Perno-Web](../README.md).**
 
-> **Related Guides:** [Root README](../README.md) · [Compatibility](../docs/compatibility.md) · [Security](../docs/security.md) · [Benchmarks](../docs/benchmarks.md) · [Contributing](../CONTRIBUTING.md) · [Runnable Example](../examples/mojn_companion.mojo)
+Core `perno-web` ships its own lightweight JSON engine with no `mojn` dependency. Opt into `perno_web_mojn` when you want richer JSON features without adding weight to core apps.
 
-## Why Core `perno-web` Stays `mojn`-Free
+## Why Use `perno_web_mojn`
 
-Core `perno-web` ships its own zero-dependency `Json[T]` engine and is CI-gated to remain **100% `mojn`-free** (both default `pixi-build-mojo` installs and `.conda` `info/index.json` verify zero `mojn` leakage). Opt into `perno_web_mojn` when you want:
-
-- Schema attributes (`@__annotation(json_attr.camel_case, json_attr.alias(...), json_attr.default(...), json_attr.skip_if_none, json_attr.flatten, json_attr.deny_unknown_fields, ...)`).
-- Tagged `union` and `OneOf[...]` sum types plus wire-accurate OpenAPI 3.1 / JSON Schema Draft 2020-12 emission.
-- Safe, non-trapping dynamic JSON documents (`MojnDoc` / `MojnView`) with RFC 6901 `query_pointer`.
-- Streaming `MojnNdjson*`, zero-crypto-duplication `MojnJwtClaims[T]`, and custom codecs (`JsonBytes`, `JsonInlineStr`, `JsonRaw`).
+- **Schema annotations:** Rename fields, alias keys, set defaults, skip `None`, flatten nested structs, and reject unknown fields with `@__annotation(json_attr.*)`.
+- **Tagged unions & OpenAPI 3.1:** Serialize sum types cleanly and emit matching JSON Schema / OpenAPI 3.1 definitions automatically.
+- **Safe dynamic JSON:** Inspect untrusted JSON documents using RFC 6901 pointers without crashing on missing keys or wrong types.
+- **Streaming & JWT helpers:** Stream NDJSON payloads, decode JWT claims directly into `mojn`-annotated structs, and use built-in Base64, inline-string, and raw JSON codecs.
 
 ## Installation
 
-Add `perno-web-mojn` to your `pixi.toml` (pulls `perno-web` and `mojn` automatically):
+Add `perno-web-mojn` to your `pixi.toml` (Pixi installs `perno-web` and `mojn` automatically):
 
 ```toml
 [workspace]
@@ -27,7 +25,7 @@ preview = ["pixi-build"]
 
 [dependencies]
 mojo = "==1.3.0"
-perno-web-mojn = { git = "https://github.com/IbarraSamuel/perno-web", tag = "v1.3.0", subdirectory = "perno_web_mojn" }
+perno-web-mojn = { git = "https://github.com/IbarraSamuel/perno-web", tag = "v1.3.3", subdirectory = "perno_web_mojn" }
 ```
 
 ## Quickstart
@@ -76,29 +74,16 @@ def main() raises:
     assert_equal(r2.text(), "ok")
 ```
 
-## API Overview
-
-| Surface | Key Types | Highlights |
-| :--- | :--- | :--- |
-| **Typed JSON** | `Mojn[T]`, `MojnPretty[T, indent]` | `FromRequest` + `PooledIntoResponse` (`alloc_spy == 0` via `ResponseScratchPool`), `json_attr.*`, tagged `union`, `OneOf[...]` |
-| **Dynamic JSON** | `MojnDoc`, `MojnView`, `MojnArray`, `MojnObject` | Always `Mode.strict` + `ParseLimits.web`; omits all trapping casts; RFC 6901 `query_pointer` / `try_query_pointer` / `query_pointer_as[T]` |
-| **Custom Codecs** | `JsonBytes`, `JsonInlineStr[MAX_LEN]`, `JsonRaw` | Base64 `Bytes`, inline zero-alloc fixed strings, validated verbatim JSON; all implement `JsonSchemaOverride` & `OpenApiSchema` |
-| **OpenAPI 3.1** | `register_mojn_schema` | Automatic `OpenApiBuilder.from_app` integration via `mojn.write_json_schema[T]` + `SchemaRegistry.register_raw_schema_str` |
-| **Streaming NDJSON** | `MojnNdjson[T]`, `MojnNdjsonReader[T]`, `MojnNdjsonStream`, `MojnNdjsonSender[T]`, `MojnNdjsonResponse` | Shares `perno_web.spi.NdjsonLineReader` (pre-`\n` `413` caps, `TimeoutLayer`-safe `BodyChannel`, `alloc_spy == 0`) |
-| **JWT Claims** | `MojnJwtClaims[T]`, `decode_jwt_claims[T]` | Delegates crypto/time validation to `perno_web.auth.VerifiedJwt`, decodes claims with `mojn` (`aud: OneOf[String, List[String]]`) |
-
-## Security & Error Mapping
-
-- Propagates `WebLimitsConfig` (`effective_json_limit()`, `json_max_depth`, `ndjson_*`) into `ParseLimits.web` and seeds HashDoS protection deterministically via `io.io_fill_random(...)` (`fill_hash_seed`).
-- Maps errors deterministically (`map_json_error_to_rejection`): non-JSON `Content-Type` -> `415`, `missing_field` -> `422`, `limit_exceeded` -> `413`, malformed JSON / UTF-8 / depth / type / unknown field -> `400`.
-- CI lint guards ban `mmap_file`, `parse_json_file`, `Mode.trusted`, and trapping casts in `perno_web_mojn/` (see [docs/security.md](../docs/security.md#5-optional-perno_web_mojn-safety-guarantees)).
-
-## Local Verification & Example
+## Verification
 
 ```bash
-pixi run -e mojn test-mojn           # Unit, DST, lint guard & alloc_spy == 0
-pixi run -e mojn test-mojn-docs      # Compile fenced snippets in this README
-pixi run -e mojn test-mojn-examples  # Run & compile examples/mojn_companion.mojo
+pixi run -e mojn test-mojn
+pixi run -e mojn test-mojn-docs
+pixi run -e mojn test-mojn-examples
 ```
 
-See [CONTRIBUTING.md](../CONTRIBUTING.md) for the full `-e mojn` sanitizer and packaging tasks, and [docs/benchmarks.md](../docs/benchmarks.md) for W3 `Mojn[T]` vs. `Json[T]` numbers.
+## Learn More
+
+- [Technical Reference (`REFERENCE.md`)](REFERENCE.md) — Full API table, security limits, error-status mapping, and lint rules.
+- [Agent Guide (`AGENTS.md`)](AGENTS.md) — Quick reference for AI coding agents working with `perno_web_mojn`.
+- [Runnable Example](../examples/mojn_companion.mojo) · [Security Details](../docs/security.md#5-optional-perno_web_mojn-safety-guarantees) · [Benchmarks](../docs/benchmarks.md) · [Perno-Web README](../README.md) · [Contributing](../CONTRIBUTING.md)
